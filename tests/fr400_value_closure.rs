@@ -21,7 +21,7 @@ use filament_semantic_value::selection::{
 use filament_semantic_value::temporal::{StateClauseKind, TemporalNodeId, TemporalOperator};
 use ix_trace_rs::trace;
 
-#[trace("FR-400-AC-2")]
+#[trace("TC-436", "FR-097-AC-1", "FR-097-AC-9")]
 #[test]
 fn domain_values_keep_structural_keys_and_exact_wire_spelling() {
     let node = common::node(1);
@@ -40,6 +40,11 @@ fn domain_values_keep_structural_keys_and_exact_wire_spelling() {
     assert_eq!(local, same_local);
     assert_ne!(local, population);
     assert!(local < population);
+    let later_path = DomainKey::Node {
+        node: common::node(1),
+        path: vec![2, 1],
+    };
+    assert!(local < later_path);
     assert_eq!(local.to_string(), format!("{}/2/0", common::node(1)));
 
     let kinds = [
@@ -58,9 +63,9 @@ fn domain_values_keep_structural_keys_and_exact_wire_spelling() {
     assert_eq!(DomainKind::from_wire(" Infinite-trace"), None);
 }
 
-#[trace("FR-400-AC-2")]
+#[trace("TC-836", "FR-326-AC-2")]
 #[test]
-fn temporal_intervals_retain_validation_and_open_end_semantics() {
+fn step_interval_values_retain_order_and_open_end_semantics() {
     let finite = TemporalInterval::new(2, TemporalUpper::Finite(4)).unwrap();
     assert_eq!(finite.lower(), 2);
     assert_eq!(finite.upper(), TemporalUpper::Finite(4));
@@ -70,7 +75,11 @@ fn temporal_intervals_retain_validation_and_open_end_semantics() {
         TemporalInterval::new(4, TemporalUpper::Finite(2)),
         Err(InvertedInterval { lower: 4, upper: 2 })
     );
+}
 
+#[trace("TC-689", "FR-234-AC-2")]
+#[test]
+fn bounded_timed_intervals_validate_bounds_and_endpoint_semantics() {
     let zero = Rational::from_integer(Integer::zero());
     let one = Rational::from_integer(Integer::one());
     let timed = TimedInterval::new(zero.clone(), true, one.clone(), false).unwrap();
@@ -84,6 +93,25 @@ fn temporal_intervals_retain_validation_and_open_end_semantics() {
     assert!(timed.contains(&zero));
     assert!(!timed.contains(&one));
     assert!(!timed.reaches(&one));
+    assert_eq!(
+        TimedInterval::new(one.clone(), false, one.clone(), true),
+        Err(InvalidTimedInterval::EmptyOpenEnd)
+    );
+    assert_eq!(
+        TimedInterval::new(one.clone(), true, zero, true),
+        Err(InvalidTimedInterval::Inverted)
+    );
+}
+
+#[trace("TC-2623", "FR-943-AC-1")]
+#[test]
+fn timed_intervals_keep_the_open_upper_end() {
+    let zero = Rational::from_integer(Integer::zero());
+    let one = Rational::from_integer(Integer::one());
+    assert_eq!(
+        TimedInterval::unbounded(Rational::from_integer(Integer::from(-1_i64)), true),
+        Err(InvalidTimedInterval::NegativeLower)
+    );
     let unbounded = TimedInterval::unbounded(one.clone(), false).unwrap();
     assert_eq!(unbounded.lower(), &one);
     assert!(!unbounded.lower_closed());
@@ -96,17 +124,9 @@ fn temporal_intervals_retain_validation_and_open_end_semantics() {
     assert!(TimedInterval::unbounded(zero.clone(), true)
         .unwrap()
         .is_whole());
-    assert_eq!(
-        TimedInterval::new(one.clone(), false, one.clone(), true),
-        Err(InvalidTimedInterval::EmptyOpenEnd)
-    );
-    assert_eq!(
-        TimedInterval::unbounded(Rational::from_integer(Integer::from(-1_i64)), true),
-        Err(InvalidTimedInterval::NegativeLower)
-    );
 }
 
-#[trace("FR-400-AC-2")]
+#[trace("TC-490", "FR-110-AC-2")]
 #[test]
 fn selection_values_keep_identity_validation_and_source_free_profile_data() {
     let definition = DefinitionRef::new("agent-ix", "temporal/v1").unwrap();
@@ -151,15 +171,19 @@ fn selection_values_keep_identity_validation_and_source_free_profile_data() {
     );
 }
 
-#[trace("FR-400-AC-2")]
+#[trace("TC-721", "FR-255-AC-6")]
 #[test]
-fn identity_values_preserve_byte_limits_and_occurrence_identity() {
+fn identity_limits_keep_the_published_default_and_caller_bound() {
     assert_eq!(
         IdentityLimits::default().input_bytes,
         DEFAULT_IDENTITY_INPUT_BYTES
     );
     assert_eq!(IdentityLimits::default().with_input_bytes(7).input_bytes, 7);
+}
 
+#[trace("TC-420", "FR-095-AC-1")]
+#[test]
+fn occurrence_keys_distinguish_node_role_and_ordinal() {
     let node = common::node(9);
     let origin = Origin::new(Role::new("expression"), 2);
     let occurrence = OccurrenceKey::new(node.clone(), origin.clone());
@@ -167,6 +191,18 @@ fn identity_values_preserve_byte_limits_and_occurrence_identity() {
     assert_eq!(occurrence.origin(), &origin);
     assert_eq!(occurrence, OccurrenceKey::new(node.clone(), origin));
     assert_eq!(occurrence.to_string(), format!("({}, expression, 2)", node));
+    assert_ne!(
+        occurrence,
+        OccurrenceKey::new(common::node(10), Origin::new(Role::new("expression"), 2))
+    );
+    assert_ne!(
+        occurrence,
+        OccurrenceKey::new(node.clone(), Origin::new(Role::new("reference"), 2))
+    );
+    assert_ne!(
+        occurrence,
+        OccurrenceKey::new(node.clone(), Origin::new(Role::new("expression"), 3))
+    );
     assert_eq!(
         OccurrenceKey::generated(node.clone()).origin(),
         &Origin::new(Role::new("generated"), 0)
@@ -177,9 +213,9 @@ fn identity_values_preserve_byte_limits_and_occurrence_identity() {
     );
 }
 
-#[trace("FR-400-AC-2")]
+#[trace("TC-664", "FR-219-AC-1")]
 #[test]
-fn memory_model_names_and_protocol_premises_keep_their_variants() {
+fn memory_model_names_keep_their_labels_and_weakness() {
     let memory = [
         (MemoryModelName::Sc, "sc", false),
         (MemoryModelName::Tso, "tso", true),
@@ -189,7 +225,11 @@ fn memory_model_names_and_protocol_premises_keep_their_variants() {
         assert_eq!(model.label(), spelling);
         assert_eq!(model.is_weak(), weak);
     }
+}
 
+#[trace("TC-665", "FR-220-AC-1")]
+#[test]
+fn access_orderings_keep_their_source_labels() {
     let orderings = [
         (AccessOrdering::Relaxed, "relaxed"),
         (AccessOrdering::Acquire, "acquire"),
@@ -200,6 +240,11 @@ fn memory_model_names_and_protocol_premises_keep_their_variants() {
     for (ordering, spelling) in orderings {
         assert_eq!(ordering.label(), spelling);
     }
+}
+
+#[trace("TC-887", "FR-308-AC-1")]
+#[test]
+fn channel_capacity_and_delivery_premises_keep_their_variants() {
     assert_ne!(ChannelCapacity::Literal(4), ChannelCapacity::Literal(5));
     assert_eq!(
         ChannelCapacity::Symbolic("Bound".to_owned()),
@@ -222,6 +267,11 @@ fn memory_model_names_and_protocol_premises_keep_their_variants() {
         ChannelDelivery::Unknown,
         ChannelDelivery::ExactlyOncePremise
     );
+}
+
+#[trace("TC-1065", "FR-308-AC-13")]
+#[test]
+fn channel_overflow_preserves_loss_selectors() {
     assert_ne!(ChannelOverflow::Reject, ChannelOverflow::Block);
     assert_eq!(
         ChannelOverflow::Loss(LossSelector::Tail),
@@ -232,7 +282,11 @@ fn memory_model_names_and_protocol_premises_keep_their_variants() {
         ChannelOverflow::Loss(LossSelector::New)
     );
     assert_ne!(LossSelector::Head, LossSelector::New);
+}
 
+#[trace("TC-511", "FR-113-AC-1")]
+#[test]
+fn protocol_node_kinds_keep_their_labels() {
     let nodes = [
         (ProtocolNodeKind::Send, "send"),
         (ProtocolNodeKind::Receive, "receive"),
@@ -257,9 +311,9 @@ fn memory_model_names_and_protocol_premises_keep_their_variants() {
     }
 }
 
-#[trace("FR-400-AC-2")]
+#[trace("TC-456", "FR-102-AC-1", "FR-102-AC-2")]
 #[test]
-fn temporal_and_state_names_remain_closed_and_index_stable() {
+fn state_clause_kinds_remain_distinct() {
     let state_kinds = [
         StateClauseKind::Invariant,
         StateClauseKind::Constraint,
@@ -271,7 +325,11 @@ fn temporal_and_state_names_remain_closed_and_index_stable() {
             assert_ne!(left, right);
         }
     }
+}
 
+#[trace("TC-835", "FR-325-AC-1", "FR-325-AC-2")]
+#[test]
+fn temporal_operators_remain_distinct_and_index_stable() {
     let operators = [
         TemporalOperator::Not,
         TemporalOperator::And,
