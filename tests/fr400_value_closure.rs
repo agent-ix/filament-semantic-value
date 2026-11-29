@@ -5,8 +5,8 @@ mod common;
 
 use filament_exact::{Integer, Origin, Rational, Role};
 use filament_semantic_value::bound::{
-    DomainKey, DomainKind, InvertedInterval, TemporalInterval, TemporalUpper, TimedInterval,
-    InvalidTimedInterval,
+    DomainKey, DomainKind, InvalidTimedInterval, InvertedInterval, TemporalInterval, TemporalUpper,
+    TimedInterval,
 };
 use filament_semantic_value::identity_limits::{IdentityLimits, DEFAULT_IDENTITY_INPUT_BYTES};
 use filament_semantic_value::memory::MemoryModelName;
@@ -40,6 +40,7 @@ fn domain_values_keep_structural_keys_and_exact_wire_spelling() {
     assert_eq!(local, same_local);
     assert_ne!(local, population);
     assert!(local < population);
+    assert_eq!(local.to_string(), format!("{}/2/0", common::node(1)));
 
     let kinds = [
         (DomainKind::Collection, "collection"),
@@ -77,17 +78,30 @@ fn temporal_intervals_retain_validation_and_open_end_semantics() {
     assert!(timed.lower_closed());
     assert_eq!(timed.upper(), Some(&one));
     assert!(!timed.upper_closed());
+    assert!(timed.is_bounded());
+    assert!(!timed.is_whole());
+    assert!(!timed.is_punctual());
+    assert!(timed.contains(&zero));
+    assert!(!timed.contains(&one));
+    assert!(!timed.reaches(&one));
     let unbounded = TimedInterval::unbounded(one.clone(), false).unwrap();
     assert_eq!(unbounded.lower(), &one);
     assert!(!unbounded.lower_closed());
     assert_eq!(unbounded.upper(), None);
     assert!(!unbounded.upper_closed());
+    assert!(!unbounded.is_bounded());
+    assert!(!unbounded.contains(&one));
+    assert!(unbounded.contains(&Rational::from_integer(Integer::from(2_u64))));
+    assert!(unbounded.reaches(&one));
+    assert!(TimedInterval::unbounded(zero.clone(), true)
+        .unwrap()
+        .is_whole());
     assert_eq!(
         TimedInterval::new(one.clone(), false, one.clone(), true),
         Err(InvalidTimedInterval::EmptyOpenEnd)
     );
     assert_eq!(
-        TimedInterval::unbounded(Rational::from_integer(Integer::from(-1)), true),
+        TimedInterval::unbounded(Rational::from_integer(Integer::from(-1_i64)), true),
         Err(InvalidTimedInterval::NegativeLower)
     );
 }
@@ -104,6 +118,10 @@ fn selection_values_keep_identity_validation_and_source_free_profile_data() {
     );
     assert_eq!(
         DefinitionRef::new("agent-ix", ""),
+        Err(InvalidDefinitionComponent::Identity)
+    );
+    assert_eq!(
+        DefinitionRef::new("agent-ix", "x".repeat(513)),
         Err(InvalidDefinitionComponent::Identity)
     );
     assert_eq!(
@@ -136,7 +154,10 @@ fn selection_values_keep_identity_validation_and_source_free_profile_data() {
 #[trace("FR-400-AC-2")]
 #[test]
 fn identity_values_preserve_byte_limits_and_occurrence_identity() {
-    assert_eq!(IdentityLimits::default().input_bytes, DEFAULT_IDENTITY_INPUT_BYTES);
+    assert_eq!(
+        IdentityLimits::default().input_bytes,
+        DEFAULT_IDENTITY_INPUT_BYTES
+    );
     assert_eq!(IdentityLimits::default().with_input_bytes(7).input_bytes, 7);
 
     let node = common::node(9);
@@ -145,6 +166,7 @@ fn identity_values_preserve_byte_limits_and_occurrence_identity() {
     assert_eq!(occurrence.node(), &node);
     assert_eq!(occurrence.origin(), &origin);
     assert_eq!(occurrence, OccurrenceKey::new(node.clone(), origin));
+    assert_eq!(occurrence.to_string(), format!("({}, expression, 2)", node));
     assert_eq!(
         OccurrenceKey::generated(node.clone()).origin(),
         &Origin::new(Role::new("generated"), 0)
@@ -196,7 +218,10 @@ fn memory_model_names_and_protocol_premises_keep_their_variants() {
         ChannelDelivery::Between { lower: 2, upper: 6 }
     );
     assert_ne!(ChannelDelivery::AtMostOnce, ChannelDelivery::AtLeastOnce);
-    assert_ne!(ChannelDelivery::Unknown, ChannelDelivery::ExactlyOncePremise);
+    assert_ne!(
+        ChannelDelivery::Unknown,
+        ChannelDelivery::ExactlyOncePremise
+    );
     assert_ne!(ChannelOverflow::Reject, ChannelOverflow::Block);
     assert_eq!(
         ChannelOverflow::Loss(LossSelector::Tail),
