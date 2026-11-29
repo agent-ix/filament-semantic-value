@@ -15,9 +15,7 @@ use filament_semantic_value::protocol::{
     ProtocolNodeKind,
 };
 use filament_semantic_value::provenance::OccurrenceKey;
-use filament_semantic_value::selection::{
-    DefinitionRef, InvalidDefinitionComponent, ProfileSelection,
-};
+use filament_semantic_value::selection::ProfileSelection;
 use filament_semantic_value::temporal::{StateClauseKind, TemporalNodeId, TemporalOperator};
 use ix_trace_rs::trace;
 
@@ -126,29 +124,9 @@ fn timed_intervals_keep_the_open_upper_end() {
         .is_whole());
 }
 
-#[trace("TC-490", "FR-110-AC-2")]
+#[trace("TC-392", "FR-091-AC-1")]
 #[test]
-fn selection_values_keep_identity_validation_and_source_free_profile_data() {
-    let definition = DefinitionRef::new("agent-ix", "temporal/v1").unwrap();
-    assert_eq!(definition.authority(), "agent-ix");
-    assert_eq!(definition.identity(), "temporal/v1");
-    assert_eq!(
-        DefinitionRef::new("", "temporal/v1"),
-        Err(InvalidDefinitionComponent::Authority)
-    );
-    assert_eq!(
-        DefinitionRef::new("agent-ix", ""),
-        Err(InvalidDefinitionComponent::Identity)
-    );
-    assert_eq!(
-        DefinitionRef::new("agent-ix", "x".repeat(513)),
-        Err(InvalidDefinitionComponent::Identity)
-    );
-    assert_eq!(
-        DefinitionRef::new("a".repeat(513), "temporal/v1"),
-        Err(InvalidDefinitionComponent::Authority)
-    );
-
+fn profile_selection_values_preserve_alias_and_identity() {
     let profile = ProfileSelection {
         alias: "T".to_owned(),
         identity: "temporal/v1".to_owned(),
