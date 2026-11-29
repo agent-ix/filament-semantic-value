@@ -15,6 +15,9 @@ path = "src/lib.rs"
 
 [dependencies]
 filament-exact = { git = "https://github.com/agent-ix/filament-exact", rev = "55faa981d137831c0192d3820082eeb3cc8965fd" }
+# Procedural macros are used only while compiling requirement markers; this
+# contributes no runtime or `no_std` API dependency.
+ix-trace-rs = { version = "0.1", git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2" }
 # The one RFC 8785 encoder, without `std`, for bounded measurement of
 # structural compound-unit terms.
 quire-canonical = { version = "0.3", git = "https://github.com/agent-ix/quire-canonical", tag = "quire-canonical-v0.3.3", default-features = false }
@@ -29,7 +32,6 @@ test-support = []
 [dev-dependencies]
 fsv-failing-allocator = { path = "tests/failing-allocator" }
 allocation-counter = "0.8"
-ix-trace-rs = { version = "0.1", git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2" }
 syn = { version = "3.0.6", features = ["full"] }
 
 [profile.release]

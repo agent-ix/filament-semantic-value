@@ -4,6 +4,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 use filament_exact::{Integer, NodeKey, Rational};
+use ix_trace_rs::implements;
 
 /// One unbounded domain of a requested item.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -60,6 +61,7 @@ pub enum DomainKind {
 
 impl DomainKind {
     /// Exact wire spelling.
+    #[implements("FR-097-AC-9")]
     pub const fn to_wire(self) -> &'static str {
         match self {
             Self::Collection => "collection",
@@ -72,6 +74,7 @@ impl DomainKind {
         }
     }
     /// Kind spelled exactly by `wire`, with no normalization.
+    #[implements("FR-097-AC-9")]
     pub fn from_wire(wire: &str) -> Option<Self> {
         [
             Self::Collection,
@@ -115,6 +118,7 @@ pub struct TemporalInterval {
 
 impl TemporalInterval {
     /// Construct an interval, refusing finite upper bounds below lower.
+    #[implements("FR-326-AC-2")]
     pub fn new(lower: u64, upper: TemporalUpper) -> Result<Self, InvertedInterval> {
         if let TemporalUpper::Finite(upper) = upper {
             if lower > upper {
@@ -158,6 +162,7 @@ pub struct TimedInterval {
 
 impl TimedInterval {
     /// Construct a bounded timed interval.
+    #[implements("FR-234-AC-2")]
     pub fn new(
         lower: Rational,
         lower_closed: bool,
