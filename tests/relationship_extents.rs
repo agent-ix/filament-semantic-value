@@ -45,6 +45,20 @@ fn types() -> TypeEnvironment {
     .expect("fixture model")
 }
 
+fn types_with_unrelated() -> TypeEnvironment {
+    let mut declarations = vec![
+        ObjectTypeDeclaration::new(ty(SYS), "Sys", vec![]),
+        ObjectTypeDeclaration::new(ty(PUMP), "Pump", vec![]).with_supertypes(vec![ty(SYS)]),
+        ObjectTypeDeclaration::new(ty(TANK), "Tank", vec![]),
+    ];
+    declarations.extend(
+        (10..50).map(|byte| {
+            ObjectTypeDeclaration::new(ty(byte), std::format!("Unrelated{byte}"), vec![])
+        }),
+    );
+    TypeEnvironment::new([], declarations).expect("fixture model with unrelated types")
+}
+
 fn reference(universe: u8, object_type: u8, object: &str) -> ObjectReference {
     ObjectReference::new(
         common::universe(u64::from(universe)),
@@ -176,7 +190,7 @@ impl PopulationEnumerator<&'static str> for CountingRows {
 #[trace("TC-919", "FR-119-AC-25")]
 #[test]
 fn state_views_reuse_catalog_and_match_fresh_manifest_resolution() {
-    let type_env = types();
+    let type_env = types_with_unrelated();
     let source_pulls = std::rc::Rc::new(std::cell::Cell::new(0));
     let rows = vec![row("p1", &[SYS], false), row("p2", &[PUMP], false)];
     let mut source = CountingRows {
@@ -198,6 +212,35 @@ fn state_views_reuse_catalog_and_match_fresh_manifest_resolution() {
         3,
         "state views do not pull static declarations"
     );
+    assert_eq!(
+        catalog.populations_covering(&ty(SYS)).collect::<Vec<_>>(),
+        vec![&"p1"]
+    );
+    assert_eq!(
+        catalog.populations_covering(&ty(PUMP)).collect::<Vec<_>>(),
+        vec![&"p1", &"p2"]
+    );
+    assert!(catalog.populations_covering(&ty(TANK)).next().is_none());
+    assert!(catalog.populations_covering(&ty(49)).next().is_none());
+
+    let navigation = table(&type_env, true);
+    let state_one_extents = RelationshipExtentStore::new(
+        &type_env,
+        &navigation,
+        [extent("composition", true, vec![link()])],
+    )
+    .expect("first state's composition extent");
+    let state_two_extents =
+        RelationshipExtentStore::new(&type_env, &navigation, [extent("housing", false, vec![])])
+            .expect("second state's housing extent");
+    assert_eq!(
+        state_one_extents
+            .targets(&"composition", &reference(9, SYS, "s1"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![reference(9, PUMP, "p1")]
+    );
+    assert_eq!(state_two_extents.state(&"housing"), ExtentState::Incomplete);
 
     let admitted = closure(&type_env);
     let held = reference(9, PUMP, "p1");

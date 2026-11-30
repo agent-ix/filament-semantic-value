@@ -666,9 +666,15 @@ pub struct ClosedPopulationManifest<'t, P: Ord + Clone> {
 /// Immutable, validated package population declarations shared by state views.
 #[derive(Clone, Debug)]
 pub struct PopulationCatalog<'t, P: Ord + Clone> {
-    rows: Vec<PopulationEntry<P>>,
+    rows: Vec<PopulationDeclaration<P>>,
     coverage: Vec<(EffectiveId, Vec<usize>)>,
     types: &'t TypeEnvironment,
+}
+
+#[derive(Clone, Debug)]
+struct PopulationDeclaration<P: Ord> {
+    population: P,
+    covered_types: Vec<EffectiveId>,
 }
 
 /// Per-state completeness choices over a shared population catalog.
@@ -849,6 +855,16 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
         types: &'t TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,
     ) -> Result<Self, ManifestFailure<P>> {
+        let mut declarations = Vec::new();
+        for row in rows {
+            reserve_elements(&mut declarations, 1, &GlobalReservations)
+                .map_err(manifest_storage)?;
+            declarations.push(PopulationDeclaration {
+                population: row.population,
+                covered_types: row.covered_types,
+            });
+        }
+        let rows = declarations;
         let mut coverage: Vec<(EffectiveId, Vec<usize>)> = Vec::new();
         for declared in types.object_types() {
             let actual = declared.key();
@@ -915,6 +931,19 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
             catalog: self,
             complete,
         })
+    }
+
+    /// Population identities indexed as covering `actual`, in identity order.
+    #[implements("FR-119-AC-25")]
+    pub fn populations_covering(&self, actual: &EffectiveId) -> impl Iterator<Item = &P> {
+        self.coverage
+            .binary_search_by(|(object_type, _)| object_type.cmp(actual))
+            .ok()
+            .and_then(|position| self.coverage.get(position))
+            .map(|(_, indices)| indices.as_slice())
+            .into_iter()
+            .flatten()
+            .filter_map(|index| self.rows.get(*index).map(|row| &row.population))
     }
 }
 
