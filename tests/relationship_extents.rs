@@ -14,9 +14,9 @@ use filament_semantic_value::object_closure::ObjectClosure;
 use filament_semantic_value::relationship_extent::{
     ClosedPopulationManifest, EndSide, ExtentRefusal, ExtentState, ManifestFailure,
     ManifestOutcome, ManifestState, NavigationRelationship, NavigationRelationshipTable,
-    PopulationEntry, PopulationEntryFailure, PopulationEnumerator, RelationshipEnd,
-    RelationshipExtent, RelationshipExtentStore, RelationshipInstance, RelationshipPositions,
-    Resolution, StopReason, TableRefusal,
+    PopulationEntry, PopulationEntryFailure, PopulationEnumerator, PopulationStateRefusal,
+    RelationshipEnd, RelationshipExtent, RelationshipExtentStore, RelationshipInstance,
+    RelationshipPositions, Resolution, StopReason, TableRefusal,
 };
 use ix_trace_rs::trace;
 
@@ -43,6 +43,20 @@ fn types() -> TypeEnvironment {
         ],
     )
     .expect("fixture model")
+}
+
+fn types_with_unrelated() -> TypeEnvironment {
+    let mut declarations = vec![
+        ObjectTypeDeclaration::new(ty(SYS), "Sys", vec![]),
+        ObjectTypeDeclaration::new(ty(PUMP), "Pump", vec![]).with_supertypes(vec![ty(SYS)]),
+        ObjectTypeDeclaration::new(ty(TANK), "Tank", vec![]),
+    ];
+    declarations.extend(
+        (10..50).map(|byte| {
+            ObjectTypeDeclaration::new(ty(byte), std::format!("Unrelated{byte}"), vec![])
+        }),
+    );
+    TypeEnvironment::new([], declarations).expect("fixture model with unrelated types")
 }
 
 fn reference(universe: u8, object_type: u8, object: &str) -> ObjectReference {
@@ -158,6 +172,129 @@ impl<E> PopulationEnumerator<&'static str> for Rows<E> {
 fn row(population: &'static str, covered: &[u8], complete: bool) -> PopulationEntry<&'static str> {
     PopulationEntry::try_new(population, covered.iter().map(|byte| ty(*byte)), complete)
         .expect("fixture population row")
+}
+
+struct CountingRows {
+    rows: std::vec::IntoIter<PopulationEntry<&'static str>>,
+    pulls: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl PopulationEnumerator<&'static str> for CountingRows {
+    type Error = &'static str;
+    fn next_row(&mut self) -> Result<Option<PopulationEntry<&'static str>>, Self::Error> {
+        self.pulls.set(self.pulls.get() + 1);
+        Ok(self.rows.next())
+    }
+}
+
+#[trace("TC-919", "FR-119-AC-25")]
+#[test]
+fn state_views_reuse_catalog_and_match_fresh_manifest_resolution() {
+    let type_env = types_with_unrelated();
+    let source_pulls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let rows = vec![row("p1", &[SYS], false), row("p2", &[PUMP], false)];
+    let mut source = CountingRows {
+        rows: rows.clone().into_iter(),
+        pulls: source_pulls.clone(),
+    };
+    let outcome = ClosedPopulationManifest::from_enumerator(&type_env, &mut source, 4)
+        .expect("closed package populations");
+    let catalog = outcome
+        .into_catalog()
+        .expect("catalog index")
+        .expect("normal exhaustion");
+    assert_eq!(source_pulls.get(), 3, "two rows and one exhaustion probe");
+
+    let state_one = catalog.state_view(["p1"]).expect("known completion");
+    let state_two = catalog.state_view(["p1", "p2"]).expect("known completions");
+    assert_eq!(
+        source_pulls.get(),
+        3,
+        "state views do not pull static declarations"
+    );
+    assert_eq!(
+        catalog.populations_covering(&ty(SYS)).collect::<Vec<_>>(),
+        vec![&"p1"]
+    );
+    assert_eq!(
+        catalog.populations_covering(&ty(PUMP)).collect::<Vec<_>>(),
+        vec![&"p1", &"p2"]
+    );
+    assert!(catalog.populations_covering(&ty(TANK)).next().is_none());
+    assert!(catalog.populations_covering(&ty(49)).next().is_none());
+
+    let navigation = table(&type_env, true);
+    let state_one_extents = RelationshipExtentStore::new(
+        &type_env,
+        &navigation,
+        [extent("composition", true, vec![link()])],
+    )
+    .expect("first state's composition extent");
+    let state_two_extents =
+        RelationshipExtentStore::new(&type_env, &navigation, [extent("housing", false, vec![])])
+            .expect("second state's housing extent");
+    assert_eq!(
+        state_one_extents
+            .targets(&"composition", &reference(9, SYS, "s1"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![reference(9, PUMP, "p1")]
+    );
+    assert_eq!(state_two_extents.state(&"housing"), ExtentState::Incomplete);
+
+    let admitted = closure(&type_env);
+    let held = reference(9, PUMP, "p1");
+    let absent_sys = reference(9, SYS, "missing-sys");
+    let absent_pump = reference(9, PUMP, "missing-pump");
+    for (view, completeness) in [(&state_one, [true, false]), (&state_two, [true, true])] {
+        let fresh = manifest(
+            &type_env,
+            rows.iter()
+                .zip(completeness)
+                .map(|(row, complete)| {
+                    PopulationEntry::try_new(
+                        *row.population(),
+                        row.covered_types().iter().cloned(),
+                        complete,
+                    )
+                    .expect("fresh state row")
+                })
+                .collect(),
+            4,
+        );
+        for reference in [&held, &absent_sys, &absent_pump] {
+            assert_eq!(
+                admitted.resolve_in_state(reference, &type_env, view),
+                admitted.resolve(reference, &type_env, &fresh),
+                "state view agrees with fresh manifest for {reference:?}"
+            );
+        }
+    }
+    assert_eq!(
+        admitted.resolve_in_state(&held, &type_env, &state_one),
+        Resolution::Present
+    );
+    assert_eq!(
+        admitted.resolve_in_state(&absent_pump, &type_env, &state_one),
+        Resolution::Undecidable
+    );
+    assert_eq!(
+        admitted.resolve_in_state(&absent_pump, &type_env, &state_two),
+        Resolution::Dangling
+    );
+    let other_types = types();
+    assert_eq!(
+        admitted.resolve_in_state(&absent_sys, &other_types, &state_two),
+        Resolution::Undecidable
+    );
+    assert!(matches!(
+        catalog.state_view(["unknown"]),
+        Err(PopulationStateRefusal::UnknownCompletePopulation("unknown"))
+    ));
+    assert!(matches!(
+        catalog.state_view(["p1", "p1"]),
+        Err(PopulationStateRefusal::DuplicateCompletePopulation("p1"))
+    ));
 }
 
 fn manifest<'t>(

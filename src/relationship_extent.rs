@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 use core::ptr;
+use ix_trace_rs::implements;
 
 use filament_exact::{EffectiveId, ObjectReference};
 
@@ -662,6 +663,44 @@ pub struct ClosedPopulationManifest<'t, P: Ord + Clone> {
     types: &'t TypeEnvironment,
 }
 
+/// Immutable, validated package population declarations shared by state views.
+#[derive(Clone, Debug)]
+pub struct PopulationCatalog<'t, P: Ord + Clone> {
+    rows: Vec<PopulationDeclaration<P>>,
+    coverage: Vec<(EffectiveId, Vec<usize>)>,
+    types: &'t TypeEnvironment,
+}
+
+#[derive(Clone, Debug)]
+struct PopulationDeclaration<P: Ord> {
+    population: P,
+    covered_types: Vec<EffectiveId>,
+}
+
+/// Per-state completeness choices over a shared population catalog.
+#[derive(Clone, Debug)]
+pub struct PopulationStateView<'c, 't, P: Ord + Clone> {
+    catalog: &'c PopulationCatalog<'t, P>,
+    complete: Vec<P>,
+}
+
+/// Why a state completeness set could not be admitted against a catalog.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PopulationStateRefusal<P> {
+    /// A complete population is not declared in the catalog.
+    #[error("unknown complete population")]
+    UnknownCompletePopulation(P),
+    /// A complete population identity is repeated.
+    #[error("duplicate complete population")]
+    DuplicateCompletePopulation(P),
+    /// A representable reservation was denied.
+    #[error("state completeness allocation denied: {0:?}")]
+    Allocation(StorageRequest),
+    /// Reservation size or representation overflowed.
+    #[error("state completeness capacity exceeded: {0:?}")]
+    Capacity(StorageRequest),
+}
+
 /// Rows retained before a row limit or enumerator error.
 #[derive(Clone, Debug)]
 pub struct PartialPopulationRows<'t, P: Ord + Clone, E> {
@@ -810,6 +849,129 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
     }
 }
 
+impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
+    #[implements("FR-119-AC-25")]
+    fn from_rows(
+        types: &'t TypeEnvironment,
+        rows: Vec<PopulationEntry<P>>,
+    ) -> Result<Self, ManifestFailure<P>> {
+        let mut declarations = Vec::new();
+        for row in rows {
+            reserve_elements(&mut declarations, 1, &GlobalReservations)
+                .map_err(manifest_storage)?;
+            declarations.push(PopulationDeclaration {
+                population: row.population,
+                covered_types: row.covered_types,
+            });
+        }
+        let rows = declarations;
+        let mut coverage: Vec<(EffectiveId, Vec<usize>)> = Vec::new();
+        for declared in types.object_types() {
+            let actual = declared.key();
+            let mut row_indices = Vec::new();
+            for (index, row) in rows.iter().enumerate() {
+                if row
+                    .covered_types
+                    .iter()
+                    .any(|member| types.conforms(actual.clone(), member.clone()))
+                {
+                    reserve_elements(&mut row_indices, 1, &GlobalReservations)
+                        .map_err(manifest_storage)?;
+                    row_indices.push(index);
+                }
+            }
+            if !row_indices.is_empty() {
+                reserve_elements(&mut coverage, 1, &GlobalReservations)
+                    .map_err(manifest_storage)?;
+                coverage.push((actual, row_indices));
+            }
+        }
+        coverage.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        Ok(Self {
+            rows,
+            coverage,
+            types,
+        })
+    }
+
+    /// Admit state-specific complete population identities in caller order.
+    #[implements("FR-119-AC-25")]
+    pub fn state_view(
+        &self,
+        complete_populations: impl IntoIterator<Item = P>,
+    ) -> Result<PopulationStateView<'_, 't, P>, PopulationStateRefusal<P>> {
+        let mut complete = Vec::new();
+        for population in complete_populations {
+            if complete.contains(&population) {
+                return Err(PopulationStateRefusal::DuplicateCompletePopulation(
+                    population,
+                ));
+            }
+            if self
+                .rows
+                .binary_search_by(|row| row.population.cmp(&population))
+                .is_err()
+            {
+                return Err(PopulationStateRefusal::UnknownCompletePopulation(
+                    population,
+                ));
+            }
+            reserve_elements(&mut complete, 1, &GlobalReservations).map_err(
+                |failure| match failure {
+                    StorageFailure::Allocation(request) => {
+                        PopulationStateRefusal::Allocation(request)
+                    }
+                    StorageFailure::Capacity(request) => PopulationStateRefusal::Capacity(request),
+                },
+            )?;
+            complete.push(population);
+        }
+        complete.sort_unstable();
+        Ok(PopulationStateView {
+            catalog: self,
+            complete,
+        })
+    }
+
+    /// Population identities indexed as covering `actual`, in identity order.
+    #[implements("FR-119-AC-25")]
+    pub fn populations_covering(&self, actual: &EffectiveId) -> impl Iterator<Item = &P> {
+        self.coverage
+            .binary_search_by(|(object_type, _)| object_type.cmp(actual))
+            .ok()
+            .and_then(|position| self.coverage.get(position))
+            .map(|(_, indices)| indices.as_slice())
+            .into_iter()
+            .flatten()
+            .filter_map(|index| self.rows.get(*index).map(|row| &row.population))
+    }
+}
+
+impl<P: Ord + Clone> PopulationStateView<'_, '_, P> {
+    /// Whether complete catalog rows cover `actual` under this state's choices.
+    #[implements("FR-119-AC-25")]
+    pub fn closed_coverage(&self, types: &TypeEnvironment, actual: &EffectiveId) -> bool {
+        if !ptr::eq(self.catalog.types, types) {
+            return false;
+        }
+        let Some((_, candidates)) = self
+            .catalog
+            .coverage
+            .binary_search_by(|(object_type, _)| object_type.cmp(actual))
+            .ok()
+            .and_then(|position| self.catalog.coverage.get(position))
+        else {
+            return false;
+        };
+        candidates.iter().all(|index| {
+            self.catalog
+                .rows
+                .get(*index)
+                .is_some_and(|row| self.complete.binary_search(&row.population).is_ok())
+        })
+    }
+}
+
 impl<'t, P: Ord + Clone, E> PartialPopulationRows<'t, P, E> {
     /// Retained rows sorted by population identity.
     pub fn rows(&self) -> impl Iterator<Item = &PopulationEntry<P>> {
@@ -864,6 +1026,17 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
     /// The stop reason, absent only after normal exhaustion.
     pub fn stop(&self) -> Option<&StopReason<E>> {
         self.partial().map(PartialPopulationRows::stop)
+    }
+
+    /// Consume a normally exhausted outcome into a reusable population catalog.
+    #[implements("FR-119-AC-25")]
+    pub fn into_catalog(self) -> Result<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>> {
+        match self.state {
+            OutcomeState::Closed(closed) => {
+                PopulationCatalog::from_rows(closed.types, closed.rows).map(Some)
+            }
+            OutcomeState::Partial(_) => Ok(None),
+        }
     }
 
     pub(crate) fn closed_coverage(&self, types: &TypeEnvironment, actual: &EffectiveId) -> bool {

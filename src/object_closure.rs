@@ -24,9 +24,10 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use ix_trace_rs::implements;
 
 use crate::declaration::{fill_slots, ConstructionRefusal, FieldRef, TypeEnvironment};
-use crate::relationship_extent::{ManifestOutcome, Resolution};
+use crate::relationship_extent::{ManifestOutcome, PopulationStateView, Resolution};
 use filament_exact::{
     compare_keys, planned_equality, EffectiveId, FieldValue, Meter, ObjectReference, Outcome,
     ScalarLimits, UniverseId, Value,
@@ -108,6 +109,27 @@ impl ObjectClosure {
             return Resolution::Undecidable;
         }
         if manifest.closed_coverage(types, reference.object_type()) {
+            Resolution::Dangling
+        } else {
+            Resolution::Undecidable
+        }
+    }
+
+    /// Resolve using a reusable population catalog's state-specific completeness view.
+    #[implements("FR-119-AC-25")]
+    pub fn resolve_in_state<'t, P: Ord + Clone>(
+        &self,
+        reference: &ObjectReference,
+        types: &'t TypeEnvironment,
+        view: &PopulationStateView<'_, 't, P>,
+    ) -> Resolution {
+        if self.contains(reference) {
+            return Resolution::Present;
+        }
+        if !types.contains_object_type(reference.object_type()) {
+            return Resolution::Undecidable;
+        }
+        if view.closed_coverage(types, reference.object_type()) {
             Resolution::Dangling
         } else {
             Resolution::Undecidable
