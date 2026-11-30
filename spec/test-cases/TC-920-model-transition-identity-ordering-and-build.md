@@ -12,9 +12,9 @@ relationships:
 
 Verify [FR-120](../functional/FR-120-model-transition-identity-type.md)
 through FSV's public `model_transition` API. Scope: FR-120-AC-1 through
-FR-120-AC-8, AC-12, AC-13, AC-15 and AC-16 as tests; FR-120-AC-9 and AC-14 by
+FR-120-AC-8, AC-12, AC-13, AC-15, AC-16 and AC-17 as tests; FR-120-AC-9 and AC-14 by
 inspection of the public items and source; FR-120-AC-10 by `make build-no-std` and `make lint`; FR-120-AC-11 by the
-`Cargo.toml` and `Cargo.lock` diff of the implementing change. Implemented: steps 1-12 are
+`Cargo.toml` and `Cargo.lock` diff of the implementing change. Implemented: steps 1-12 and 14 are
 `tests/model_transition.rs`; step 13 (AC-9, AC-10, AC-11, AC-14) was run as inspection and
 analysis, and its evidence is recorded in the FR-120 Status section.
 
@@ -57,6 +57,9 @@ analysis, and its evidence is recorded in the FR-120 Status section.
     `canonical_bytes` for panic paths and allocation mapping, run
     `make build-no-std` and `make lint`, and inspect the `Cargo.toml` and
     `Cargo.lock` diff.
+14. Build a transition with operation, receiver, argument vector and argument
+    strings that have spare capacity; read the accessors and call
+    `retained_bytes()`.
 
 ## Expected Results
 
@@ -83,3 +86,6 @@ analysis, and its evidence is recorded in the FR-120 Status section.
 - Step 13: fields exactly `operation`, `receiver` and `arguments`; no panic path;
   allocation refusals mapped; both builds succeed; no dependency,
   dev-dependency or lock package change.
+- Step 14: `retained_bytes()` equals the saturating sum of the supplied string
+  capacities and the argument vector's capacity in `String` slots; accessors
+  preserve the operation, receiver and ordered arguments.
