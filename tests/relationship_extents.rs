@@ -297,6 +297,46 @@ fn state_views_reuse_catalog_and_match_fresh_manifest_resolution() {
     ));
 }
 
+#[trace("TC-919", "FR-119-AC-26")]
+#[test]
+fn owned_catalog_keeps_its_validation_environment_without_borrowing_the_outcome() {
+    let catalog = {
+        let type_env = types_with_unrelated();
+        let mut source = Rows::<&'static str>::new(vec![
+            Ok(Some(row("p1", &[SYS], false))),
+            Ok(None),
+        ]);
+        let outcome = ClosedPopulationManifest::from_enumerator(&type_env, &mut source, 4)
+            .expect("closed package populations");
+        outcome
+            .into_owned_catalog()
+            .expect("owned catalog index")
+            .expect("normal exhaustion")
+    };
+    let state = catalog.state_view(["p1"]).expect("known completion");
+    let admitted = closure(catalog.types());
+    let absent = reference(9, SYS, "missing-sys");
+
+    assert_eq!(
+        admitted.resolve_in_state(&absent, catalog.types(), &state),
+        Resolution::Dangling
+    );
+    assert_eq!(
+        admitted.resolve_in_state(&absent, &types(), &state),
+        Resolution::Undecidable,
+        "a distinct environment reference cannot use the owned catalog"
+    );
+
+    let type_env = types_with_unrelated();
+    let mut partial_source = Rows::<&'static str>::new(vec![Ok(Some(row("p1", &[SYS], false)))]);
+    let partial = ClosedPopulationManifest::from_enumerator(&type_env, &mut partial_source, 0)
+        .expect("row limit records a partial outcome");
+    assert!(partial
+        .into_owned_catalog()
+        .expect("partial has no catalog")
+        .is_none());
+}
+
 fn manifest<'t>(
     types: &'t TypeEnvironment,
     rows: Vec<PopulationEntry<&'static str>>,

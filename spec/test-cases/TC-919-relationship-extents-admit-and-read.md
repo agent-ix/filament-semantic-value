@@ -16,7 +16,7 @@ through FSV's public table, extent, population-manifest and `ObjectClosure`
 APIs, using full references supplied by a model-layer caller. The reservation-denial and
 capacity cases of AC-11 and AC-15 use in-crate unit tests beside the code and
 the existing crate-private reservation seam, as in FR-108/TC-907. Scope:
-FR-119-AC-1 through FR-119-AC-25. This is a planned FSV counterpart of
+FR-119-AC-1 through FR-119-AC-26. This is a planned FSV counterpart of
 [FSL TC-1033](ix://agent-ix/filament-spec-language/TC-1033).
 
 ## Test Procedure
@@ -220,7 +220,12 @@ FR-119-AC-1 through FR-119-AC-25. This is a planned FSV counterpart of
    must return `DuplicateCompletePopulation`. Neither refusal may change either
    existing state view. Also run the existing row-limit, enumeration-error and
    partial-outcome cases to confirm the original `from_enumerator` behavior
-   remains unchanged.
+   remains unchanged. Consume another normally exhausted outcome with
+   `into_owned_catalog`, then drop the source environment and outcome. Resolve
+   through a state view using the catalog's exposed environment: results must
+   match a fresh manifest built with that environment, while a distinct
+   environment reference remains `Undecidable`. Confirm a partial outcome
+   still returns no owned catalog.
 
 ## Expected Results
 
