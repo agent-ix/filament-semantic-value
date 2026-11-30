@@ -113,6 +113,46 @@ fn new_retains_operation_receiver_and_arguments_verbatim() {
     assert_eq!(sixty_four.arguments(), many.as_slice());
 }
 
+#[trace("TC-920", "FR-120-AC-1", "FR-120-AC-17")]
+#[test]
+fn retained_bytes_counts_transition_text_and_argument_capacity() {
+    let mut operation = String::with_capacity(64);
+    operation.push_str("true");
+    let operation_capacity = operation.capacity();
+
+    let mut receiver = String::with_capacity(48);
+    receiver.push_str(r#""c1""#);
+    let receiver_capacity = receiver.capacity();
+
+    let mut first_argument = String::with_capacity(96);
+    first_argument.push_str("1");
+    let first_capacity = first_argument.capacity();
+    let mut second_argument = String::with_capacity(128);
+    second_argument.push_str("[1,2]");
+    let second_capacity = second_argument.capacity();
+
+    let mut arguments = Vec::with_capacity(5);
+    arguments.push(first_argument);
+    arguments.push(second_argument);
+    let argument_slots = arguments.capacity();
+
+    let transition = ModelTransition::new(operation, Some(receiver), arguments, BIG)
+        .expect("all text fields are canonical JSON");
+    let expected = operation_capacity
+        .saturating_add(receiver_capacity)
+        .saturating_add(argument_slots.saturating_mul(core::mem::size_of::<String>()))
+        .saturating_add(first_capacity)
+        .saturating_add(second_capacity);
+
+    assert_eq!(transition.operation(), "true");
+    assert_eq!(transition.receiver(), Some(r#""c1""#));
+    assert_eq!(
+        transition.arguments(),
+        &[String::from("1"), String::from("[1,2]")]
+    );
+    assert_eq!(transition.retained_bytes(), expected);
+}
+
 #[trace("TC-920", "FR-120-AC-2")]
 #[test]
 fn new_refuses_a_non_canonical_operation_or_receiver() {

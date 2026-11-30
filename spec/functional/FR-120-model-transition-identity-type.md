@@ -200,11 +200,12 @@ which cannot state a depth that follows the arguments.
 | FR-120-AC-14 | Inspection of `new` and `canonical_bytes` confirms every `quire_canonical` allocation refusal (read tree in `new`, the re-read inside `encode_into`, writer buffer) is mapped to `Allocation{requested}`, `IdentityRefusal::Allocation` or `quire_canonical::Error::Allocation` respectively, and neither contains an `unwrap`, `expect`, indexing panic or `abort` path; FSV reserves no storage itself on these paths. | Inspection (`model_transition` source) |
 | FR-120-AC-15 | `cmp` and `partial_cmp` allocate zero bytes (measured with `allocation-counter`), take no `Limits`, and over at least 20 values mixing operations, receivers (present, absent) and argument counts, the sorted order of the values equals the sorted order of their `canonical_bytes`, and `cmp` is antisymmetric and transitive over the set. | Test (TC-920) |
 | FR-120-AC-16 | A value whose receiver and an argument are each an array nested 100,000 levels deep is built by `new`, encoded by `quire_canonical::to_vec` and `canonical_bytes`, compared, cloned, formatted with `Debug` and dropped without stack overflow, and the two encodings are equal. | Test (TC-920) |
+| FR-120-AC-17 | For a transition built from operation, receiver and arguments with spare capacity, `retained_bytes()` equals the saturating sum of the operation and receiver string capacities, the argument vector capacity multiplied by `size_of::<String>()`, and every argument string capacity. The accessors still return the exact text and argument order supplied to `new`. | Test (TC-920) |
 
 ## Status
 
 IMPLEMENTED/TESTS PASSED: FR-120-AC-1 through FR-120-AC-8, FR-120-AC-12, FR-120-AC-13,
-FR-120-AC-15 and FR-120-AC-16 (`tests/model_transition.rs`, traced to TC-920).
+FR-120-AC-15 through FR-120-AC-17 (`tests/model_transition.rs`, traced to TC-920).
 
 IMPLEMENTED/TESTS PASSED: FR-120-AC-10. `cargo build --locked --target
 thumbv7em-none-eabi` (`make build-no-std`) and `cargo clippy --lib --target
