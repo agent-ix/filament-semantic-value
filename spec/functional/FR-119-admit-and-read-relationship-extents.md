@@ -10,6 +10,8 @@ relationships:
     type: references
   - target: ix://agent-ix/filament-spec-language/FR-364
     type: references
+  - target: ix://agent-ix/filament-spec-language/FR-120
+    type: references
   - target: ix://agent-ix/filament-spec-language/FR-106
     type: references
   - target: ix://agent-ix/filament-spec-language/FR-082
@@ -103,6 +105,14 @@ population bindings, charge accounting and snapshot integration remain with
   }
   ```
 
+  A caller may retain the validated static population identities, covered
+  types, and type-to-population coverage index as a closed catalog, then use it to admit multiple state-specific
+  extent views. Each view supplies the identities of populations complete in
+  that state; the catalog does not retain state completeness. Only a
+  `ClosedPopulationManifest` may create a catalog. The catalog retains no
+  completeness flags from that source manifest, and a `Partial` outcome cannot
+  be converted into a catalog.
+
 ## Outputs
 
 - An admitted relationship table and extent store, or a typed table, extent,
@@ -185,8 +195,8 @@ population bindings, charge accounting and snapshot integration remain with
    whole-reference key order (universe, object type, object identity),
    independent of input order. Equal positions in different opposite-end
    groups do not affect a read for one receiver. Repeated references in an
-   unordered result SHALL be adjacent and retained once per instance. Equality
-   SHALL use the whole key, including universe and type.
+   unordered result SHALL be adjacent and retained once per instance. FSV
+   equality SHALL use the whole key, including universe and type.
 5. `ObjectClosure::resolve(x, types, manifest)` SHALL first return `Present`
    whenever `x` is an admitted object, regardless of the manifest's state or
    whether its environment reference is identical to `types`. This preserves
@@ -253,7 +263,35 @@ population bindings, charge accounting and snapshot integration remain with
    `Closed` from supplied rows, or make `Partial` with caller-chosen count or
    stop. No caller-controlled `close`, partial-to-closed conversion or
    `PartialPopulationRows::resolve` SHALL exist.
-10. The four reads SHALL be total, pure and allocation-free. They SHALL read no
+10. When a caller admits multiple states over the same package population
+    declarations, FSV SHALL allow it to validate and retain a closed
+    `PopulationCatalog` once, then admit each state's relationship extents and
+    explicit complete-population set against that catalog. FSV catalog
+    admission SHALL build a type-to-population coverage index from the validated static
+    rows. Each resulting
+    state view SHALL share the catalog's immutable identities and covered types
+    while retaining that state's extents and completeness choices. Creating a
+    state view SHALL NOT pull, revalidate, copy or rebuild the package's static
+    population rows. The catalog SHALL be bound to the `TypeEnvironment`
+    reference used to validate its rows. A state view SHALL treat omitted
+    population identities as incomplete and SHALL NOT infer completeness from
+    absence. FSV SHALL validate complete-population identities in caller order
+    and return the first applicable typed refusal. If an identity is absent
+    from the catalog, then FSV SHALL return
+    `UnknownCompletePopulation(identity)`. FSV SHALL return
+    `DuplicateCompletePopulation(identity)` for the first repeated identity in
+    caller order. FSV SHALL resolve
+    through each state view to the same result as fresh closed-manifest
+    resolution using the same static rows and that state's explicit
+    completeness flags, preserving `Present`, `Dangling` and `Undecidable`
+    semantics and returning `Undecidable` for a missing reference when the
+    supplied type environment differs by reference identity. FSV SHALL use the
+    shared coverage index to consider only populations that can cover the
+    queried reference type, without scanning unrelated rows on each resolution.
+    FSV SHALL retain only each requested state view's extents and completeness
+    choices; it SHALL NOT cache an unbounded number of state views. FSV SHALL
+    retain the existing `from_enumerator` row-limit, partial and error behavior.
+11. The four reads SHALL be total, pure and allocation-free. They SHALL read no
    object field or population member list, charge nothing, consult no path,
    clock or global state, and leave both stores unchanged. The admitted
    `ObjectClosure` and extent store SHALL have structural equality so each
@@ -275,7 +313,7 @@ population bindings, charge accounting and snapshot integration remain with
    Manifest equality SHALL compare rows and state by value and environment
    references by reference identity. `ManifestOutcome<'t, P, E>` equality SHALL
    require `E: PartialEq` (and `E: Eq` for `Eq`).
-11. All table and extent storage growth SHALL be fallible. A denied
+12. All table and extent storage growth SHALL be fallible. A denied
    representable reservation SHALL report typed `Allocation` with the exact
    `StorageRequest` amount and native `StorageUnit`; size arithmetic or
    representation overflow SHALL report distinct typed `Capacity`. Neither
@@ -311,6 +349,7 @@ population bindings, charge accounting and snapshot integration remain with
 | FR-119-AC-22 | For an ordered multi-valued target end, `targets(R, source)` returns target references in ascending numeric target-position order, independent of instance input order. Two different source references may use the same target position and both admit. Reordering the instance list leaves the read equal; the canonical full-reference-key ordering rule of FR-119-AC-8 does not replace this position order. | Test |
 | FR-119-AC-23 | For an ordered multi-valued source end, `sources(R, target)` returns source references in ascending numeric source-position order, independent of instance input order. Two different target references may use the same source position and both admit. Reordering the instance list leaves the read equal; the canonical full-reference-key ordering rule of FR-119-AC-8 does not replace this position order. | Test |
 | FR-119-AC-24 | The `RelationshipPositions` model-layer input accepts only optional `u64` source and target values, so a malformed decimal spelling or an unknown position member cannot be represented or admitted through `RelationshipExtentStore`. Before creating the typed model-layer input, FSL's snapshot reader refuses a non-object positions member or non-string end value as `invalid_runtime_input`/`wrong-value-kind`, a noncanonical or out-of-range decimal string as `invalid_runtime_input`/`invalid-value`, and an unknown end key as `invalid_runtime_input`/`unknown-member`. | Inspection |
+| FR-119-AC-25 | A closed population catalog validates its static population keys and covered types once and builds a type-to-population coverage index. Two state admissions over that catalog, with different complete-population sets and relationship extents, reuse the same catalog without pulling or validating declaration rows again. Resolution considers only rows in the index for the queried type, and each state's result matches a fresh closed manifest with its own completeness flags; omitted populations stay incomplete, held references stay `Present`, and a missing reference under a different environment stays `Undecidable`. Unknown and duplicate complete-population identities return `UnknownCompletePopulation` and `DuplicateCompletePopulation`. Existing enumerator row-limit, partial and error outcomes remain unchanged. | metamorphic-testing |
 
 ## Dependencies
 

@@ -12,11 +12,11 @@ relationships:
 ## Description
 
 Verify [FR-119](../functional/FR-119-admit-and-read-relationship-extents.md)
-through FSV's public table, extent and `ObjectClosure` APIs, using full
-references supplied by a model-layer caller. The reservation-denial and
+through FSV's public table, extent, population-manifest and `ObjectClosure`
+APIs, using full references supplied by a model-layer caller. The reservation-denial and
 capacity cases of AC-11 and AC-15 use in-crate unit tests beside the code and
 the existing crate-private reservation seam, as in FR-108/TC-907. Scope:
-FR-119-AC-1 through FR-119-AC-24. This is a planned FSV counterpart of
+FR-119-AC-1 through FR-119-AC-25. This is a planned FSV counterpart of
 [FSL TC-1033](ix://agent-ix/filament-spec-language/TC-1033).
 
 ## Test Procedure
@@ -203,6 +203,24 @@ FR-119-AC-1 through FR-119-AC-24. This is a planned FSV counterpart of
    `Allocation` carries the observed `StorageRequest` amount and unit.
    Exercise checked size overflow for `Capacity`. Compare state with its
    pre-attempt clone and retry after removing denial.
+8. Build one closed reusable population catalog from static population
+   declarations, including many unrelated types, with an enumerator that counts
+   each row pull. Assert the catalog's coverage-index lookup for a referenced
+   type yields only populations that can cover it. Admit two state
+   views over that catalog using different sets of complete populations and
+   distinct relationship extents. The second admission must not pull or
+   validate any static row again. For each state, compare manifest rows and
+   `resolve` results with a fresh closed-manifest admission using the same
+   declarations and that state's completeness flags; include a held reference,
+   a missing reference covered by complete rows, and one covered only by an
+   incomplete row. An omitted population stays incomplete; a held reference
+   stays `Present`, and a missing reference resolved with a different
+   `TypeEnvironment` value stays `Undecidable`. A complete-population key absent
+   from the catalog must return `UnknownCompletePopulation`; a duplicate key
+   must return `DuplicateCompletePopulation`. Neither refusal may change either
+   existing state view. Also run the existing row-limit, enumeration-error and
+   partial-outcome cases to confirm the original `from_enumerator` behavior
+   remains unchanged.
 
 ## Expected Results
 
