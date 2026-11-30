@@ -14,7 +14,7 @@ name = "filament_semantic_value"
 path = "src/lib.rs"
 
 [dependencies]
-filament-exact = { git = "https://github.com/agent-ix/filament-exact", rev = "2123da1768598d3f8476afb547f60ca019b36b31" }
+filament-exact = { git = "https://github.com/agent-ix/filament-exact", rev = "804138f0845ac16a1740a6315cd8bd57289c1e3f" }
 # Procedural macros are used only while compiling requirement markers; this
 # contributes no runtime or `no_std` API dependency.
 ix-trace-rs = { version = "0.1", git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2" }
