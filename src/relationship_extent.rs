@@ -918,6 +918,7 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
     }
 
     /// The exact environment used to validate and index this catalog.
+    #[implements("FR-119-AC-26")]
     pub fn types(&self) -> &TypeEnvironment {
         self.types.get()
     }
@@ -976,6 +977,7 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
 }
 
 impl<P: Ord + Clone> PopulationCatalog<'static, P> {
+    #[implements("FR-119-AC-26")]
     fn from_rows_owned(
         types: TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,

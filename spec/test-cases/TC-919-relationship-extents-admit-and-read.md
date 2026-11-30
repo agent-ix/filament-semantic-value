@@ -16,7 +16,7 @@ through FSV's public table, extent, population-manifest and `ObjectClosure`
 APIs, using full references supplied by a model-layer caller. The reservation-denial and
 capacity cases of AC-11 and AC-15 use in-crate unit tests beside the code and
 the existing crate-private reservation seam, as in FR-108/TC-907. Scope:
-FR-119-AC-1 through FR-119-AC-25. This is a planned FSV counterpart of
+FR-119-AC-1 through FR-119-AC-26. This is a planned FSV counterpart of
 [FSL TC-1033](ix://agent-ix/filament-spec-language/TC-1033).
 
 ## Test Procedure
