@@ -16,6 +16,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use ix_trace_rs::implements;
 
 use quire_canonical::{read, to_vec, Encode, Error, Limits, ReadError, Sink, Writer};
 
@@ -148,6 +149,27 @@ impl ModelTransition {
     #[must_use]
     pub fn arguments(&self) -> &[String] {
         &self.arguments
+    }
+
+    /// A conservative byte count for heap allocations retained by this
+    /// transition's text fields and ordered argument list, including spare
+    /// capacity in each string and in the argument vector.
+    #[implements("FR-120-AC-17")]
+    pub fn retained_bytes(&self) -> usize {
+        let argument_slots = self
+            .arguments
+            .capacity()
+            .saturating_mul(core::mem::size_of::<String>());
+        let argument_text = self
+            .arguments
+            .iter()
+            .map(String::capacity)
+            .fold(0_usize, usize::saturating_add);
+        self.operation
+            .capacity()
+            .saturating_add(self.receiver.as_ref().map_or(0, String::capacity))
+            .saturating_add(argument_slots)
+            .saturating_add(argument_text)
     }
 
     /// The RFC 8785 bytes of the transition identity: the object with members
