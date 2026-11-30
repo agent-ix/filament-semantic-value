@@ -668,7 +668,22 @@ pub struct ClosedPopulationManifest<'t, P: Ord + Clone> {
 pub struct PopulationCatalog<'t, P: Ord + Clone> {
     rows: Vec<PopulationDeclaration<P>>,
     coverage: Vec<(EffectiveId, Vec<usize>)>,
-    types: &'t TypeEnvironment,
+    types: CatalogTypes<'t>,
+}
+
+#[derive(Clone, Debug)]
+enum CatalogTypes<'t> {
+    Borrowed(&'t TypeEnvironment),
+    Owned(TypeEnvironment),
+}
+
+impl CatalogTypes<'_> {
+    fn get(&self) -> &TypeEnvironment {
+        match self {
+            Self::Borrowed(types) => types,
+            Self::Owned(types) => types,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -855,6 +870,14 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
         types: &'t TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,
     ) -> Result<Self, ManifestFailure<P>> {
+        Self::from_rows_with_types(CatalogTypes::Borrowed(types), rows)
+    }
+
+    fn from_rows_with_types(
+        types: CatalogTypes<'t>,
+        rows: Vec<PopulationEntry<P>>,
+    ) -> Result<Self, ManifestFailure<P>> {
+        let environment = types.get();
         let mut declarations = Vec::new();
         for row in rows {
             reserve_elements(&mut declarations, 1, &GlobalReservations)
@@ -866,14 +889,14 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
         }
         let rows = declarations;
         let mut coverage: Vec<(EffectiveId, Vec<usize>)> = Vec::new();
-        for declared in types.object_types() {
+        for declared in environment.object_types() {
             let actual = declared.key();
             let mut row_indices = Vec::new();
             for (index, row) in rows.iter().enumerate() {
                 if row
                     .covered_types
                     .iter()
-                    .any(|member| types.conforms(actual.clone(), member.clone()))
+                    .any(|member| environment.conforms(actual.clone(), member.clone()))
                 {
                     reserve_elements(&mut row_indices, 1, &GlobalReservations)
                         .map_err(manifest_storage)?;
@@ -892,6 +915,11 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
             coverage,
             types,
         })
+    }
+
+    /// The exact environment used to validate and index this catalog.
+    pub fn types(&self) -> &TypeEnvironment {
+        self.types.get()
     }
 
     /// Admit state-specific complete population identities in caller order.
@@ -947,11 +975,20 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
     }
 }
 
+impl<P: Ord + Clone> PopulationCatalog<'static, P> {
+    fn from_rows_owned(
+        types: TypeEnvironment,
+        rows: Vec<PopulationEntry<P>>,
+    ) -> Result<Self, ManifestFailure<P>> {
+        Self::from_rows_with_types(CatalogTypes::Owned(types), rows)
+    }
+}
+
 impl<P: Ord + Clone> PopulationStateView<'_, '_, P> {
     /// Whether complete catalog rows cover `actual` under this state's choices.
     #[implements("FR-119-AC-25")]
     pub fn closed_coverage(&self, types: &TypeEnvironment, actual: &EffectiveId) -> bool {
-        if !ptr::eq(self.catalog.types, types) {
+        if !ptr::eq(self.catalog.types(), types) {
             return false;
         }
         let Some((_, candidates)) = self
@@ -1034,6 +1071,19 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
         match self.state {
             OutcomeState::Closed(closed) => {
                 PopulationCatalog::from_rows(closed.types, closed.rows).map(Some)
+            }
+            OutcomeState::Partial(_) => Ok(None),
+        }
+    }
+
+    /// Consume a normally exhausted outcome into a catalog that owns its validation environment.
+    #[implements("FR-119-AC-26")]
+    pub fn into_owned_catalog(
+        self,
+    ) -> Result<Option<PopulationCatalog<'static, P>>, ManifestFailure<P>> {
+        match self.state {
+            OutcomeState::Closed(closed) => {
+                PopulationCatalog::from_rows_owned(closed.types.clone(), closed.rows).map(Some)
             }
             OutcomeState::Partial(_) => Ok(None),
         }
