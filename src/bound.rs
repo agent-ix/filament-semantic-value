@@ -88,6 +88,58 @@ impl DomainKind {
         .into_iter()
         .find(|kind| kind.to_wire() == wire)
     }
+
+    /// The finite bound kind that can bound this domain, if any.
+    #[implements("FR-097-AC-2")]
+    pub const fn finite_kind(self) -> Option<FiniteBoundKind> {
+        match self {
+            Self::Collection | Self::Population => Some(FiniteBoundKind::Cardinality),
+            Self::Integer => Some(FiniteBoundKind::IntegerRange),
+            Self::Recursive => Some(FiniteBoundKind::Depth),
+            Self::Loop | Self::InfiniteTrace | Self::Quantity => None,
+        }
+    }
+}
+
+/// Which finite bound kind can bound a domain.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FiniteBoundKind {
+    /// A collection or population cardinality maximum.
+    Cardinality,
+    /// An inclusive integer range.
+    IntegerRange,
+    /// A recursive value type's depth maximum.
+    Depth,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DomainKind, FiniteBoundKind};
+    use ix_trace_rs::trace;
+
+    #[trace("TC-437", "FR-097-AC-2")]
+    #[test]
+    fn domain_kinds_map_to_their_finite_bound_kind() {
+        assert_eq!(
+            DomainKind::Collection.finite_kind(),
+            Some(FiniteBoundKind::Cardinality)
+        );
+        assert_eq!(
+            DomainKind::Population.finite_kind(),
+            Some(FiniteBoundKind::Cardinality)
+        );
+        assert_eq!(
+            DomainKind::Integer.finite_kind(),
+            Some(FiniteBoundKind::IntegerRange)
+        );
+        assert_eq!(
+            DomainKind::Recursive.finite_kind(),
+            Some(FiniteBoundKind::Depth)
+        );
+        assert_eq!(DomainKind::Loop.finite_kind(), None);
+        assert_eq!(DomainKind::InfiniteTrace.finite_kind(), None);
+        assert_eq!(DomainKind::Quantity.finite_kind(), None);
+    }
 }
 
 /// An inverted finite interval.

@@ -5,6 +5,7 @@ use core::fmt;
 use filament_exact::{NodeKey, Origin, Role};
 
 /// An occurrence key: structural node identity plus role and ordinal.
+/// filament:canonical
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OccurrenceKey {
     node: NodeKey,
