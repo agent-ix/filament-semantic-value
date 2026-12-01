@@ -64,8 +64,8 @@ pub enum Category {
     /// A well-formed request naming a real, catalogued capability this
     /// build, backend or solver does not supply.
     Unsupported,
-    /// A named charge was unavailable and no partial value exists: timeout,
-    /// cancellation or bound exhaustion.
+    /// A required result is unavailable and no partial value exists: a
+    /// denied charge or a missing required valuation.
     Incomplete,
     /// A supplied-trace clause remains unresolved at the end of the trace.
     Pending,
