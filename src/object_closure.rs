@@ -147,6 +147,7 @@ impl ObjectClosure {
     /// passes the references its check 8 skipped, because they name an
     /// incomplete population nothing requires; every other caller passes
     /// `&[]`.
+    #[implements("FR-106-AC-10", "FR-106-AC-15")]
     pub fn new<'n>(
         types: &TypeEnvironment,
         objects: impl IntoIterator<Item = (ObjectReference, Vec<(&'n str, FieldValue)>)>,
@@ -263,6 +264,7 @@ impl ObjectClosure {
         ObjectAttributes { names, slots }
     }
 
+    #[implements("FR-106-AC-11", "FR-106-AC-13", "FR-106-AC-15")]
     fn check_closed(
         &self,
         owner: &ObjectReference,
@@ -384,6 +386,7 @@ fn queue_values<'a>(
     true
 }
 
+#[implements("FR-106-AC-12", "FR-106-AC-15")]
 fn same_slots(left: &[FieldValue], right: &[FieldValue]) -> bool {
     let mut pending = Vec::new();
     if !queue_slots(&mut pending, left, right) {
