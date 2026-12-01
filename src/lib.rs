@@ -24,6 +24,7 @@ pub mod definition;
 pub mod enumeration;
 pub mod fairness;
 pub mod identity_limits;
+pub mod incomplete;
 pub mod location;
 pub mod loss;
 pub mod memory;
