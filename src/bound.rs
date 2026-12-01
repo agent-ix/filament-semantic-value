@@ -90,7 +90,7 @@ impl DomainKind {
     }
 
     /// The finite bound kind that can bound this domain, if any.
-    #[implements("FR-097-AC-2")]
+    #[implements("FR-097-AC-9")]
     pub const fn finite_kind(self) -> Option<FiniteBoundKind> {
         match self {
             Self::Collection | Self::Population => Some(FiniteBoundKind::Cardinality),
@@ -117,7 +117,7 @@ mod tests {
     use super::{DomainKind, FiniteBoundKind};
     use ix_trace_rs::trace;
 
-    #[trace("TC-437", "FR-097-AC-2")]
+    #[trace("TC-437", "FR-097-AC-9")]
     #[test]
     fn domain_kinds_map_to_their_finite_bound_kind() {
         assert_eq!(
