@@ -26,7 +26,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use ix_trace_rs::implements;
 
-use crate::declaration::{fill_slots, ConstructionRefusal, FieldRef, TypeEnvironment};
+use crate::declaration::{
+    fill_slots, Component, ConstructionCause, ConstructionRefusal, FieldRef, TypeEnvironment,
+};
 use crate::relationship_extent::{ManifestOutcome, PopulationStateView, Resolution};
 use filament_exact::{
     compare_keys, planned_equality, EffectiveId, FieldValue, Meter, ObjectReference, Outcome,
@@ -270,6 +272,15 @@ impl ObjectClosure {
         let mut pending: Vec<&Value> = present(slots).collect();
         while let Some(value) = pending.pop() {
             match value {
+                Value::UnavailableSequenceOccurrence => {
+                    return Err(ObjectClosureRefusal {
+                        object: Box::new(owner.clone()),
+                        cause: ObjectClosureCause::Attribute(ConstructionRefusal {
+                            component: Component::Value,
+                            cause: ConstructionCause::TypeMismatch,
+                        }),
+                    });
+                }
                 Value::Reference(reference)
                     if !self.objects.contains_key(reference) && !tolerated.contains(reference) =>
                 {
@@ -393,6 +404,9 @@ fn same_slots(left: &[FieldValue], right: &[FieldValue]) -> bool {
                 | (FieldValue::Present(_), FieldValue::Absent | FieldValue::Null) => false,
             },
             IdentityPair::Value(a, b) => match (a, b) {
+                // A missing observation is not an admitted slot value and
+                // cannot establish identity of complete representations.
+                (Value::UnavailableSequenceOccurrence, _) => false,
                 (Value::Boolean(a), Value::Boolean(b)) => a == b,
                 (Value::Integer(a), Value::Integer(b)) => a == b,
                 (Value::Rational(a), Value::Rational(b)) => a == b,
@@ -551,6 +565,115 @@ mod tests {
             reference.clone(),
             vec![("x", FieldValue::Present(Value::Integer(1_i64.into())))],
         )
+    }
+
+    fn observed_integer_sequence(last: Value) -> Value {
+        let ty = filament_exact::CollectionType::new(
+            filament_exact::CollectionKind::Sequence,
+            ValueType::Integer,
+            None,
+        );
+        let value =
+            filament_exact::from_admitted(ty.clone(), vec![Value::Integer(1_i64.into()), last]);
+        assert!(ValueType::collection(ty).admits(&value));
+        value
+    }
+
+    #[trace("FR-106-AC-15")]
+    #[test]
+    fn unavailable_values_do_not_establish_complete_object_closure() {
+        let owner = reference(A, "owner");
+        let refused_attribute = |value| {
+            ObjectClosure::new(
+                &types(),
+                [(owner.clone(), vec![("x", FieldValue::Present(value))])],
+                &[],
+            )
+            .expect_err("an unavailable observation is not an Integer value")
+        };
+        let expected = ObjectClosureRefusal {
+            object: Box::new(owner.clone()),
+            cause: ObjectClosureCause::Attribute(ConstructionRefusal {
+                component: Component::Field("x".into()),
+                cause: ConstructionCause::TypeMismatch,
+            }),
+        };
+        assert_eq!(
+            refused_attribute(Value::unavailable_sequence_occurrence()),
+            expected,
+        );
+        let sequence_type = ValueType::collection(filament_exact::CollectionType::new(
+            filament_exact::CollectionKind::Sequence,
+            ValueType::Integer,
+            None,
+        ));
+        let sequence_types = TypeEnvironment::new(
+            [],
+            [ObjectTypeDeclaration::new(
+                object_type(A),
+                "A",
+                vec![FieldDeclaration::new(
+                    "x",
+                    sequence_type,
+                    Presence::Required,
+                )],
+            )],
+        )
+        .expect("a sequence-valued attribute admits");
+        let closure = |value| {
+            ObjectClosure::new(
+                &sequence_types,
+                [(owner.clone(), vec![("x", FieldValue::Present(value))])],
+                &[],
+            )
+        };
+        assert_eq!(
+            closure(observed_integer_sequence(
+                Value::unavailable_sequence_occurrence()
+            ))
+            .expect_err("an incomplete sequence does not establish complete closure"),
+            expected,
+        );
+        let available = closure(observed_integer_sequence(Value::Integer(2_i64.into())))
+            .expect("a fully available sequence closes");
+        assert!(available.contains(&owner));
+        let refused = available
+            .check_closed(
+                &owner,
+                &[FieldValue::Present(Value::unavailable_sequence_occurrence())],
+                &BTreeSet::new(),
+            )
+            .expect_err("the reference walk cannot prove closure from a missing value");
+        assert_eq!(
+            refused,
+            ObjectClosureRefusal {
+                object: Box::new(owner),
+                cause: ObjectClosureCause::Attribute(ConstructionRefusal {
+                    component: Component::Value,
+                    cause: ConstructionCause::TypeMismatch,
+                }),
+            },
+        );
+    }
+
+    #[trace("FR-106-AC-15")]
+    #[test]
+    fn unavailable_values_do_not_establish_slot_identity() {
+        let unavailable = || FieldValue::Present(Value::unavailable_sequence_occurrence());
+        let available = || FieldValue::Present(Value::Integer(1_i64.into()));
+        assert!(!same_slots(&[unavailable()], &[unavailable()]));
+        assert!(!same_slots(&[unavailable()], &[available()]));
+        assert!(!same_slots(&[available()], &[unavailable()]));
+        assert!(same_slots(&[available()], &[available()]));
+        let sequence = |last| FieldValue::Present(observed_integer_sequence(last));
+        assert!(!same_slots(
+            &[sequence(Value::unavailable_sequence_occurrence())],
+            &[sequence(Value::unavailable_sequence_occurrence())],
+        ));
+        assert!(same_slots(
+            &[sequence(Value::Integer(2_i64.into()))],
+            &[sequence(Value::Integer(2_i64.into()))],
+        ));
     }
 
     /// A map-valued field environment with the supplied value type.
