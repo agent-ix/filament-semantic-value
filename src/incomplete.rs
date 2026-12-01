@@ -10,6 +10,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 
 use crate::catalog::{CatalogCode, Category};
+use ix_trace_rs::implements;
 
 /// A family-owned incomplete cause (ADR-013 O-16/O-17).
 ///
@@ -43,12 +44,14 @@ impl UnavailableObservation {
     }
 
     /// The unavailable occurrence's zero-based sequence index.
+    #[implements("FSpec-FR-145-AC-15")]
     #[must_use]
     pub const fn index(self) -> usize {
         self.index
     }
 
     /// The result category for this cause.
+    #[implements("FSpec-FR-145-AC-15")]
     #[must_use]
     pub const fn category(self) -> Category {
         Category::Incomplete
@@ -56,6 +59,7 @@ impl UnavailableObservation {
 }
 
 impl IncompleteCoded for UnavailableObservation {
+    #[implements("FSpec-FR-145-AC-15")]
     fn catalog_code(&self) -> CatalogCode {
         CatalogCode::new("unavailable_observation", "missing-required-valuation")
     }
