@@ -121,17 +121,22 @@ conformance.
     including a union value that carries that record's or tuple's key, at any
     depth. FSV declares no union shape in this requirement, so no declaration
     admits one.
-16. `TypeEnvironment::composite_with_work` and
-    `TypeEnvironment::conforms_with_work` SHALL request one caller-owned work
-    event immediately before each key comparison used by their native lookup
-    paths. A callback error SHALL be returned unchanged and stop the lookup
-    before that comparison. Successful queries SHALL preserve the results and
-    comparison order of `composite` and `conforms`, including union final-key
-    resolution, reflexivity and unknown-key behavior. The environment SHALL
-    not estimate comparison counts or reproduce either lookup for the caller;
-    the existing convenience methods SHALL use the same paths without a work
-    callback. This query work belongs to the caller and is separate from the
-    environment's admission `work_units` ceiling.
+16. `TypeEnvironment::composite_with_work` SHALL request one caller-owned work
+    event immediately before each key comparison in its native lookup path.
+17. `TypeEnvironment::conforms_with_work` SHALL request one caller-owned work
+    event immediately before each key comparison in its native lookup path.
+18. A caller-work callback error SHALL be returned unchanged and SHALL stop
+    the lookup before the comparison for which work was refused.
+19. A successful funded query SHALL preserve the result and comparison order
+    of its native lookup, including union final-key resolution, reflexivity,
+    and unknown-key behavior.
+20. The funded queries SHALL charge work through the callback at the actual
+    comparisons; they SHALL NOT estimate comparison counts or reproduce the
+    lookup for the caller.
+21. The existing `composite` and `conforms` convenience methods SHALL use the
+    same lookup paths without a work callback.
+22. Caller-funded query work SHALL be separate from the environment's
+    admission `work_units` ceiling.
 
 ## Acceptance Criteria
 
@@ -145,7 +150,13 @@ conformance.
 | FR-113-AC-6 | A `Set<P>` or `Bag<P>` holding a `C` and a `P` of equal shared fields has two elements and is admitted. This vector rests on the filament-exact collection and equality behavior of FR-376 to FR-378. | Test (TC-913) |
 | FR-113-AC-7 | A `Reference<T>` inside an `Option` payload or collection element is admitted only when the reference's object type is `T` or conforms to `T`: an `Option<Reference<T>>` or `Sequence<Reference<T>>` holding a reference to a subtype object is admitted, and one holding a reference to an unrelated object type, or a supertype object at a subtype `T`, is refused although the recorded payload or element type matches. | Test (TC-913) |
 | FR-113-AC-8 | A union value whose declaration key is a record's or tuple's key is refused by `admits` at that composite type, at a record field typed by it, at a tuple position typed by it, and inside an `Option` payload. Record and tuple construction refuse a member holding it with `TypeMismatch`. | Test (TC-913) |
-| FR-113-AC-9 | Caller-funded composite and object-conformance queries invoke the callback before each native key comparison. A callback's typed denial or cancellation is returned unchanged and prevents that and later comparisons; when funded, the results and lookup order match the existing convenience methods for sealed union final keys, composites, reflexive and proper object conformance, and unknown keys. | Test (TC-912) |
+| FR-113-AC-9 | A composite query invokes the caller callback immediately before every key comparison in the native composite lookup, including union final-key resolution. | Test (TC-912) |
+| FR-113-AC-10 | An object-conformance query invokes the caller callback immediately before every key comparison in the native conformance lookup, including reflexive and proper-ancestor queries. | Test (TC-912) |
+| FR-113-AC-11 | A callback's typed denial or cancellation is returned unchanged and prevents the refused comparison and all later comparisons. | Test (TC-912) |
+| FR-113-AC-12 | With sufficient caller work, composite and object-conformance queries preserve their native results and comparison order, including unknown-key behavior. | Test (TC-912) |
+| FR-113-AC-13 | The funded queries charge at actual comparisons through the callback and do not estimate comparison counts or reproduce the lookup. | Test (TC-912) |
+| FR-113-AC-14 | The existing `composite` and `conforms` convenience methods use the same lookup paths without a work callback. | Test (TC-912) |
+| FR-113-AC-15 | Caller-funded query work is separate from the environment's admission `work_units` ceiling. | Test (TC-912) |
 
 ## Dependencies
 

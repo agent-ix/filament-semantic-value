@@ -2845,7 +2845,7 @@ impl TypeEnvironment {
     }
 
     /// The admitted record or tuple declaration with this key.
-    #[implements("FR-113-AC-9")]
+    #[implements("FR-113-AC-14")]
     pub fn composite(&self, key: NodeKey) -> Option<&CompositeDeclaration> {
         let mut no_work = || Ok::<(), core::convert::Infallible>(());
         match self.composite_with_work(key, &mut no_work) {
@@ -2861,7 +2861,13 @@ impl TypeEnvironment {
     /// This preserves the native union-final-key lookup followed by the
     /// composite registry lookup. Callers must charge through this path rather
     /// than estimate or reproduce either lookup.
-    #[implements("FR-113-AC-9")]
+    #[implements(
+        "FR-113-AC-9",
+        "FR-113-AC-11",
+        "FR-113-AC-12",
+        "FR-113-AC-13",
+        "FR-113-AC-15"
+    )]
     pub fn composite_with_work<Error>(
         &self,
         key: NodeKey,
@@ -2900,7 +2906,7 @@ impl TypeEnvironment {
     /// (`sub == sup` always conforms), or `sup` is a proper ancestor of
     /// `sub` in the admitted supertypes graph. `false` for either key
     /// outside this environment's own admitted object types, never a panic.
-    #[implements("FR-113-AC-9")]
+    #[implements("FR-113-AC-14")]
     pub fn conforms(&self, sub: EffectiveId, sup: EffectiveId) -> bool {
         self.conforms_ref(&sub, &sup)
     }
@@ -2908,7 +2914,13 @@ impl TypeEnvironment {
     /// Check conformance while charging the caller before each identity or
     /// ancestry-position comparison. The caller's error is returned unchanged
     /// and stops the query before that comparison.
-    #[implements("FR-113-AC-9")]
+    #[implements(
+        "FR-113-AC-10",
+        "FR-113-AC-11",
+        "FR-113-AC-12",
+        "FR-113-AC-13",
+        "FR-113-AC-15"
+    )]
     pub fn conforms_with_work<Error>(
         &self,
         sub: EffectiveId,
@@ -9074,7 +9086,7 @@ mod caller_work_query_tests {
 
     /// Caller denial and cancellation stop the native union-handle and
     /// composite-index lookups before the refused comparison.
-    #[trace("FR-113-AC-9", "TC-912")]
+    #[trace("FR-113-AC-9", "FR-113-AC-11", "FR-113-AC-12", "FR-113-AC-13", "TC-912")]
     #[test]
     fn composite_lookup_charges_each_native_comparison_and_returns_caller_errors() {
         let handle = crate::test_identity::node(1);
@@ -9151,7 +9163,14 @@ mod caller_work_query_tests {
 
     /// Object identity and ancestry comparisons are caller-funded without
     /// changing reflexive, proper-ancestor, or unknown-key results.
-    #[trace("FR-113-AC-9", "TC-912")]
+    #[trace(
+        "FR-113-AC-10",
+        "FR-113-AC-11",
+        "FR-113-AC-12",
+        "FR-113-AC-13",
+        "FR-113-AC-14",
+        "TC-912"
+    )]
     #[test]
     fn conformance_query_charges_native_comparisons_and_preserves_results() {
         let root = crate::test_identity::effective(1);
