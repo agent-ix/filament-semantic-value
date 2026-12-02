@@ -3156,7 +3156,7 @@ impl TypeEnvironment {
             return Ok(true);
         }
         self.ancestry
-            .is_ancestor_with_work(&sub, &sup, before_comparison)
+            .is_ancestor_with_work(sub, sup, before_comparison)
     }
 
     /// Whether composite declaration `sub` conforms to `sup`: reflexive, or

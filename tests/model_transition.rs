@@ -125,7 +125,7 @@ fn retained_bytes_counts_transition_text_and_argument_capacity() {
     let receiver_capacity = receiver.capacity();
 
     let mut first_argument = String::with_capacity(96);
-    first_argument.push_str("1");
+    first_argument.push('1');
     let first_capacity = first_argument.capacity();
     let mut second_argument = String::with_capacity(128);
     second_argument.push_str("[1,2]");

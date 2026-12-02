@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Admission and ordered reads for model supplied navigation extents and population evidence.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::ptr;
 use ix_trace_rs::implements;
 
@@ -674,14 +674,14 @@ pub struct PopulationCatalog<'t, P: Ord + Clone> {
 #[derive(Clone, Debug)]
 enum CatalogTypes<'t> {
     Borrowed(&'t TypeEnvironment),
-    Owned(TypeEnvironment),
+    Owned(Box<TypeEnvironment>),
 }
 
 impl CatalogTypes<'_> {
     fn get(&self) -> &TypeEnvironment {
         match self {
             Self::Borrowed(types) => types,
-            Self::Owned(types) => types,
+            Self::Owned(types) => types.as_ref(),
         }
     }
 }
@@ -982,7 +982,7 @@ impl<P: Ord + Clone> PopulationCatalog<'static, P> {
         types: TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,
     ) -> Result<Self, ManifestFailure<P>> {
-        Self::from_rows_with_types(CatalogTypes::Owned(types), rows)
+        Self::from_rows_with_types(CatalogTypes::Owned(Box::new(types)), rows)
     }
 }
 
