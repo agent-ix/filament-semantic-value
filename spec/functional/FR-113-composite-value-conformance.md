@@ -143,6 +143,11 @@ conformance.
     the callback's typed error unchanged and leaves the environment budget
     unchanged; native limits, cancellation and declaration refusals retain
     their existing failures.
+24. `ObjectTypeDeclaration::key_ref`, `TypeEnvironment::object_type_ref` and
+    `TypeEnvironment::conforms_with_work_ref` SHALL let callers locate the
+    original declaration and fund conformance using borrowed identities. The
+    query invokes the caller before the first comparison and propagates its
+    typed denial unchanged without cloning either key.
 
 ## Acceptance Criteria
 
@@ -164,6 +169,7 @@ conformance.
 | FR-113-AC-14 | The existing `composite` and `conforms` convenience methods use the same lookup paths without a work callback. | Test (TC-912) |
 | FR-113-AC-15 | Caller-funded query work is separate from the environment's admission `work_units` ceiling. | Test (TC-912) |
 | FR-113-AC-16 | `bounded_with_work` requests permission immediately before each charge that passes native cancellation and work-limit checks, returns a typed caller denial unchanged without charging that event, and preserves the existing typed environment limit without invoking the callback when the native ceiling is reached first. | Test (TC-912) |
+| FR-113-AC-17 | A caller obtains the original declaration identity by reference, finds that declaration through `object_type_ref`, and calls `conforms_with_work_ref` without cloning either key before the callback. A callback denial is propagated unchanged before the first comparison. | Test (TC-912) |
 
 ## Dependencies
 

@@ -37,6 +37,10 @@ identity, and refuses invalid or over-limit ancestry.
    Record each exact charge passed to the permission callback, deny one charge
    with a typed caller error, and repeat with sufficient permission but a zero
    native work ceiling.
+6. Keep an `ObjectTypeDeclaration` available to the caller, borrow its key,
+   find the admitted declaration with `object_type_ref`, and issue a funded
+   conformance query with the borrowed key. Deny its first comparison with a
+   typed caller error.
 
 ## Expected Results
 
@@ -57,3 +61,6 @@ identity, and refuses invalid or over-limit ancestry.
    work charge that passes the native cancellation and limit checks. The typed
    caller denial is unchanged; when the native ceiling is reached first, the
    original `EnvironmentLimit` remains and the callback is not invoked.
+6. Borrowed lookup returns the admitted original type, and the conformance
+   callback's typed denial is returned unchanged before the first comparison;
+   neither key is cloned by this path.
