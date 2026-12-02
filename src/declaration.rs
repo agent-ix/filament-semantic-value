@@ -2737,7 +2737,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.entries.is_empty()
     }
 
-    #[implements("FR-137-AC-6")]
+    #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn try_copy_with<E>(
         &self,
         before_visit: &mut impl FnMut() -> Result<(), E>,
