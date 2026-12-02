@@ -13,8 +13,8 @@ use crate::declaration::{
 };
 
 mod funding;
-use funding::{Controlled, Legacy, Policy};
 use crate::native_funding::{FundingFailure, NativeFunding};
+use funding::{Controlled, Legacy, Policy};
 
 /// The side of a navigation relationship.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,21 +123,34 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
                 source,
                 target,
             } = declaration;
-            if reservation.get(&entries, &key).map_err(table_storage)?.is_some() {
+            if reservation
+                .get(&entries, &key)
+                .map_err(table_storage)?
+                .is_some()
+            {
                 return Err(TableRefusal::DuplicateRelationshipKey(key));
             }
-            let mut ends = reservation.begin([(EndSide::Source, &source), (EndSide::Target, &target)]).map_err(table_storage)?;
+            let mut ends = reservation
+                .begin([(EndSide::Source, &source), (EndSide::Target, &target)])
+                .map_err(table_storage)?;
             while let Some((side, end)) = reservation.next(&mut ends).map_err(table_storage)? {
-                if !reservation.known(types, &end.object_type).map_err(table_storage)? {
+                if !reservation
+                    .known(types, &end.object_type)
+                    .map_err(table_storage)?
+                {
                     return Err(TableRefusal::UnknownEndType {
                         relationship: key,
                         side,
-                        object_type: reservation.copy_effective(&end.object_type).map_err(table_storage)?,
+                        object_type: reservation
+                            .copy_effective(&end.object_type)
+                            .map_err(table_storage)?,
                     });
                 }
             }
             drop(ends);
-            reservation.insert(&mut entries, key, (source, target)).map_err(table_storage)?;
+            reservation
+                .insert(&mut entries, key, (source, target))
+                .map_err(table_storage)?;
         }
         Ok(Self { entries })
     }
@@ -147,10 +160,21 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
         self.entries.get(key).cloned()
     }
 
-    fn ends_with<R: Policy<K>>(&self, key: &K, policy: &R) -> Result<Option<(RelationshipEnd, RelationshipEnd)>, StorageFailure> {
-        let Some((source, target)) = policy.get(&self.entries, key)? else { return Ok(None) };
+    fn ends_with<R: Policy<K>>(
+        &self,
+        key: &K,
+        policy: &R,
+    ) -> Result<Option<(RelationshipEnd, RelationshipEnd)>, StorageFailure> {
+        let Some((source, target)) = policy.get(&self.entries, key)? else {
+            return Ok(None);
+        };
         let copy = |end: &RelationshipEnd| -> Result<RelationshipEnd, StorageFailure> {
-            Ok(RelationshipEnd { object_type: policy.copy_effective(&end.object_type)?, unique: end.unique, ordered: end.ordered, multi_valued: end.multi_valued })
+            Ok(RelationshipEnd {
+                object_type: policy.copy_effective(&end.object_type)?,
+                unique: end.unique,
+                ordered: end.ordered,
+                multi_valued: end.multi_valued,
+            })
         };
         Ok(Some((copy(source)?, copy(target)?)))
     }
@@ -359,63 +383,162 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
         reservation: &R,
     ) -> Result<Self, ExtentRefusal<K>> {
         let mut admitted = OrderedIndex::default();
-        let mut extents = reservation.begin(extents).map_err(extent_storage)?.enumerate();
-        while let Some((extent_index, extent)) = reservation.next(&mut extents).map_err(extent_storage)? {
-            let RelationshipExtent { relationship, complete, instances } = extent;
-            let Some((source_end, target_end)) = table.ends_with(&relationship, reservation).map_err(extent_storage)? else {
-                return Err(ExtentRefusal::NotNavigationRelationship { relationship, extent_index });
+        let mut extents = reservation
+            .begin(extents)
+            .map_err(extent_storage)?
+            .enumerate();
+        while let Some((extent_index, extent)) =
+            reservation.next(&mut extents).map_err(extent_storage)?
+        {
+            let RelationshipExtent {
+                relationship,
+                complete,
+                instances,
+            } = extent;
+            let Some((source_end, target_end)) = table
+                .ends_with(&relationship, reservation)
+                .map_err(extent_storage)?
+            else {
+                return Err(ExtentRefusal::NotNavigationRelationship {
+                    relationship,
+                    extent_index,
+                });
             };
-            if reservation.get(&admitted, &relationship).map_err(extent_storage)?.is_some() {
-                return Err(ExtentRefusal::DuplicateExtent { relationship, extent_index });
+            if reservation
+                .get(&admitted, &relationship)
+                .map_err(extent_storage)?
+                .is_some()
+            {
+                return Err(ExtentRefusal::DuplicateExtent {
+                    relationship,
+                    extent_index,
+                });
             }
-            let mut original = reservation.begin(instances.iter()).map_err(extent_storage)?.enumerate();
-            while let Some((instance_index, instance)) = reservation.next(&mut original).map_err(extent_storage)? {
-                let mut ends = reservation.begin([
-                    (EndSide::Source, instance.source.object_type(), &source_end.object_type),
-                    (EndSide::Target, instance.target.object_type(), &target_end.object_type),
-                ]).map_err(extent_storage)?;
-                while let Some((side, actual, declared)) = reservation.next(&mut ends).map_err(extent_storage)? {
+            let mut original = reservation
+                .begin(instances.iter())
+                .map_err(extent_storage)?
+                .enumerate();
+            while let Some((instance_index, instance)) =
+                reservation.next(&mut original).map_err(extent_storage)?
+            {
+                let mut ends = reservation
+                    .begin([
+                        (
+                            EndSide::Source,
+                            instance.source.object_type(),
+                            &source_end.object_type,
+                        ),
+                        (
+                            EndSide::Target,
+                            instance.target.object_type(),
+                            &target_end.object_type,
+                        ),
+                    ])
+                    .map_err(extent_storage)?;
+                while let Some((side, actual, declared)) =
+                    reservation.next(&mut ends).map_err(extent_storage)?
+                {
                     if !reservation.known(types, actual).map_err(extent_storage)?
-                        || !reservation.conforms(types, actual, declared).map_err(extent_storage)? {
+                        || !reservation
+                            .conforms(types, actual, declared)
+                            .map_err(extent_storage)?
+                    {
                         return Err(ExtentRefusal::EndTypeMismatch {
-                            relationship, extent_index, instance_index, side,
-                            actual_type: reservation.copy_effective(actual).map_err(extent_storage)?,
-                            declared_type: reservation.copy_effective(declared).map_err(extent_storage)?,
+                            relationship,
+                            extent_index,
+                            instance_index,
+                            side,
+                            actual_type: reservation
+                                .copy_effective(actual)
+                                .map_err(extent_storage)?,
+                            declared_type: reservation
+                                .copy_effective(declared)
+                                .map_err(extent_storage)?,
                         });
                     }
                 }
                 if source_end.unique || target_end.unique {
-                    let mut earlier = reservation.begin(instances[..instance_index].iter()).map_err(extent_storage)?;
-                    while let Some(prior) = reservation.next(&mut earlier).map_err(extent_storage)? {
-                        if reservation.references(&prior.source, &instance.source).map_err(extent_storage)?.is_eq()
-                            && reservation.references(&prior.target, &instance.target).map_err(extent_storage)?.is_eq() {
-                            return Err(ExtentRefusal::DuplicateTriple { relationship, extent_index, instance_index });
+                    let mut earlier = reservation
+                        .begin(instances[..instance_index].iter())
+                        .map_err(extent_storage)?;
+                    while let Some(prior) =
+                        reservation.next(&mut earlier).map_err(extent_storage)?
+                    {
+                        if reservation
+                            .references(&prior.source, &instance.source)
+                            .map_err(extent_storage)?
+                            .is_eq()
+                            && reservation
+                                .references(&prior.target, &instance.target)
+                                .map_err(extent_storage)?
+                                .is_eq()
+                        {
+                            return Err(ExtentRefusal::DuplicateTriple {
+                                relationship,
+                                extent_index,
+                                instance_index,
+                            });
                         }
                     }
                 }
-                let mut ends = reservation.begin([
-                    (EndSide::Source, &source_end, instance.positions.source),
-                    (EndSide::Target, &target_end, instance.positions.target),
-                ]).map_err(extent_storage)?;
-                while let Some((side, end, position)) = reservation.next(&mut ends).map_err(extent_storage)? {
+                let mut ends = reservation
+                    .begin([
+                        (EndSide::Source, &source_end, instance.positions.source),
+                        (EndSide::Target, &target_end, instance.positions.target),
+                    ])
+                    .map_err(extent_storage)?;
+                while let Some((side, end, position)) =
+                    reservation.next(&mut ends).map_err(extent_storage)?
+                {
                     if end.ordered && end.multi_valued {
                         let Some(position) = position else {
-                            return Err(ExtentRefusal::MissingPosition { relationship, extent_index, instance_index, side });
+                            return Err(ExtentRefusal::MissingPosition {
+                                relationship,
+                                extent_index,
+                                instance_index,
+                                side,
+                            });
                         };
-                        let mut earlier = reservation.begin(instances[..instance_index].iter()).map_err(extent_storage)?.enumerate();
-                        while let Some((earlier_instance_index, prior)) = reservation.next(&mut earlier).map_err(extent_storage)? {
+                        let mut earlier = reservation
+                            .begin(instances[..instance_index].iter())
+                            .map_err(extent_storage)?
+                            .enumerate();
+                        while let Some((earlier_instance_index, prior)) =
+                            reservation.next(&mut earlier).map_err(extent_storage)?
+                        {
                             let repeated = match side {
-                                EndSide::Source => reservation.references(&prior.target, &instance.target).map_err(extent_storage)?.is_eq()
-                                    && prior.positions.source == Some(position),
-                                EndSide::Target => reservation.references(&prior.source, &instance.source).map_err(extent_storage)?.is_eq()
-                                    && prior.positions.target == Some(position),
+                                EndSide::Source => {
+                                    reservation
+                                        .references(&prior.target, &instance.target)
+                                        .map_err(extent_storage)?
+                                        .is_eq()
+                                        && prior.positions.source == Some(position)
+                                }
+                                EndSide::Target => {
+                                    reservation
+                                        .references(&prior.source, &instance.source)
+                                        .map_err(extent_storage)?
+                                        .is_eq()
+                                        && prior.positions.target == Some(position)
+                                }
                             };
                             if repeated {
-                                return Err(ExtentRefusal::DuplicatePosition { relationship, extent_index, instance_index, side, earlier_instance_index });
+                                return Err(ExtentRefusal::DuplicatePosition {
+                                    relationship,
+                                    extent_index,
+                                    instance_index,
+                                    side,
+                                    earlier_instance_index,
+                                });
                             }
                         }
                     } else if position.is_some() {
-                        return Err(ExtentRefusal::UnexpectedPosition { relationship, extent_index, instance_index, side });
+                        return Err(ExtentRefusal::UnexpectedPosition {
+                            relationship,
+                            extent_index,
+                            instance_index,
+                            side,
+                        });
                     }
                 }
             }
@@ -423,47 +546,106 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
             reserve_elements(&mut links, instances.len(), reservation).map_err(extent_storage)?;
             let mut original = reservation.begin(instances).map_err(extent_storage)?;
             while let Some(instance) = reservation.next(&mut original).map_err(extent_storage)? {
-                reservation.push(&mut links, StoredLink { source: instance.source, target: instance.target, positions: instance.positions }).map_err(extent_storage)?;
+                reservation
+                    .push(
+                        &mut links,
+                        StoredLink {
+                            source: instance.source,
+                            target: instance.target,
+                            positions: instance.positions,
+                        },
+                    )
+                    .map_err(extent_storage)?;
             }
-            funding::sort(&mut links, &mut |units| reservation.work(units), &mut |left, right| {
-                let order = reservation.references(&left.source, &right.source)?;
-                if order.is_eq() { reservation.references(&left.target, &right.target) } else { Ok(order) }
-            }).map_err(extent_storage)?;
+            funding::sort(
+                &mut links,
+                &mut |units| reservation.work(units),
+                &mut |left, right| {
+                    let order = reservation.references(&left.source, &right.source)?;
+                    if order.is_eq() {
+                        reservation.references(&left.target, &right.target)
+                    } else {
+                        Ok(order)
+                    }
+                },
+            )
+            .map_err(extent_storage)?;
             let mut targets = Vec::new();
             reserve_elements(&mut targets, links.len(), reservation).map_err(extent_storage)?;
             let mut source = reservation.begin(0..links.len()).map_err(extent_storage)?;
             while let Some(index) = reservation.next(&mut source).map_err(extent_storage)? {
-                reservation.push(&mut targets, index).map_err(extent_storage)?;
+                reservation
+                    .push(&mut targets, index)
+                    .map_err(extent_storage)?;
             }
-            funding::sort(&mut targets, &mut |units| reservation.work(units), &mut |&a, &b| {
-                let left = &links[a]; let right = &links[b];
-                let order = reservation.references(&left.source, &right.source)?;
-                if !order.is_eq() { return Ok(order) }
-                let order = if target_end.ordered && target_end.multi_valued {
+            funding::sort(
+                &mut targets,
+                &mut |units| reservation.work(units),
+                &mut |&a, &b| {
+                    let left = &links[a];
+                    let right = &links[b];
+                    let order = reservation.references(&left.source, &right.source)?;
+                    if !order.is_eq() {
+                        return Ok(order);
+                    }
+                    let order = if target_end.ordered && target_end.multi_valued {
+                        reservation.work(1)?;
+                        left.positions.target.cmp(&right.positions.target)
+                    } else {
+                        reservation.references(&left.target, &right.target)?
+                    };
+                    if !order.is_eq() {
+                        return Ok(order);
+                    }
                     reservation.work(1)?;
-                    left.positions.target.cmp(&right.positions.target)
-                } else { reservation.references(&left.target, &right.target)? };
-                if !order.is_eq() { return Ok(order) }
-                reservation.work(1)?; Ok(a.cmp(&b))
-            }).map_err(extent_storage)?;
+                    Ok(a.cmp(&b))
+                },
+            )
+            .map_err(extent_storage)?;
             let mut sources = Vec::new();
             reserve_elements(&mut sources, links.len(), reservation).map_err(extent_storage)?;
             let mut source = reservation.begin(0..links.len()).map_err(extent_storage)?;
             while let Some(index) = reservation.next(&mut source).map_err(extent_storage)? {
-                reservation.push(&mut sources, index).map_err(extent_storage)?;
+                reservation
+                    .push(&mut sources, index)
+                    .map_err(extent_storage)?;
             }
-            funding::sort(&mut sources, &mut |units| reservation.work(units), &mut |&a, &b| {
-                let left = &links[a]; let right = &links[b];
-                let order = reservation.references(&left.target, &right.target)?;
-                if !order.is_eq() { return Ok(order) }
-                let order = if source_end.ordered && source_end.multi_valued {
+            funding::sort(
+                &mut sources,
+                &mut |units| reservation.work(units),
+                &mut |&a, &b| {
+                    let left = &links[a];
+                    let right = &links[b];
+                    let order = reservation.references(&left.target, &right.target)?;
+                    if !order.is_eq() {
+                        return Ok(order);
+                    }
+                    let order = if source_end.ordered && source_end.multi_valued {
+                        reservation.work(1)?;
+                        left.positions.source.cmp(&right.positions.source)
+                    } else {
+                        reservation.references(&left.source, &right.source)?
+                    };
+                    if !order.is_eq() {
+                        return Ok(order);
+                    }
                     reservation.work(1)?;
-                    left.positions.source.cmp(&right.positions.source)
-                } else { reservation.references(&left.source, &right.source)? };
-                if !order.is_eq() { return Ok(order) }
-                reservation.work(1)?; Ok(a.cmp(&b))
-            }).map_err(extent_storage)?;
-            reservation.insert(&mut admitted, relationship, StoredExtent { complete, links, targets, sources }).map_err(extent_storage)?;
+                    Ok(a.cmp(&b))
+                },
+            )
+            .map_err(extent_storage)?;
+            reservation
+                .insert(
+                    &mut admitted,
+                    relationship,
+                    StoredExtent {
+                        complete,
+                        links,
+                        targets,
+                        sources,
+                    },
+                )
+                .map_err(extent_storage)?;
         }
         Ok(Self { extents: admitted })
     }
@@ -602,14 +784,26 @@ impl<P: Ord> PopulationEntry<P> {
         while let Some(object_type) = reservation.next(&mut source).map_err(entry_storage)? {
             let mut earlier = reservation.begin(covered.iter()).map_err(entry_storage)?;
             while let Some(prior) = reservation.next(&mut earlier).map_err(entry_storage)? {
-                if reservation.effective(prior, &object_type).map_err(entry_storage)?.is_eq() {
+                if reservation
+                    .effective(prior, &object_type)
+                    .map_err(entry_storage)?
+                    .is_eq()
+                {
                     return Err(PopulationEntryFailure::DuplicateCoveredType(object_type));
                 }
             }
-            reservation.push(&mut covered, object_type).map_err(entry_storage)?;
+            reservation
+                .push(&mut covered, object_type)
+                .map_err(entry_storage)?;
         }
-        if covered.is_empty() { return Err(PopulationEntryFailure::EmptyCoveredTypes) }
-        Ok(Self { population, covered_types: covered, complete })
+        if covered.is_empty() {
+            return Err(PopulationEntryFailure::EmptyCoveredTypes);
+        }
+        Ok(Self {
+            population,
+            covered_types: covered,
+            complete,
+        })
     }
 
     /// Copy an admitted row using its original population-key owner.
@@ -641,7 +835,11 @@ impl<P: Ord> PopulationEntry<P> {
             let value = funding.effective(value)?;
             funding.push(&mut covered_types, value)?;
         }
-        Ok(Self { population, covered_types, complete: self.complete })
+        Ok(Self {
+            population,
+            covered_types,
+            complete: self.complete,
+        })
     }
 
     /// The caller supplied population identity.
@@ -754,7 +952,9 @@ pub trait TypeEnvironmentOwner: core::fmt::Debug + Send + Sync {
 }
 
 impl TypeEnvironmentOwner for TypeEnvironment {
-    fn type_environment(&self) -> &TypeEnvironment { self }
+    fn type_environment(&self) -> &TypeEnvironment {
+        self
+    }
 }
 
 impl CatalogTypes<'_> {
@@ -834,7 +1034,12 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
         row_limit: usize,
         reservation: &R,
     ) -> Result<ManifestOutcome<'t, P, E::Error>, ManifestFailure<P>> {
-        Self::admit(CatalogTypes::Borrowed(types), enumerator, row_limit, &Legacy(reservation))
+        Self::admit(
+            CatalogTypes::Borrowed(types),
+            enumerator,
+            row_limit,
+            &Legacy(reservation),
+        )
     }
 
     /// Pull original population rows under the caller's native policy.
@@ -848,9 +1053,17 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
         row_limit: usize,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
-    ) -> Result<Result<ManifestOutcome<'t, P, N::Error>, ManifestFailure<P>>, filament_exact::ValueFundingError<E>> {
+    ) -> Result<
+        Result<ManifestOutcome<'t, P, N::Error>, ManifestFailure<P>>,
+        filament_exact::ValueFundingError<E>,
+    > {
         let policy = Controlled::new(before, compare);
-        policy.finish(Self::admit(CatalogTypes::Borrowed(types), enumerator, row_limit, &policy))
+        policy.finish(Self::admit(
+            CatalogTypes::Borrowed(types),
+            enumerator,
+            row_limit,
+            &policy,
+        ))
     }
 
     fn admit<N: PopulationEnumerator<P>, R: Policy<P>>(
@@ -866,26 +1079,76 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
             match enumerator.next_row() {
                 Ok(None) => {
                     let coverage = build_coverage(types.get(), &rows, reservation)?;
-                    return Ok(ManifestOutcome { state: OutcomeState::Closed(Self { rows, coverage, source_rows, types }) });
+                    return Ok(ManifestOutcome {
+                        state: OutcomeState::Closed(Self {
+                            rows,
+                            coverage,
+                            source_rows,
+                            types,
+                        }),
+                    });
                 }
-                Err(error) => return Ok(ManifestOutcome { state: OutcomeState::Partial(PartialPopulationRows { rows, source_rows, stop: StopReason::EnumeratorError(error), types }) }),
+                Err(error) => {
+                    return Ok(ManifestOutcome {
+                        state: OutcomeState::Partial(PartialPopulationRows {
+                            rows,
+                            source_rows,
+                            stop: StopReason::EnumeratorError(error),
+                            types,
+                        }),
+                    })
+                }
                 Ok(Some(row)) => {
-                    source_rows = source_rows.checked_add(1).ok_or_else(|| ManifestFailure::Capacity(StorageRequest::new(1, StorageUnit::AdditionalElements)))?;
+                    source_rows = source_rows.checked_add(1).ok_or_else(|| {
+                        ManifestFailure::Capacity(StorageRequest::new(
+                            1,
+                            StorageUnit::AdditionalElements,
+                        ))
+                    })?;
                     if rows.len() == row_limit {
-                        return Ok(ManifestOutcome { state: OutcomeState::Partial(PartialPopulationRows { rows, source_rows, stop: StopReason::RowLimit { limit: row_limit }, types }) });
+                        return Ok(ManifestOutcome {
+                            state: OutcomeState::Partial(PartialPopulationRows {
+                                rows,
+                                source_rows,
+                                stop: StopReason::RowLimit { limit: row_limit },
+                                types,
+                            }),
+                        });
                     }
-                    let position = crate::declaration::ordered_position(rows.len(), |index| reservation.keys(&rows[index].population, &row.population)).map_err(manifest_storage)?;
-                    let position = match position { Ok(_) => return Err(ManifestFailure::DuplicatePopulation(row.population)), Err(position) => position };
-                    let mut covered = reservation.begin(row.covered_types.iter()).map_err(manifest_storage)?;
-                    while let Some(covered_type) = reservation.next(&mut covered).map_err(manifest_storage)? {
-                        if !reservation.known(types.get(), covered_type).map_err(manifest_storage)? {
-                            let covered_type = reservation.copy_effective(covered_type).map_err(manifest_storage)?;
-                            return Err(ManifestFailure::UnknownCoveredType { population: row.population, covered_type });
+                    let position = crate::declaration::ordered_position(rows.len(), |index| {
+                        reservation.keys(&rows[index].population, &row.population)
+                    })
+                    .map_err(manifest_storage)?;
+                    let position = match position {
+                        Ok(_) => return Err(ManifestFailure::DuplicatePopulation(row.population)),
+                        Err(position) => position,
+                    };
+                    let mut covered = reservation
+                        .begin(row.covered_types.iter())
+                        .map_err(manifest_storage)?;
+                    while let Some(covered_type) =
+                        reservation.next(&mut covered).map_err(manifest_storage)?
+                    {
+                        if !reservation
+                            .known(types.get(), covered_type)
+                            .map_err(manifest_storage)?
+                        {
+                            let covered_type = reservation
+                                .copy_effective(covered_type)
+                                .map_err(manifest_storage)?;
+                            return Err(ManifestFailure::UnknownCoveredType {
+                                population: row.population,
+                                covered_type,
+                            });
                         }
                     }
-                    reservation.initialize(core::mem::size_of::<PopulationEntry<P>>()).map_err(manifest_storage)?;
+                    reservation
+                        .initialize(core::mem::size_of::<PopulationEntry<P>>())
+                        .map_err(manifest_storage)?;
                     reserve_elements(&mut rows, 1, reservation).map_err(manifest_storage)?;
-                    reservation.work(rows.len() - position).map_err(manifest_storage)?;
+                    reservation
+                        .work(rows.len() - position)
+                        .map_err(manifest_storage)?;
                     rows.insert(position, row);
                 }
             }
@@ -904,7 +1167,10 @@ impl<P: Ord + Clone> ClosedPopulationManifest<'static, P> {
         row_limit: usize,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
-    ) -> Result<Result<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>>, filament_exact::ValueFundingError<E>> {
+    ) -> Result<
+        Result<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>>,
+        filament_exact::ValueFundingError<E>,
+    > {
         Self::from_retained_enumerator_with_funding(types, enumerator, row_limit, before, compare)
     }
 
@@ -919,9 +1185,17 @@ impl<P: Ord + Clone> ClosedPopulationManifest<'static, P> {
         row_limit: usize,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
-    ) -> Result<Result<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>>, filament_exact::ValueFundingError<E>> {
+    ) -> Result<
+        Result<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>>,
+        filament_exact::ValueFundingError<E>,
+    > {
         let policy = Controlled::new(before, compare);
-        policy.finish(Self::admit(CatalogTypes::Shared(owner), enumerator, row_limit, &policy))
+        policy.finish(Self::admit(
+            CatalogTypes::Shared(owner),
+            enumerator,
+            row_limit,
+            &policy,
+        ))
     }
 }
 
@@ -938,26 +1212,44 @@ fn build_coverage<P: Ord, R: Policy<P>>(
     reservation: &R,
 ) -> Result<Vec<(EffectiveId, bool)>, ManifestFailure<P>> {
     let mut coverage = Vec::new();
-    let mut declared = reservation.begin(types.object_types()).map_err(manifest_storage)?;
+    let mut declared = reservation
+        .begin(types.object_types())
+        .map_err(manifest_storage)?;
     while let Some(declared) = reservation.next(&mut declared).map_err(manifest_storage)? {
         let actual = declared.key_ref();
         let mut any = false;
         let mut all_complete = true;
         let mut source = reservation.begin(rows.iter()).map_err(manifest_storage)?;
         while let Some(row) = reservation.next(&mut source).map_err(manifest_storage)? {
-            let mut members = reservation.begin(row.covered_types.iter()).map_err(manifest_storage)?;
+            let mut members = reservation
+                .begin(row.covered_types.iter())
+                .map_err(manifest_storage)?;
             while let Some(member) = reservation.next(&mut members).map_err(manifest_storage)? {
-                if reservation.conforms(types, actual, member).map_err(manifest_storage)? {
-                    any = true; all_complete &= row.complete; break;
+                if reservation
+                    .conforms(types, actual, member)
+                    .map_err(manifest_storage)?
+                {
+                    any = true;
+                    all_complete &= row.complete;
+                    break;
                 }
             }
         }
         if any {
-            let actual = reservation.copy_effective(actual).map_err(manifest_storage)?;
-            reservation.push(&mut coverage, (actual, all_complete)).map_err(manifest_storage)?;
+            let actual = reservation
+                .copy_effective(actual)
+                .map_err(manifest_storage)?;
+            reservation
+                .push(&mut coverage, (actual, all_complete))
+                .map_err(manifest_storage)?;
         }
     }
-    funding::sort(&mut coverage, &mut |units| reservation.work(units), &mut |(a,_),(b,_)| reservation.effective(a,b)).map_err(manifest_storage)?;
+    funding::sort(
+        &mut coverage,
+        &mut |units| reservation.work(units),
+        &mut |(a, _), (b, _)| reservation.effective(a, b),
+    )
+    .map_err(manifest_storage)?;
     Ok(coverage)
 }
 
@@ -978,7 +1270,11 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
         types: &'t TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,
     ) -> Result<Self, ManifestFailure<P>> {
-        Self::from_rows_with_types(CatalogTypes::Borrowed(types), rows, &Legacy(&GlobalReservations))
+        Self::from_rows_with_types(
+            CatalogTypes::Borrowed(types),
+            rows,
+            &Legacy(&GlobalReservations),
+        )
     }
 
     fn from_rows_with_types<R: Policy<P>>(
@@ -990,32 +1286,67 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
         let mut declarations = Vec::new();
         let mut source = reservation.begin(rows).map_err(manifest_storage)?;
         while let Some(row) = reservation.next(&mut source).map_err(manifest_storage)? {
-            reservation.push(&mut declarations, PopulationDeclaration { population: row.population, covered_types: row.covered_types }).map_err(manifest_storage)?;
+            reservation
+                .push(
+                    &mut declarations,
+                    PopulationDeclaration {
+                        population: row.population,
+                        covered_types: row.covered_types,
+                    },
+                )
+                .map_err(manifest_storage)?;
         }
         let rows = declarations;
         let mut coverage: Vec<(EffectiveId, Vec<usize>)> = Vec::new();
-        let mut source = reservation.begin(environment.object_types()).map_err(manifest_storage)?;
+        let mut source = reservation
+            .begin(environment.object_types())
+            .map_err(manifest_storage)?;
         while let Some(declared) = reservation.next(&mut source).map_err(manifest_storage)? {
             let actual = declared.key_ref();
             let mut row_indices = Vec::new();
-            let mut source = reservation.begin(rows.iter()).map_err(manifest_storage)?.enumerate();
-            while let Some((index, row)) = reservation.next(&mut source).map_err(manifest_storage)? {
-                let mut members = reservation.begin(row.covered_types.iter()).map_err(manifest_storage)?;
+            let mut source = reservation
+                .begin(rows.iter())
+                .map_err(manifest_storage)?
+                .enumerate();
+            while let Some((index, row)) =
+                reservation.next(&mut source).map_err(manifest_storage)?
+            {
+                let mut members = reservation
+                    .begin(row.covered_types.iter())
+                    .map_err(manifest_storage)?;
                 while let Some(member) = reservation.next(&mut members).map_err(manifest_storage)? {
-                    if reservation.conforms(environment, actual, member).map_err(manifest_storage)? {
-                        reservation.push(&mut row_indices, index).map_err(manifest_storage)?;
+                    if reservation
+                        .conforms(environment, actual, member)
+                        .map_err(manifest_storage)?
+                    {
+                        reservation
+                            .push(&mut row_indices, index)
+                            .map_err(manifest_storage)?;
                         break;
                     }
                 }
             }
             if !row_indices.is_empty() {
-                let actual = reservation.copy_effective(actual).map_err(manifest_storage)?;
-                reservation.push(&mut coverage, (actual, row_indices)).map_err(manifest_storage)?;
+                let actual = reservation
+                    .copy_effective(actual)
+                    .map_err(manifest_storage)?;
+                reservation
+                    .push(&mut coverage, (actual, row_indices))
+                    .map_err(manifest_storage)?;
             }
         }
         drop(source);
-        funding::sort(&mut coverage, &mut |units| reservation.work(units), &mut |(a,_),(b,_)| reservation.effective(a,b)).map_err(manifest_storage)?;
-        Ok(Self { rows, coverage, types })
+        funding::sort(
+            &mut coverage,
+            &mut |units| reservation.work(units),
+            &mut |(a, _), (b, _)| reservation.effective(a, b),
+        )
+        .map_err(manifest_storage)?;
+        Ok(Self {
+            rows,
+            coverage,
+            types,
+        })
     }
 
     /// The exact environment used to validate and index this catalog.
@@ -1042,7 +1373,10 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
         complete_populations: impl IntoIterator<Item = P>,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
-    ) -> Result<Result<PopulationStateView<'_, 't, P>, PopulationStateRefusal<P>>, filament_exact::ValueFundingError<E>> {
+    ) -> Result<
+        Result<PopulationStateView<'_, 't, P>, PopulationStateRefusal<P>>,
+        filament_exact::ValueFundingError<E>,
+    > {
         let policy = Controlled::new(before, compare);
         policy.finish(self.state_view_native(complete_populations, &policy))
     }
@@ -1052,23 +1386,43 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
         complete_populations: impl IntoIterator<Item = P>,
         policy: &R,
     ) -> Result<PopulationStateView<'_, 't, P>, PopulationStateRefusal<P>> {
-        let storage = |failure| match failure { StorageFailure::Allocation(request) => PopulationStateRefusal::Allocation(request), StorageFailure::Capacity(request) => PopulationStateRefusal::Capacity(request) };
+        let storage = |failure| match failure {
+            StorageFailure::Allocation(request) => PopulationStateRefusal::Allocation(request),
+            StorageFailure::Capacity(request) => PopulationStateRefusal::Capacity(request),
+        };
         let mut complete = Vec::new();
         let mut source = policy.begin(complete_populations).map_err(storage)?;
         while let Some(population) = policy.next(&mut source).map_err(storage)? {
             let mut earlier = policy.begin(complete.iter()).map_err(storage)?;
             while let Some(prior) = policy.next(&mut earlier).map_err(storage)? {
                 if policy.keys(prior, &population).map_err(storage)?.is_eq() {
-                    return Err(PopulationStateRefusal::DuplicateCompletePopulation(population));
+                    return Err(PopulationStateRefusal::DuplicateCompletePopulation(
+                        population,
+                    ));
                 }
             }
-            if crate::declaration::ordered_position(self.rows.len(), |index| policy.keys(&self.rows[index].population, &population)).map_err(storage)?.is_err() {
-                return Err(PopulationStateRefusal::UnknownCompletePopulation(population));
+            if crate::declaration::ordered_position(self.rows.len(), |index| {
+                policy.keys(&self.rows[index].population, &population)
+            })
+            .map_err(storage)?
+            .is_err()
+            {
+                return Err(PopulationStateRefusal::UnknownCompletePopulation(
+                    population,
+                ));
             }
             policy.push(&mut complete, population).map_err(storage)?;
         }
-        funding::sort(&mut complete, &mut |units| policy.work(units), &mut |a,b| policy.keys(a,b)).map_err(storage)?;
-        Ok(PopulationStateView { catalog: self, complete })
+        funding::sort(
+            &mut complete,
+            &mut |units| policy.work(units),
+            &mut |a, b| policy.keys(a, b),
+        )
+        .map_err(storage)?;
+        Ok(PopulationStateView {
+            catalog: self,
+            complete,
+        })
     }
 
     /// Population identities indexed as covering `actual`, in identity order.
@@ -1091,7 +1445,11 @@ impl<P: Ord + Clone> PopulationCatalog<'static, P> {
         types: TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,
     ) -> Result<Self, ManifestFailure<P>> {
-        Self::from_rows_with_types(CatalogTypes::Owned(Box::new(types)), rows, &Legacy(&GlobalReservations))
+        Self::from_rows_with_types(
+            CatalogTypes::Owned(Box::new(types)),
+            rows,
+            &Legacy(&GlobalReservations),
+        )
     }
 }
 
@@ -1208,9 +1566,12 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
     #[implements("FR-119-AC-25")]
     pub fn into_catalog(self) -> Result<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>> {
         match self.state {
-            OutcomeState::Closed(closed) => {
-                PopulationCatalog::from_rows_with_types(closed.types, closed.rows, &Legacy(&GlobalReservations)).map(Some)
-            }
+            OutcomeState::Closed(closed) => PopulationCatalog::from_rows_with_types(
+                closed.types,
+                closed.rows,
+                &Legacy(&GlobalReservations),
+            )
+            .map(Some),
             OutcomeState::Partial(_) => Ok(None),
         }
     }
@@ -1224,10 +1585,16 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
         self,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), F>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, F>,
-    ) -> Result<Result<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>>, filament_exact::ValueFundingError<F>> {
+    ) -> Result<
+        Result<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>>,
+        filament_exact::ValueFundingError<F>,
+    > {
         let policy = Controlled::new(before, compare);
         let result = match self.state {
-            OutcomeState::Closed(closed) => PopulationCatalog::from_rows_with_types(closed.types, closed.rows, &policy).map(Some),
+            OutcomeState::Closed(closed) => {
+                PopulationCatalog::from_rows_with_types(closed.types, closed.rows, &policy)
+                    .map(Some)
+            }
             OutcomeState::Partial(_) => Ok(None),
         };
         policy.finish(result)
@@ -1240,7 +1607,8 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
     ) -> Result<Option<PopulationCatalog<'static, P>>, ManifestFailure<P>> {
         match self.state {
             OutcomeState::Closed(closed) => {
-                PopulationCatalog::from_rows_owned(closed.types.get().clone(), closed.rows).map(Some)
+                PopulationCatalog::from_rows_owned(closed.types.get().clone(), closed.rows)
+                    .map(Some)
             }
             OutcomeState::Partial(_) => Ok(None),
         }

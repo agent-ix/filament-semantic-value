@@ -339,7 +339,6 @@ pub trait CatalogCoded: core::fmt::Debug + Send + Sync + 'static {
     ) -> Result<Option<()>, projection::ProjectionFailure> {
         Err(projection::ProjectionUnavailable.into())
     }
-
 }
 
 /// ADR-013 O-16: a family-owned evaluation-time undefined cause,
@@ -360,7 +359,6 @@ pub trait UndefinedCoded: core::fmt::Debug + Send + Sync + 'static {
     ) -> Result<UndefinedReason, projection::ProjectionFailure> {
         Err(projection::ProjectionUnavailable.into())
     }
-
 
     /// The producing family's prefix, separate from the published reason.
     fn catalog_prefix(&self) -> Option<&'static str> {

@@ -3,7 +3,9 @@
 
 use alloc::string::String;
 use core::fmt::{self, Write};
-use filament_exact::{Integer, IntegerDecimalError, ReservationDenied, ValueFundingError, ValueFundingRequest};
+use filament_exact::{
+    Integer, IntegerDecimalError, ReservationDenied, ValueFundingError, ValueFundingRequest,
+};
 
 use super::{CatalogCoded, UndefinedCoded, UndefinedReason};
 use crate::declaration::{OrderedIndex, StorageFailure, StorageRequest, StorageUnit};
@@ -27,26 +29,41 @@ pub enum ProjectionFailure {
     Funding(ValueFundingError<ReservationDenied>),
 }
 impl From<FundingFailure<ReservationDenied>> for ProjectionFailure {
-    fn from(failure: FundingFailure<ReservationDenied>) -> Self { Self::Funding(failure.into_value()) }
+    fn from(failure: FundingFailure<ReservationDenied>) -> Self {
+        Self::Funding(failure.into_value())
+    }
 }
 
 /// The actual controlled field storage, in the native lexical field order.
 /// Separately owned strings and newly occupied slots have their own admission.
-#[derive(Clone, Debug, Eq, PartialEq, Default)]
+#[derive(Clone, Eq, PartialEq, Default)]
 pub struct ProjectedFields {
     entries: OrderedIndex<&'static str, String>,
+}
+impl fmt::Debug for ProjectedFields {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.entries.debug_as_map().fmt(formatter)
+    }
 }
 impl ProjectedFields {
     /// Borrow all materialized fields without allocating or copying payloads.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&'static str, &str)> + '_ {
-        self.entries.iter().map(|(key,value)| (*key, value.as_str()))
+        self.entries
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
     }
     /// Borrow one materialized value. Later reads have their own caller policy.
-    pub fn get(&self, name: &'static str) -> Option<&str> { self.entries.get(&name).map(String::as_str) }
+    pub fn get(&self, name: &'static str) -> Option<&str> {
+        self.entries.get(&name).map(String::as_str)
+    }
     /// Number of actual materialized fields.
-    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
     /// Whether no field was materialized.
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 /// The native controlled counterpart of the family's undefined record.
@@ -75,15 +92,27 @@ impl FieldFormatter<'_> {
         name: &'static str,
         write: &mut dyn FnMut(&mut NativeFormatter<'_>) -> Result<(), ProjectionFailure>,
     ) -> Result<(), ProjectionFailure> {
-        if let Some(stop) = &self.stop { return Err(stop.clone()) }
-        let mut output = NativeFormatter { funding: NativeFunding::new(&mut *self.before), text: String::new(), stop: &mut self.stop };
+        if let Some(stop) = &self.stop {
+            return Err(stop.clone());
+        }
+        let mut output = NativeFormatter {
+            funding: NativeFunding::new(&mut *self.before),
+            text: String::new(),
+            stop: &mut self.stop,
+        };
         let written = write(&mut output);
         if let Err(stop) = written {
             output.stop.get_or_insert(stop.clone());
             return Err(stop);
         }
-        if let Some(stop) = output.stop.as_ref() { return Err(stop.clone()) }
-        let NativeFormatter { funding, text, stop } = output;
+        if let Some(stop) = output.stop.as_ref() {
+            return Err(stop.clone());
+        }
+        let NativeFormatter {
+            funding,
+            text,
+            stop,
+        } = output;
         if let Err(failure) = funding.insert(&mut self.fields.entries, name, text) {
             let failure = ProjectionFailure::from(failure);
             stop.get_or_insert(failure.clone());
@@ -109,8 +138,13 @@ pub struct NativeFormatter<'a> {
     stop: &'a mut Option<ProjectionFailure>,
 }
 impl NativeFormatter<'_> {
-    fn admitted<T>(&mut self, result: Result<T, FundingFailure<ReservationDenied>>) -> Result<T, ProjectionFailure> {
-        if let Some(stop) = self.stop.as_ref() { return Err(stop.clone()) }
+    fn admitted<T>(
+        &mut self,
+        result: Result<T, FundingFailure<ReservationDenied>>,
+    ) -> Result<T, ProjectionFailure> {
+        if let Some(stop) = self.stop.as_ref() {
+            return Err(stop.clone());
+        }
         result.map_err(|failure| {
             let failure = ProjectionFailure::from(failure);
             self.stop.get_or_insert(failure.clone());
@@ -118,14 +152,28 @@ impl NativeFormatter<'_> {
         })
     }
     fn append(&mut self, text: &str) -> Result<(), FundingFailure<ReservationDenied>> {
-        let needed = self.text.len().checked_add(text.len()).ok_or(StorageFailure::Capacity(StorageRequest::new(usize::MAX, StorageUnit::Bytes)))?;
-        let growth = crate::declaration::native_growth::<u8>(self.text.len(), self.text.capacity(), text.len(), StorageRequest::new(usize::MAX, StorageUnit::Bytes))?;
+        let needed = self
+            .text
+            .len()
+            .checked_add(text.len())
+            .ok_or(StorageFailure::Capacity(StorageRequest::new(
+                usize::MAX,
+                StorageUnit::Bytes,
+            )))?;
+        let growth = crate::declaration::native_growth::<u8>(
+            self.text.len(),
+            self.text.capacity(),
+            text.len(),
+            StorageRequest::new(usize::MAX, StorageUnit::Bytes),
+        )?;
         self.funding.work(text.len())?;
         self.funding.initialize(text.len())?;
         if let Some((additional, bytes)) = growth {
             self.funding.work(self.text.len())?;
             self.funding.allocation(bytes)?;
-            self.text.try_reserve_exact(additional).map_err(|_| StorageFailure::Allocation(StorageRequest::new(bytes, StorageUnit::Bytes)))?;
+            self.text.try_reserve_exact(additional).map_err(|_| {
+                StorageFailure::Allocation(StorageRequest::new(bytes, StorageUnit::Bytes))
+            })?;
         }
         debug_assert!(needed <= self.text.capacity());
         self.text.push_str(text);
@@ -135,7 +183,9 @@ impl NativeFormatter<'_> {
     /// # Errors
     /// Original first stop; an already failed formatter performs no action.
     pub fn text(&mut self, text: &str) -> Result<(), ProjectionFailure> {
-        if let Some(stop) = self.stop.as_ref() { return Err(stop.clone()) }
+        if let Some(stop) = self.stop.as_ref() {
+            return Err(stop.clone());
+        }
         let result = self.append(text);
         self.admitted(result)
     }
@@ -144,14 +194,28 @@ impl NativeFormatter<'_> {
     /// # Errors
     /// Original caller or native decimal allocation/capacity failure.
     pub fn integer(&mut self, value: &Integer) -> Result<(), ProjectionFailure> {
-        if let Some(stop) = self.stop.as_ref() { return Err(stop.clone()) }
+        if let Some(stop) = self.stop.as_ref() {
+            return Err(stop.clone());
+        }
         let rendered = self.funding.decimal_text(value, usize::MAX);
         let rendered = self.admitted(rendered)?;
         let text = match rendered {
             Ok(text) => text,
-            Err(IntegerDecimalError::Allocation { requested }) => return self.admitted(Err(FundingFailure::Storage(StorageFailure::Allocation(StorageRequest::new(requested, StorageUnit::Bytes))))),
-            Err(IntegerDecimalError::ByteLimit { required, .. }) => return self.admitted(Err(FundingFailure::Storage(StorageFailure::Capacity(StorageRequest::new(required, StorageUnit::Bytes))))),
-            Err(IntegerDecimalError::OutputSizeOverflow) => return self.admitted(Err(FundingFailure::Storage(StorageFailure::Capacity(StorageRequest::new(usize::MAX, StorageUnit::Bytes))))),
+            Err(IntegerDecimalError::Allocation { requested }) => {
+                return self.admitted(Err(FundingFailure::Storage(StorageFailure::Allocation(
+                    StorageRequest::new(requested, StorageUnit::Bytes),
+                ))))
+            }
+            Err(IntegerDecimalError::ByteLimit { required, .. }) => {
+                return self.admitted(Err(FundingFailure::Storage(StorageFailure::Capacity(
+                    StorageRequest::new(required, StorageUnit::Bytes),
+                ))))
+            }
+            Err(IntegerDecimalError::OutputSizeOverflow) => {
+                return self.admitted(Err(FundingFailure::Storage(StorageFailure::Capacity(
+                    StorageRequest::new(usize::MAX, StorageUnit::Bytes),
+                ))))
+            }
         };
         self.text(&text)
     }
@@ -160,7 +224,9 @@ impl NativeFormatter<'_> {
     /// # Errors
     /// Original first funding/storage stop.
     pub fn unsigned(&mut self, value: u128) -> Result<(), ProjectionFailure> {
-        if let Some(stop) = self.stop.as_ref() { return Err(stop.clone()) }
+        if let Some(stop) = self.stop.as_ref() {
+            return Err(stop.clone());
+        }
         let work = self.funding.work(1);
         self.admitted(work)?;
         let result = write!(self, "{value}");
@@ -169,7 +235,10 @@ impl NativeFormatter<'_> {
     fn formatted(&self, result: fmt::Result) -> Result<(), ProjectionFailure> {
         match self.stop.as_ref() {
             Some(stop) => Err(stop.clone()),
-            None => { result.expect("primitive formatting only fails through the native sink"); Ok(()) }
+            None => {
+                result.expect("primitive formatting only fails through the native sink");
+                Ok(())
+            }
         }
     }
     /// Render the original identity bytes with the shared UTF-8/hex owner.
@@ -178,14 +247,21 @@ impl NativeFormatter<'_> {
     /// # Errors
     /// Original first native/caller stop.
     pub fn identity(&mut self, identity: &[u8]) -> Result<(), ProjectionFailure> {
-        if let Some(stop) = self.stop.as_ref() { return Err(stop.clone()) }
+        if let Some(stop) = self.stop.as_ref() {
+            return Err(stop.clone());
+        }
         if self.valid_identity(identity)? {
             let mut at = 0;
             while at < identity.len() {
-                let Some(width) = self.identity_scalar(identity, at)? else { unreachable!("the same original bytes were validated") };
+                let Some(width) = self.identity_scalar(identity, at)? else {
+                    unreachable!("the same original bytes were validated")
+                };
                 // Validation remains a bounded core operation; no unchecked
                 // conversion or repeated whole-input scan is used.
-                let text = core::str::from_utf8(&identity[at..at + width]).expect("validated scalar");
+                let work = self.funding.work(1);
+                self.admitted(work)?;
+                let text =
+                    core::str::from_utf8(&identity[at..at + width]).expect("validated scalar");
                 self.text(text)?;
                 at += width;
             }
@@ -193,7 +269,8 @@ impl NativeFormatter<'_> {
             self.text("identity bytes 0x")?;
             let mut bytes = identity.iter();
             loop {
-                let work = self.funding.work(1); self.admitted(work)?;
+                let work = self.funding.work(1);
+                self.admitted(work)?;
                 let Some(byte) = bytes.next() else { break };
                 let result = write!(self, "{byte:02x}");
                 self.formatted(result)?;
@@ -202,11 +279,18 @@ impl NativeFormatter<'_> {
         }
         Ok(())
     }
-    fn identity_scalar(&mut self, bytes: &[u8], at: usize) -> Result<Option<usize>, ProjectionFailure> {
+    fn identity_scalar(
+        &mut self,
+        bytes: &[u8],
+        at: usize,
+    ) -> Result<Option<usize>, ProjectionFailure> {
         let mut width = 0;
         while width < 4 {
-            let work = self.funding.work(1); self.admitted(work)?;
-            let Some(end) = at.checked_add(width + 1).filter(|end| *end <= bytes.len()) else { return Ok(None) };
+            let work = self.funding.work(1);
+            self.admitted(work)?;
+            let Some(end) = at.checked_add(width + 1).filter(|end| *end <= bytes.len()) else {
+                return Ok(None);
+            };
             width += 1;
             match core::str::from_utf8(&bytes[at..end]) {
                 Ok(_) => return Ok(Some(width)),
@@ -219,13 +303,18 @@ impl NativeFormatter<'_> {
     fn valid_identity(&mut self, bytes: &[u8]) -> Result<bool, ProjectionFailure> {
         let mut at = 0;
         while at < bytes.len() {
-            match self.identity_scalar(bytes, at)? { Some(width) => at += width, None => return Ok(false) }
+            match self.identity_scalar(bytes, at)? {
+                Some(width) => at += width,
+                None => return Ok(false),
+            }
         }
         Ok(true)
     }
 }
 impl Write for NativeFormatter<'_> {
-    fn write_str(&mut self, text: &str) -> fmt::Result { self.text(text).map_err(|_| fmt::Error) }
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.text(text).map_err(|_| fmt::Error)
+    }
 }
 
 fn run<E, T>(
@@ -235,22 +324,44 @@ fn run<E, T>(
     let mut original = None;
     let (result, fields, stop) = {
         let mut erased = |request| {
-            if original.is_some() { return Err(ReservationDenied) }
-            before(request).map_err(|error| { original = Some(error); ReservationDenied })
+            if original.is_some() {
+                return Err(ReservationDenied);
+            }
+            before(request).map_err(|error| {
+                original = Some(error);
+                ReservationDenied
+            })
         };
-        let mut output = FieldFormatter { before: &mut erased, fields: ProjectedFields::default(), stop: None };
-        let start = NativeFunding::new(&mut *output.before).work(1).map_err(ProjectionFailure::from);
+        let mut output = FieldFormatter {
+            before: &mut erased,
+            fields: ProjectedFields::default(),
+            stop: None,
+        };
+        let start = NativeFunding::new(&mut *output.before)
+            .work(1)
+            .map_err(ProjectionFailure::from);
         let result = start.and_then(|()| operation(&mut output));
         (result, output.fields, output.stop)
     };
-    if let Some(error) = original { return Err(ValueFundingError::Policy(error)) }
-    let result = match stop { Some(stop) => Err(stop), None => result };
+    if let Some(error) = original {
+        return Err(ValueFundingError::Policy(error));
+    }
+    let result = match stop {
+        Some(stop) => Err(stop),
+        None => result,
+    };
     match result {
         Ok(value) => Ok(Ok((value, fields))),
         Err(ProjectionFailure::Unavailable(error)) => Ok(Err(error)),
-        Err(ProjectionFailure::Funding(ValueFundingError::Allocation { requested })) => Err(ValueFundingError::Allocation { requested }),
-        Err(ProjectionFailure::Funding(ValueFundingError::Capacity { requested })) => Err(ValueFundingError::Capacity { requested }),
-        Err(ProjectionFailure::Funding(ValueFundingError::Policy(_))) => unreachable!("erased caller failure retains the original error"),
+        Err(ProjectionFailure::Funding(ValueFundingError::Allocation { requested })) => {
+            Err(ValueFundingError::Allocation { requested })
+        }
+        Err(ProjectionFailure::Funding(ValueFundingError::Capacity { requested })) => {
+            Err(ValueFundingError::Capacity { requested })
+        }
+        Err(ProjectionFailure::Funding(ValueFundingError::Policy(_))) => {
+            unreachable!("erased caller failure retains the original error")
+        }
     }
 }
 
@@ -261,7 +372,8 @@ pub fn catalog_fields_with_funding<E>(
     cause: &dyn CatalogCoded,
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
 ) -> Result<Result<Option<ProjectedFields>, ProjectionUnavailable>, ValueFundingError<E>> {
-    run(before, |out| cause.project_catalog_fields(out)).map(|result| result.map(|(present, fields)| present.map(|()| fields)))
+    run(before, |out| cause.project_catalog_fields(out))
+        .map(|result| result.map(|(present, fields)| present.map(|()| fields)))
 }
 
 /// Project the original opaque undefined reason and its native fields.
@@ -271,7 +383,8 @@ pub fn undefined_record_with_funding<E>(
     cause: &dyn UndefinedCoded,
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
 ) -> Result<Result<ProjectedUndefinedRecord, ProjectionUnavailable>, ValueFundingError<E>> {
-    run(before, |out| cause.project_undefined_record(out)).map(|result| result.map(|(reason, fields)| ProjectedUndefinedRecord { reason, fields }))
+    run(before, |out| cause.project_undefined_record(out))
+        .map(|result| result.map(|(reason, fields)| ProjectedUndefinedRecord { reason, fields }))
 }
 
 /// Materialize the native undefined record, then its unchanged default
@@ -282,26 +395,53 @@ pub fn undefined_catalog_code_with_funding<E>(
     cause: &dyn UndefinedCoded,
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
 ) -> Result<Result<String, ProjectionUnavailable>, ValueFundingError<E>> {
-    let reason = match undefined_record_with_funding(cause, before)? { Ok(record) => record.reason, Err(error) => return Ok(Err(error)) };
+    let reason = match undefined_record_with_funding(cause, before)? {
+        Ok(record) => record.reason,
+        Err(error) => return Ok(Err(error)),
+    };
     let mut stop = None;
     let mut original = None;
     let result = {
-        let mut erased = |request| before(request).map_err(|error| { original = Some(error); ReservationDenied });
-        let mut output = NativeFormatter { funding: NativeFunding::new(&mut erased), text: String::new(), stop: &mut stop };
+        let mut erased = |request| {
+            before(request).map_err(|error| {
+                original = Some(error);
+                ReservationDenied
+            })
+        };
+        let mut output = NativeFormatter {
+            funding: NativeFunding::new(&mut erased),
+            text: String::new(),
+            stop: &mut stop,
+        };
         let result = code_into(&mut output, cause.catalog_prefix(), reason);
         result.map(|()| output.text)
     };
-    if let Some(error) = original { return Err(ValueFundingError::Policy(error)) }
+    if let Some(error) = original {
+        return Err(ValueFundingError::Policy(error));
+    }
     match result {
         Ok(text) => Ok(Ok(text)),
-        Err(ProjectionFailure::Funding(ValueFundingError::Allocation { requested })) => Err(ValueFundingError::Allocation { requested }),
-        Err(ProjectionFailure::Funding(ValueFundingError::Capacity { requested })) => Err(ValueFundingError::Capacity { requested }),
+        Err(ProjectionFailure::Funding(ValueFundingError::Allocation { requested })) => {
+            Err(ValueFundingError::Allocation { requested })
+        }
+        Err(ProjectionFailure::Funding(ValueFundingError::Capacity { requested })) => {
+            Err(ValueFundingError::Capacity { requested })
+        }
         Err(ProjectionFailure::Unavailable(error)) => Ok(Err(error)),
-        Err(ProjectionFailure::Funding(ValueFundingError::Policy(_))) => unreachable!("erased error retains original cause"),
+        Err(ProjectionFailure::Funding(ValueFundingError::Policy(_))) => {
+            unreachable!("erased error retains original cause")
+        }
     }
 }
-fn code_into(output: &mut NativeFormatter<'_>, prefix: Option<&str>, reason: UndefinedReason) -> Result<(), ProjectionFailure> {
-    if let Some(prefix) = prefix { output.text(prefix)?; output.text("/")?; }
+fn code_into(
+    output: &mut NativeFormatter<'_>,
+    prefix: Option<&str>,
+    reason: UndefinedReason,
+) -> Result<(), ProjectionFailure> {
+    if let Some(prefix) = prefix {
+        output.text(prefix)?;
+        output.text("/")?;
+    }
     output.text(reason.as_str())
 }
 
@@ -311,14 +451,30 @@ pub(super) fn legacy_identity(identity: &[u8]) -> String {
 pub(super) fn legacy_code(prefix: Option<&str>, reason: UndefinedReason) -> String {
     legacy_text(|output| code_into(output, prefix, reason))
 }
-fn legacy_text(write: impl FnOnce(&mut NativeFormatter<'_>) -> Result<(), ProjectionFailure>) -> String {
+fn legacy_text(
+    write: impl FnOnce(&mut NativeFormatter<'_>) -> Result<(), ProjectionFailure>,
+) -> String {
     let mut permit = |_| Ok(());
     let mut stop = None;
-    let mut output = NativeFormatter { funding: NativeFunding::new(&mut permit), text: String::new(), stop: &mut stop };
+    let mut output = NativeFormatter {
+        funding: NativeFunding::new(&mut permit),
+        text: String::new(),
+        stop: &mut stop,
+    };
     match write(&mut output) {
         Ok(()) => output.text,
-        Err(ProjectionFailure::Funding(ValueFundingError::Allocation { requested })) => alloc::alloc::handle_alloc_error(core::alloc::Layout::array::<u8>(requested).expect("native layout checked before allocation")),
-        Err(ProjectionFailure::Funding(ValueFundingError::Capacity { .. })) => panic!("native catalog output capacity overflow"),
-        Err(ProjectionFailure::Funding(ValueFundingError::Policy(_)) | ProjectionFailure::Unavailable(_)) => unreachable!("legacy native formatter has no caller refusal or family dispatch"),
+        Err(ProjectionFailure::Funding(ValueFundingError::Allocation { requested })) => {
+            alloc::alloc::handle_alloc_error(
+                core::alloc::Layout::array::<u8>(requested)
+                    .expect("native layout checked before allocation"),
+            )
+        }
+        Err(ProjectionFailure::Funding(ValueFundingError::Capacity { .. })) => {
+            panic!("native catalog output capacity overflow")
+        }
+        Err(
+            ProjectionFailure::Funding(ValueFundingError::Policy(_))
+            | ProjectionFailure::Unavailable(_),
+        ) => unreachable!("legacy native formatter has no caller refusal or family dispatch"),
     }
 }
