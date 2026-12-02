@@ -1313,6 +1313,12 @@ impl ObjectTypeDeclaration {
         self.key.clone()
     }
 
+    /// Borrow this object's effective-declaration identity without cloning it.
+    #[implements("FR-113-AC-17")]
+    pub fn key_ref(&self) -> &EffectiveId {
+        &self.key
+    }
+
     /// The declared name.
     pub fn name(&self) -> &str {
         &self.name
@@ -3053,8 +3059,15 @@ impl TypeEnvironment {
     }
 
     /// The admitted object type with this effective identity.
+    #[implements("FR-113-AC-17")]
     pub fn object_type(&self, key: EffectiveId) -> Option<&ObjectTypeDeclaration> {
-        self.object_types.get(&key)
+        self.object_type_ref(&key)
+    }
+
+    /// The admitted object type with this borrowed effective identity.
+    #[implements("FR-113-AC-17")]
+    pub fn object_type_ref(&self, key: &EffectiveId) -> Option<&ObjectTypeDeclaration> {
+        self.object_types.get(key)
     }
 
     /// Whether an effective object type belongs to this admitted environment.
@@ -3094,6 +3107,18 @@ impl TypeEnvironment {
         before_comparison: &mut impl FnMut() -> Result<(), Error>,
     ) -> Result<bool, Error> {
         self.conforms_ref_with_work(&sub, &sup, before_comparison)
+    }
+
+    /// Check conformance using borrowed identities, without cloning either
+    /// key before the caller permits the first native comparison.
+    #[implements("FR-113-AC-17")]
+    pub fn conforms_with_work_ref<Error>(
+        &self,
+        sub: &EffectiveId,
+        sup: &EffectiveId,
+        before_comparison: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        self.conforms_ref_with_work(sub, sup, before_comparison)
     }
 
     fn conforms_ref(&self, sub: &EffectiveId, sup: &EffectiveId) -> bool {
@@ -9393,6 +9418,40 @@ mod caller_work_query_tests {
         });
         assert_eq!(stop, Err(CallerStop::Cancelled));
         assert_eq!(denied, 2);
+    }
+
+    /// Trace: FR-113-AC-17
+    #[trace("TC-912", "FR-113-AC-17")]
+    #[test]
+    fn borrowed_identity_lookup_and_conformance_preserve_the_caller_error() {
+        let root = crate::test_identity::effective(1);
+        let child_declaration = object_type(3, &[2]);
+        let child_key = child_declaration.key_ref();
+        assert!(core::ptr::eq(child_key, child_declaration.key_ref()));
+
+        let environment = TypeEnvironment::new(
+            [],
+            vec![
+                object_type(1, &[]),
+                object_type(2, &[1]),
+                child_declaration.clone(),
+            ],
+        )
+        .expect("fixture ancestry is admitted");
+        assert_eq!(
+            environment
+                .object_type_ref(child_key)
+                .map(ObjectTypeDeclaration::key_ref),
+            Some(child_key)
+        );
+
+        let mut requested = 0;
+        let denied = environment.conforms_with_work_ref(child_key, &root, &mut || {
+            requested += 1;
+            Err::<(), _>(CallerStop::Budget)
+        });
+        assert_eq!(denied, Err(CallerStop::Budget));
+        assert_eq!(requested, 1);
     }
 }
 
