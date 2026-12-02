@@ -3056,6 +3056,7 @@ impl TypeEnvironment {
 
     /// Look up a composite by borrowed identity while charging the caller
     /// immediately before each native ordered-index comparison.
+    #[implements("FR-113-AC-18")]
     fn composite_with_work_ref<Error>(
         &self,
         key: &NodeKey,
@@ -3489,6 +3490,7 @@ impl TypeEnvironment {
         }
     }
 
+    #[implements("FR-113-AC-18")]
     fn resolve_runtime_composite_with_work<Error>(
         &self,
         key: &NodeKey,
