@@ -148,12 +148,12 @@ conformance.
     original declaration and fund conformance using borrowed identities. The
     query invokes the caller before the first comparison and propagates its
     typed denial unchanged without cloning either key.
-25. `TypeEnvironment::runtime_type_is_representable` SHALL determine whether
+25. `TypeEnvironment::runtime_type_is_representable_with_work` SHALL determine whether
     `runtime_type` can resolve a type without constructing a replacement type,
     wrapper, descriptor or declaration key. It SHALL walk option, collection
     and map wrappers by reference and use the same declaration and sealed-union
     resolution policy as `runtime_type`. For every admitted input,
-    `runtime_type_is_representable(type)` SHALL equal
+    `runtime_type_is_representable_with_work(type, callback)` SHALL equal
     `runtime_type(type).is_some()`. It SHALL request caller-owned work
     immediately before each native key comparison and caller-owned storage
     immediately before any scratch allocation required by the native lookup;

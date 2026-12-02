@@ -1250,6 +1250,12 @@ impl CompositeDeclaration {
         self.key.clone()
     }
 
+    /// The declaration node key by reference.
+    #[implements("FR-113-AC-18")]
+    fn key_ref(&self) -> &NodeKey {
+        &self.key
+    }
+
     /// The declared name, used only to name refusals.
     pub fn name(&self) -> &str {
         &self.name
@@ -3045,12 +3051,21 @@ impl TypeEnvironment {
         key: NodeKey,
         before_comparison: &mut impl FnMut() -> Result<(), Error>,
     ) -> Result<Option<&CompositeDeclaration>, Error> {
+        self.composite_with_work_ref(&key, before_comparison)
+    }
+
+    /// Look up a composite by borrowed identity while charging the caller
+    /// immediately before each native ordered-index comparison.
+    fn composite_with_work_ref<Error>(
+        &self,
+        key: &NodeKey,
+        before_comparison: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<Option<&CompositeDeclaration>, Error> {
         let handle = self
             .union_handles
-            .get_with_work(&key, before_comparison)?
-            .cloned()
+            .get_with_work(key, before_comparison)?
             .unwrap_or(key);
-        self.composites.get_with_work(&handle, before_comparison)
+        self.composites.get_with_work(handle, before_comparison)
     }
 
     /// Every admitted record and tuple declaration in key order.
@@ -3332,6 +3347,7 @@ impl TypeEnvironment {
     /// rebuilding each Option, collection and map wrapper iteratively and
     /// preserving its kind and bounds. An unsealed union leaf is `None`; other declaration
     /// keys stay unchanged.
+    #[implements("FR-113-AC-18")]
     pub fn runtime_type(&self, value_type: &ValueType) -> Option<ValueType> {
         let mut link = value_type;
         let mut wrappers = Vec::new();
@@ -3373,15 +3389,11 @@ impl TypeEnvironment {
         }
         let mut resolved = match link {
             ValueType::Composite(key) => {
-                let declaration = self.composite(key.clone())?;
-                match declaration.shape() {
-                    CompositeShape::Union(_) => {
-                        ValueType::Composite(self.union_key(declaration.key())?)
-                    }
-                    CompositeShape::Record(_) | CompositeShape::Tuple(_) => {
-                        ValueType::Composite(key.clone())
-                    }
-                }
+                let mut no_work = || Ok::<(), core::convert::Infallible>(());
+                let resolved_key = self
+                    .resolve_runtime_composite_with_work(key, &mut no_work)
+                    .ok()??;
+                ValueType::Composite(resolved_key.clone())
             }
             other => other.clone(),
         };
@@ -3422,6 +3434,75 @@ impl TypeEnvironment {
             };
         }
         Some(resolved)
+    }
+
+    /// Whether runtime type resolution succeeds, charging the caller before
+    /// each native key comparison without materializing a resolved type.
+    /// The ordered-index lookups are allocation-free, so this query requests
+    /// no storage and cannot fail due to allocation.
+    #[implements("FR-113-AC-18")]
+    pub fn runtime_type_is_representable_with_work<Error>(
+        &self,
+        value_type: &ValueType,
+        before_work: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        let mut link = value_type;
+        loop {
+            match link {
+                ValueType::Option(payload) => {
+                    before_work()?;
+                    link = payload;
+                }
+                ValueType::Collection(collection) => {
+                    before_work()?;
+                    link = collection.element();
+                }
+                ValueType::Map(map) => {
+                    before_work()?;
+                    link = map.values();
+                }
+                ValueType::Composite(key) => {
+                    return self
+                        .resolve_runtime_composite_with_work(key, before_work)
+                        .map(|resolved| resolved.is_some());
+                }
+                ValueType::Boolean
+                | ValueType::Integer
+                | ValueType::Int(_)
+                | ValueType::Rational(_)
+                | ValueType::Decimal(_)
+                | ValueType::Float(_)
+                | ValueType::Quantity(_)
+                | ValueType::BoundedQuantity(_)
+                | ValueType::CarriedQuantity(_)
+                | ValueType::Text(_)
+                | ValueType::Bytes
+                | ValueType::JsonObject
+                | ValueType::String
+                | ValueType::Uuid
+                | ValueType::Timestamp
+                | ValueType::Enum(_)
+                | ValueType::Reference(_)
+                | ValueType::ClockReference
+                | ValueType::Population(_) => return Ok(true),
+            }
+        }
+    }
+
+    fn resolve_runtime_composite_with_work<Error>(
+        &self,
+        key: &NodeKey,
+        before_comparison: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<Option<&NodeKey>, Error> {
+        let Some(declaration) = self.composite_with_work_ref(key, before_comparison)? else {
+            return Ok(None);
+        };
+        match declaration.shape() {
+            CompositeShape::Union(_) => self
+                .union_keys
+                .get_with_work(declaration.key_ref(), before_comparison),
+            CompositeShape::Record(_) | CompositeShape::Tuple(_) => Ok(Some(declaration.key_ref())),
+        }
     }
 
     /// Resolve a member only after sealing, by internal handle or final key.
@@ -9452,6 +9533,149 @@ mod caller_work_query_tests {
         });
         assert_eq!(denied, Err(CallerStop::Budget));
         assert_eq!(requested, 1);
+    }
+
+    /// Runtime type membership shares declaration and union resolution with
+    /// the materializing route while preserving borrowed funded lookups.
+    #[trace("TC-912", "FR-113-AC-18")]
+    #[test]
+    fn runtime_type_predicate_matches_materialization_and_stops_on_denial() {
+        let record = crate::test_identity::node(1);
+        let nested_record = crate::test_identity::nested_node();
+        let union_handle = crate::test_identity::node(2);
+        let union_final = crate::test_identity::node(40);
+        let unsealed_union = crate::test_identity::node(50);
+        let union_member = UnionMemberDeclaration::resolved(
+            Identifier::new("Only").expect("fixture union member"),
+            vec![],
+        );
+        let mut environment = TypeEnvironment::new(
+            [
+                CompositeDeclaration::new(record.clone(), "Record", CompositeShape::Record(vec![])),
+                CompositeDeclaration::new(
+                    nested_record.clone(),
+                    "NestedRecord",
+                    CompositeShape::Record(vec![]),
+                ),
+                CompositeDeclaration::new(
+                    crate::test_identity::node(3),
+                    "Tuple",
+                    CompositeShape::Tuple(vec![]),
+                ),
+                CompositeDeclaration::new(
+                    union_handle.clone(),
+                    "Union",
+                    CompositeShape::Union(vec![union_member]),
+                ),
+                CompositeDeclaration::new(
+                    unsealed_union.clone(),
+                    "UnsealedUnion",
+                    CompositeShape::Union(vec![]),
+                ),
+            ],
+            [],
+        )
+        .expect("fixture declarations are admitted");
+        environment
+            .seal_union_verified(
+                union_handle.clone(),
+                union_final.clone(),
+                vec![
+                    UnionMember::from_admitted(union_final.clone(), "Only")
+                        .expect("fixture binding"),
+                ],
+            )
+            .expect("fixture union seals");
+
+        let types = [
+            ValueType::Boolean,
+            ValueType::option(ValueType::collection(filament_exact::CollectionType::new(
+                CollectionKind::Sequence,
+                ValueType::Composite(record.clone()),
+                None,
+            ))),
+            ValueType::map(
+                filament_exact::MapType::new(
+                    ValueType::Integer,
+                    ValueType::option(ValueType::Composite(union_handle.clone())),
+                    None,
+                )
+                .expect("primitive map key is valid"),
+            ),
+            ValueType::Composite(record),
+            ValueType::Composite(nested_record.clone()),
+            ValueType::Composite(crate::test_identity::node(3)),
+            ValueType::Composite(union_handle.clone()),
+            ValueType::Composite(union_final.clone()),
+            ValueType::Composite(unsealed_union),
+            ValueType::Composite(crate::test_identity::node(99)),
+        ];
+        for value_type in &types {
+            let expected = environment.runtime_type(value_type).is_some();
+            let mut calls = 0;
+            let actual = environment
+                .runtime_type_is_representable_with_work(value_type, &mut || {
+                    calls += 1;
+                    Ok::<(), CallerStop>(())
+                })
+                .expect("caller permits funded query");
+            assert_eq!(actual, expected);
+            if matches!(value_type, ValueType::Composite(_)) {
+                assert!(calls > 0);
+            }
+        }
+        assert_eq!(
+            environment.runtime_type(&ValueType::Composite(union_final.clone())),
+            Some(ValueType::Composite(union_final))
+        );
+
+        let mut deep_wrapper = ValueType::Composite(nested_record);
+        for _ in 0..64 {
+            deep_wrapper = ValueType::option(deep_wrapper);
+        }
+        let mut deep_wrapper_work = 0;
+        assert!(
+            environment
+                .runtime_type_is_representable_with_work(&deep_wrapper, &mut || {
+                    deep_wrapper_work += 1;
+                    Ok::<(), CallerStop>(())
+                })
+                .expect("caller permits deep wrapper query")
+        );
+        assert!(deep_wrapper_work >= 64);
+
+        let nested = ValueType::option(ValueType::Composite(union_handle));
+        let mut admitted_work = 0;
+        environment
+            .runtime_type_is_representable_with_work(&nested, &mut || {
+                admitted_work += 1;
+                Ok::<(), CallerStop>(())
+            })
+            .expect("caller permits full query");
+        for denied_at in 1..=admitted_work {
+            let mut calls = 0;
+            let denied = environment.runtime_type_is_representable_with_work(&nested, &mut || {
+                calls += 1;
+                if calls == denied_at {
+                    Err(if denied_at == 1 {
+                        CallerStop::Budget
+                    } else {
+                        CallerStop::Cancelled
+                    })
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(
+                denied,
+                Err(if denied_at == 1 {
+                    CallerStop::Budget
+                } else {
+                    CallerStop::Cancelled
+                })
+            );
+            assert_eq!(calls, denied_at);
+        }
     }
 }
 
