@@ -20,17 +20,25 @@
 //! A declared unit's kernel [`UnitId`] carries its admitted node key. A
 //! compound unit's id carries its ordered root terms and exponents.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::hash::{Hash, Hasher};
 
-use quire_canonical::{Encode, Error, LimitExceeded, LimitKind, Limits, Sink, Writer};
+use quire_canonical::{
+    encode_with_reservation, Encode, Error, InitializedKind, LimitExceeded, LimitKind, Limits,
+    Sink, WorkKind, Writer,
+};
 
 use filament_exact::{
-    Integer, IntegerCopyError, IntegerDecimalError, InvalidNodeKey, NodeKey, NodeKeyView,
-    PathSegmentView, Rational, UnitId,
+    Integer, IntegerCopyError, IntegerDecimalError, NodeKey, NodeKeyView, PathSegmentView,
+    Rational, UnitId,
 };
+
+use crate::declaration::OrderedIndex;
+use crate::native_funding::{permitting, FundingFailure, NativeFunding};
+use core::fmt;
 
 use crate::semantic_node::{
     check_terms, IdentityRefusal, InvalidSemanticGraph, SemanticGraphCause, IDENTITY_LIMITS,
@@ -47,12 +55,67 @@ fn refuse(cause: SemanticGraphCause) -> InvalidSemanticGraph {
 // ---- dimensions --------------------------------------------------------------
 
 /// A normalized dimension: base-dimension node keys to nonzero exponents.
-#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
-pub struct Dimension(BTreeMap<NodeKey, Integer>);
+#[allow(
+    clippy::derived_hash_with_manual_eq,
+    reason = "manual equality shares caller-funded comparison without changing the derived field identity or hash"
+)]
+#[derive(Default, Hash)]
+pub struct Dimension(OrderedIndex<NodeKey, Integer>);
+
+impl Clone for Dimension {
+    fn clone(&self) -> Self {
+        permitting(|funding| self.copy_native(funding))
+    }
+}
+
+impl PartialEq for Dimension {
+    fn eq(&self, other: &Self) -> bool {
+        crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
+    }
+}
+impl Eq for Dimension {}
+
+impl fmt::Debug for Dimension {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("Dimension")
+            .field(&self.0.debug_as_map())
+            .finish()
+    }
+}
 
 impl Dimension {
     pub(crate) fn from_admitted(terms: Vec<(NodeKey, Integer)>) -> Self {
-        Self(terms.into_iter().collect())
+        crate::native_funding::permitting(|funding| {
+            Self::from_admitted_with_funding(terms, funding, &mut |_| {})
+        })
+    }
+
+    pub(crate) fn from_admitted_with_funding<E>(
+        terms: Vec<(NodeKey, Integer)>,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+        before_term: &mut impl FnMut(usize),
+    ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
+        funding.index(terms, before_term).map(Self)
+    }
+
+    pub(crate) fn same_with_funding<E>(
+        &self,
+        other: &Self,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
+        funding.same_index(&self.0, &other.0, &mut |a, b| {
+            a.compare_with_funding(b, &mut |request| funding.request(request))
+                .map(core::cmp::Ordering::is_eq)
+                .map_err(crate::native_funding::NativeFunding::native_failure)
+        })
+    }
+
+    pub(crate) fn copy_native<E>(
+        &self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        copy_terms(&self.0, funding).map(Self)
     }
 
     /// The empty (dimensionless) map.
@@ -72,59 +135,161 @@ impl Dimension {
 
     /// Add exponents.
     pub fn multiply(&self, other: &Self) -> Self {
-        Self(combine(&self.0, &other.0, Integer::add))
+        permitting(|funding| self.multiply_native(other, funding))
+    }
+
+    pub(crate) fn multiply_native<E>(
+        &self,
+        other: &Self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        combine(&self.0, &other.0, ExponentOperation::Add, funding).map(Self)
     }
 
     /// Subtract exponents.
     pub fn divide(&self, other: &Self) -> Self {
-        Self(combine(&self.0, &other.0, Integer::sub))
+        permitting(|funding| self.divide_native(other, funding))
+    }
+
+    pub(crate) fn divide_native<E>(
+        &self,
+        other: &Self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        combine(&self.0, &other.0, ExponentOperation::Subtract, funding).map(Self)
     }
 
     /// Multiply every exponent by `exponent`.
     pub fn power(&self, exponent: &Integer) -> Self {
-        Self(scale_exponents(&self.0, exponent))
+        permitting(|funding| self.power_native(exponent, funding))
+    }
+
+    pub(crate) fn power_native<E>(
+        &self,
+        exponent: &Integer,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        scale_exponents(&self.0, exponent, funding).map(Self)
     }
 }
 
-/// Combine two exponent maps key by key and drop zero exponents.
-fn combine(
-    left: &BTreeMap<NodeKey, Integer>,
-    right: &BTreeMap<NodeKey, Integer>,
-    operation: fn(&Integer, &Integer) -> Integer,
-) -> BTreeMap<NodeKey, Integer> {
-    let keys: BTreeSet<_> = left.keys().chain(right.keys()).cloned().collect();
-    let zero = Integer::zero();
-    keys.into_iter()
-        .map(|key| {
-            let exponent = operation(
-                left.get(&key).unwrap_or(&zero),
-                right.get(&key).unwrap_or(&zero),
-            );
-            (key, exponent)
-        })
-        .filter(|(_, exponent)| !exponent.is_zero())
-        .collect()
+fn copy_terms<E>(
+    source: &OrderedIndex<NodeKey, Integer>,
+    funding: &NativeFunding<'_, E>,
+) -> Result<OrderedIndex<NodeKey, Integer>, FundingFailure<E>> {
+    source.try_copy_with(
+        &mut || funding.work(1),
+        &mut |key, value| Ok((funding.node(key)?, funding.integer(value)?)),
+        |values, count| {
+            if count != 0 {
+                let bytes = core::alloc::Layout::array::<(NodeKey, Integer)>(count)
+                    .map_err(|_| {
+                        crate::declaration::StorageFailure::Capacity(
+                            crate::declaration::StorageRequest::new(
+                                usize::MAX,
+                                crate::declaration::StorageUnit::Bytes,
+                            ),
+                        )
+                    })?
+                    .size();
+                funding.initialize(bytes)?;
+                funding.reserve(values, count)?;
+            }
+            Ok(())
+        },
+    )
 }
 
-fn scale_exponents(
-    terms: &BTreeMap<NodeKey, Integer>,
+#[derive(Clone, Copy)]
+enum ExponentOperation {
+    Add,
+    Subtract,
+}
+
+/// Combine the original two exponent maps key by key and drop zero exponents.
+fn combine<E>(
+    left: &OrderedIndex<NodeKey, Integer>,
+    right: &OrderedIndex<NodeKey, Integer>,
+    operation: ExponentOperation,
+    funding: &NativeFunding<'_, E>,
+) -> Result<OrderedIndex<NodeKey, Integer>, FundingFailure<E>> {
+    let mut keys = OrderedIndex::default();
+    funding.work(1)?;
+    let mut original = left.keys().chain(right.keys());
+    loop {
+        funding.work(1)?;
+        let Some(key) = original.next() else { break };
+        funding.insert(&mut keys, funding.node(key)?, ())?;
+    }
+    let zero = funding.constant_integer(0)?;
+    let mut result = OrderedIndex::default();
+    funding.work(1)?;
+    let mut keys = keys.into_iter();
+    loop {
+        funding.work(1)?;
+        let Some((key, ())) = keys.next() else { break };
+        let left = funding.get(left, &key)?.unwrap_or(&zero);
+        let right = funding.get(right, &key)?.unwrap_or(&zero);
+        let exponent = funding.numeric(|reservation| match operation {
+            ExponentOperation::Add => left.add_reserved(right, reservation),
+            ExponentOperation::Subtract => left.sub_reserved(right, reservation),
+        })?;
+        funding.work(1)?;
+        if !exponent.is_zero() {
+            funding.insert(&mut result, key, exponent)?;
+        }
+    }
+    Ok(result)
+}
+
+fn scale_exponents<E>(
+    terms: &OrderedIndex<NodeKey, Integer>,
     exponent: &Integer,
-) -> BTreeMap<NodeKey, Integer> {
-    terms
-        .iter()
-        .map(|(key, value)| (key.clone(), value.mul(exponent)))
-        .filter(|(_, value)| !value.is_zero())
-        .collect()
+    funding: &NativeFunding<'_, E>,
+) -> Result<OrderedIndex<NodeKey, Integer>, FundingFailure<E>> {
+    let mut result = OrderedIndex::default();
+    funding.work(1)?;
+    let mut terms = terms.iter();
+    loop {
+        funding.work(1)?;
+        let Some((key, value)) = terms.next() else {
+            break;
+        };
+        let key = funding.node(key)?;
+        let value = funding.numeric(|reservation| value.mul_reserved(exponent, reservation))?;
+        funding.work(1)?;
+        if !value.is_zero() {
+            funding.insert(&mut result, key, value)?;
+        }
+    }
+    Ok(result)
 }
 
 // ---- units -------------------------------------------------------------------
 
 /// One exact affine edge `target = scale × source + offset`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[allow(
+    clippy::derived_hash_with_manual_eq,
+    reason = "manual equality shares caller-funded comparison without changing the derived field identity or hash"
+)]
+#[derive(Debug, Hash)]
 pub struct UnitEdge {
     scale: Rational,
     offset: Rational,
 }
+
+impl Clone for UnitEdge {
+    fn clone(&self) -> Self {
+        permitting(|funding| self.copy_native(funding))
+    }
+}
+
+impl PartialEq for UnitEdge {
+    fn eq(&self, other: &Self) -> bool {
+        crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
+    }
+}
+impl Eq for UnitEdge {}
 
 pub(crate) trait AffineArithmetic {
     type Error;
@@ -144,15 +309,37 @@ impl AffineArithmetic for UnmeteredAffine {
 }
 
 impl UnitEdge {
+    fn copy_native<E>(&self, funding: &NativeFunding<'_, E>) -> Result<Self, FundingFailure<E>> {
+        Ok(Self {
+            scale: funding.rational(&self.scale)?,
+            offset: funding.rational(&self.offset)?,
+        })
+    }
+
+    pub(crate) fn same_with_funding<E>(
+        &self,
+        other: &Self,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
+        Ok(funding.same_rational(&self.scale, &other.scale)?
+            && funding.same_rational(&self.offset, &other.offset)?)
+    }
+
     pub(crate) fn from_admitted(scale: Rational, offset: Rational) -> Self {
         Self { scale, offset }
     }
 
     pub(crate) fn identity() -> Self {
-        Self {
-            scale: Rational::from_integer(Integer::one()),
-            offset: Rational::from_integer(Integer::zero()),
-        }
+        crate::native_funding::permitting(Self::identity_with_funding)
+    }
+
+    pub(crate) fn identity_with_funding<E>(
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
+        Ok(Self {
+            scale: funding.constant_rational(1)?,
+            offset: funding.constant_rational(0)?,
+        })
     }
 
     pub(crate) fn followed_by<A: AffineArithmetic>(
@@ -196,7 +383,11 @@ impl UnitEdge {
 }
 
 /// An admitted declared unit and its exact path to the canonical root.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[allow(
+    clippy::derived_hash_with_manual_eq,
+    reason = "manual equality shares caller-funded comparison without changing the derived field identity or hash"
+)]
+#[derive(Debug, Hash)]
 pub struct Unit {
     key: NodeKey,
     dimension_node: NodeKey,
@@ -208,7 +399,57 @@ pub struct Unit {
     coherence: Rational,
 }
 
+impl Clone for Unit {
+    fn clone(&self) -> Self {
+        permitting(|funding| self.copy_native(funding))
+    }
+}
+
+impl PartialEq for Unit {
+    fn eq(&self, other: &Self) -> bool {
+        crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
+    }
+}
+impl Eq for Unit {}
+
 impl Unit {
+    pub(crate) fn copy_native<E>(
+        &self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        funding.initialize(core::mem::size_of::<Self>())?;
+        Ok(Self {
+            key: funding.node(&self.key)?,
+            dimension_node: funding.node(&self.dimension_node)?,
+            conversion_class: funding.node(&self.conversion_class)?,
+            dimension: self.dimension.copy_native(funding)?,
+            root: funding.node(&self.root)?,
+            path: self.copy_path(funding)?,
+            canonical: self.canonical.copy_native(funding)?,
+            coherence: funding.rational(&self.coherence)?,
+        })
+    }
+
+    fn copy_path<E>(
+        &self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Vec<UnitEdge>, FundingFailure<E>> {
+        let mut path = funding.vector(self.path.len())?;
+        funding.work(1)?;
+        let mut source = self.path.iter();
+        loop {
+            funding.work(1)?;
+            let Some(edge) = source.next() else { break };
+            path.push(edge.copy_native(funding)?);
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn dimension_node_ref(&self) -> &NodeKey {
+        &self.dimension_node
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_admitted(
         key: NodeKey,
         dimension_node: NodeKey,
@@ -217,16 +458,78 @@ impl Unit {
         path: Vec<UnitEdge>,
         canonical: UnitEdge,
     ) -> Self {
-        Self {
+        crate::native_funding::permitting(|funding| {
+            Self::from_admitted_by(funding, || {
+                Ok((key, dimension_node, dimension, root, path, canonical))
+            })
+        })
+    }
+
+    pub(crate) fn same_with_funding<E>(
+        &self,
+        other: &Self,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
+        for (left, right) in [
+            (&self.key, &other.key),
+            (&self.dimension_node, &other.dimension_node),
+            (&self.conversion_class, &other.conversion_class),
+        ] {
+            if !funding.compare(left, right)?.is_eq() {
+                return Ok(false);
+            }
+        }
+        if !self
+            .dimension
+            .same_with_funding(&other.dimension, funding)?
+            || !funding.compare(&self.root, &other.root)?.is_eq()
+        {
+            return Ok(false);
+        }
+        funding.work(1)?;
+        if self.path.len() != other.path.len() {
+            return Ok(false);
+        }
+        for index in 0..self.path.len() {
+            funding.work(1)?;
+            if !self.path[index].same_with_funding(&other.path[index], funding)? {
+                return Ok(false);
+            }
+        }
+        Ok(self
+            .canonical
+            .same_with_funding(&other.canonical, funding)?
+            && funding.same_rational(&self.coherence, &other.coherence)?)
+    }
+
+    pub(crate) fn from_admitted_by<E>(
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+        build: impl FnOnce() -> Result<
+            (
+                NodeKey,
+                NodeKey,
+                Dimension,
+                NodeKey,
+                Vec<UnitEdge>,
+                UnitEdge,
+            ),
+            crate::native_funding::FundingFailure<E>,
+        >,
+    ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
+        funding.initialize(core::mem::size_of::<Self>())?;
+        let (key, dimension_node, dimension, root, path, canonical) = build()?;
+        let conversion_class = funding.node(&dimension_node)?;
+        let coherence = funding.constant_rational(1)?;
+        Ok(Self {
             key,
-            conversion_class: dimension_node.clone(),
+            conversion_class,
             dimension_node,
             dimension,
             root,
             path,
             canonical,
-            coherence: Rational::from_integer(Integer::one()),
-        }
+            coherence,
+        })
     }
 
     /// The unit node key.
@@ -556,7 +859,7 @@ impl UnitGraph {
             },
         })?;
         let mut dimension = Dimension::dimensionless();
-        let mut compound_terms = BTreeMap::new();
+        let mut compound_terms = OrderedIndex::default();
         for (id, exponent) in terms {
             let (key, root) = self
                 .units
@@ -606,7 +909,7 @@ fn dimension_maps(
                 }
                 terms.insert(base, exponent.clone());
             }
-            Ok((key.clone(), Dimension(terms)))
+            Ok((key.clone(), Dimension(terms.into_iter().collect())))
         })
         .collect()
 }
@@ -750,6 +1053,7 @@ pub enum CompoundUnitCause {
 
 /// Reserve `additional` elements and report only the bytes this request adds.
 /// The callback lets a test deny the same boundary without a global allocator.
+#[cfg(test)]
 fn reserve_identity<T, E>(
     values: &mut Vec<T>,
     additional: usize,
@@ -798,30 +1102,162 @@ fn compound_unit_id_with<'a>(
     copy_exponent: impl Fn(&Integer) -> Result<Integer, IntegerCopyError>,
     render_exponent: impl Fn(&Integer, usize) -> Result<String, IntegerDecimalError>,
 ) -> Result<UnitId, IdentityRefusal> {
+    identity_permitting(|funding| {
+        compound_unit_id_core(
+            terms,
+            limits,
+            funding,
+            |value| {
+                copy_exponent(value)
+                    .map_err(|error| IdentityFailure::Identity(integer_copy_refusal(error)))
+            },
+            &render_exponent,
+        )
+    })
+}
+
+/// Carry the same structural compound identity through the original caller's
+/// native work, initialized-length and allocation admission.
+///
+/// The inner result preserves the ordinary canonical-byte and identity
+/// refusals. The outer error preserves the first caller denial or native
+/// allocation/capacity failure. `limits` is the caller's original bound.
+pub fn compound_unit_id_with_funding<'a, E>(
+    terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
+    limits: Limits,
+    before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+) -> Result<Result<UnitId, IdentityRefusal>, filament_exact::ValueFundingError<E>> {
+    identity_result(compound_unit_id_native(
+        terms,
+        limits,
+        &NativeFunding::new(before),
+    ))
+    .map_err(FundingFailure::into_value)
+}
+
+pub(crate) enum IdentityFailure<E> {
+    Funding(FundingFailure<E>),
+    Identity(IdentityRefusal),
+}
+impl<E> From<FundingFailure<E>> for IdentityFailure<E> {
+    fn from(error: FundingFailure<E>) -> Self {
+        Self::Funding(error)
+    }
+}
+impl<E> From<IdentityRefusal> for IdentityFailure<E> {
+    fn from(error: IdentityRefusal) -> Self {
+        Self::Identity(error)
+    }
+}
+pub(crate) fn identity_permitting<T>(
+    operation: impl FnOnce(
+        &NativeFunding<'_, core::convert::Infallible>,
+    ) -> Result<T, IdentityFailure<core::convert::Infallible>>,
+) -> Result<T, IdentityRefusal> {
+    let mut permit = |_| Ok::<_, core::convert::Infallible>(());
+    match operation(&NativeFunding::new(&mut permit)) {
+        Ok(value) => Ok(value),
+        Err(IdentityFailure::Identity(error)) => Err(error),
+        Err(IdentityFailure::Funding(FundingFailure::Caller(never))) => match never {},
+        Err(IdentityFailure::Funding(FundingFailure::Storage(error))) => {
+            Err(IdentityRefusal::Allocation {
+                requested: match error {
+                    crate::declaration::StorageFailure::Allocation(request)
+                    | crate::declaration::StorageFailure::Capacity(request) => request.amount(),
+                },
+            })
+        }
+    }
+}
+
+pub(crate) fn identity_result<T, E>(
+    result: Result<T, IdentityFailure<E>>,
+) -> Result<Result<T, IdentityRefusal>, FundingFailure<E>> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(IdentityFailure::Identity(error)) => Ok(Err(error)),
+        Err(IdentityFailure::Funding(error)) => Err(error),
+    }
+}
+
+pub(crate) fn compound_unit_id_native<'a, E>(
+    terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
+    limits: Limits,
+    funding: &NativeFunding<'_, E>,
+) -> Result<UnitId, IdentityFailure<E>> {
+    let failure = RefCell::new(None);
+    let render = |value: &Integer, bound: usize| match funding.decimal_text(value, bound) {
+        Ok(result) => result,
+        Err(error) => {
+            *failure.borrow_mut() = Some(error);
+            Err(IntegerDecimalError::Allocation { requested: 0 })
+        }
+    };
+    let result = compound_unit_id_core(
+        terms,
+        limits,
+        funding,
+        |value| funding.integer(value).map_err(IdentityFailure::Funding),
+        &render,
+    );
+    if let Some(error) = failure.into_inner() {
+        return Err(IdentityFailure::Funding(error));
+    }
+    result
+}
+
+fn compound_unit_id_core<'a, E>(
+    terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
+    limits: Limits,
+    funding: &NativeFunding<'_, E>,
+    copy_exponent: impl Fn(&Integer) -> Result<Integer, IdentityFailure<E>>,
+    render_exponent: &dyn Fn(&Integer, usize) -> Result<String, IntegerDecimalError>,
+) -> Result<UnitId, IdentityFailure<E>> {
     let mut retained = Vec::new();
-    for term in terms {
-        reserve_identity(&mut retained, 1, &mut |_| Ok(()), |requested| {
-            IdentityRefusal::Allocation { requested }
-        })?;
+    funding.work(1)?;
+    let mut terms = terms.into_iter();
+    loop {
+        funding.work(1)?;
+        let Some(term) = terms.next() else { break };
+        funding.prepare_push(&mut retained)?;
         retained.push(term);
     }
-    quire_canonical::encode(
-        &mut CountingSink::default(),
-        &StructuralTerms::new(&retained, limits.max_bytes(), &render_exponent),
-        limits,
-    )?;
-    let mut owned = Vec::new();
-    reserve_identity(&mut owned, retained.len(), &mut |_| Ok(()), |requested| {
-        IdentityRefusal::Allocation { requested }
-    })?;
-    for (unit, exponent) in retained {
-        let unit = unit.try_clone().map_err(|error| match error {
-            InvalidNodeKey::Allocation { requested } => IdentityRefusal::Allocation { requested },
-            _ => IdentityRefusal::NonCanonical,
+    funding
+        .canonical(|reservation| {
+            encode_with_reservation(
+                &mut CountingSink::default(),
+                &StructuralTerms::new(&retained, limits.max_bytes(), render_exponent),
+                limits,
+                reservation,
+            )
+        })?
+        .map_err(|error| match error {
+            Error::Allocation { requested } => IdentityFailure::Funding(FundingFailure::Storage(
+                crate::declaration::StorageFailure::Allocation(
+                    crate::declaration::StorageRequest::new(
+                        requested,
+                        crate::declaration::StorageUnit::Bytes,
+                    ),
+                ),
+            )),
+            error => IdentityFailure::Identity(error.into()),
         })?;
-        let exponent = copy_exponent(exponent).map_err(integer_copy_refusal)?;
+    // Exact capacity makes the final Vec-to-box ownership transfer a move;
+    // it cannot introduce an unadmitted shrink allocation.
+    let mut owned = funding.vector(retained.len())?;
+    funding.work(1)?;
+    let mut retained = retained.into_iter();
+    loop {
+        funding.work(1)?;
+        let Some((unit, exponent)) = retained.next() else {
+            break;
+        };
+        funding.work(1)?;
+        let unit = unit.clone();
+        let exponent = copy_exponent(exponent)?;
         owned.push((unit, exponent));
     }
+    funding.work(1)?;
     Ok(UnitId::compound(owned))
 }
 
@@ -882,9 +1318,17 @@ impl<'a> StructuralTerms<'a> {
         }
     }
 
-    fn prefix_before_decimal(&self, term_index: usize) -> Result<u64, Error> {
+    fn prefix_before_decimal<S: Sink + ?Sized>(
+        &self,
+        term_index: usize,
+        writer: &mut Writer<'_, S>,
+    ) -> Result<u64, Error> {
         let mut counter = CountingSink::default();
-        quire_canonical::encode(
+        let mut reservation = crate::model_transition::ReaderOnWriter {
+            writer,
+            failure: None,
+        };
+        let result = encode_with_reservation(
             &mut counter,
             &Self {
                 terms: self.terms,
@@ -893,7 +1337,12 @@ impl<'a> StructuralTerms<'a> {
                 render_exponent: self.render_exponent,
             },
             Limits::new(u64::MAX),
-        )?;
+            &mut reservation,
+        );
+        if let Some(error) = reservation.failure {
+            return Err(error);
+        }
+        result?;
         // The probe adds an empty string and closes the term, array and root.
         counter.bytes.checked_sub(5).ok_or(Error::Internal {
             invariant: "a probed compound unit has an exponent string and three closing bytes",
@@ -906,7 +1355,13 @@ impl Encode for StructuralTerms<'_> {
         writer.begin_object()?;
         writer.name("terms")?;
         writer.begin_array()?;
-        for (index, (unit, exponent)) in self.terms.iter().enumerate() {
+        writer.admit_work(WorkKind::DocumentVisit, 1)?;
+        let mut terms = self.terms.iter().enumerate();
+        loop {
+            writer.admit_work(WorkKind::DocumentVisit, 1)?;
+            let Some((index, (unit, exponent))) = terms.next() else {
+                break;
+            };
             writer.begin_object()?;
             writer.name("exponent")?;
             if self.prefix_probe == Some(index) {
@@ -923,7 +1378,7 @@ impl Encode for StructuralTerms<'_> {
             ) {
                 Ok(decimal) => decimal,
                 Err(IntegerDecimalError::ByteLimit { required, .. }) => {
-                    let prefix = self.prefix_before_decimal(index)?;
+                    let prefix = self.prefix_before_decimal(index, writer)?;
                     let opening_quote = prefix.saturating_add(1);
                     let required = if opening_quote > self.bound {
                         opening_quote
@@ -963,11 +1418,11 @@ fn encode_node_id<S: Sink + ?Sized>(
     node: &NodeKey,
 ) -> Result<(), Error> {
     let mut events = Vec::new();
-    reserve_identity(&mut events, 1, &mut |_| Ok(()), |requested| {
-        Error::Allocation { requested }
-    })?;
-    events.push(NodeEvent::Node(node.view()));
-    while let Some(event) = events.pop() {
+    writer.admit_work(WorkKind::DocumentVisit, 1)?;
+    push_node_event(writer, &mut events, NodeEvent::Node(node.view()))?;
+    loop {
+        writer.admit_work(WorkKind::DocumentVisit, 1)?;
+        let Some(event) = events.pop() else { break };
         match event {
             NodeEvent::Node(node) => {
                 writer.begin_object()?;
@@ -977,19 +1432,24 @@ fn encode_node_id<S: Sink + ?Sized>(
                 writer.string(node.package())?;
                 writer.name("path")?;
                 writer.begin_array()?;
-                let additional = node.path().count().saturating_add(2);
-                reserve_identity(&mut events, additional, &mut |_| Ok(()), |requested| {
-                    Error::Allocation { requested }
-                })?;
-                let path_start = events.len().saturating_add(2);
-                events.push(NodeEvent::EndObject);
-                events.push(NodeEvent::EndArray);
-                for segment in node.path() {
-                    events.push(match segment {
-                        PathSegmentView::Text(text) => NodeEvent::Text(text),
-                        PathSegmentView::Node(node) => NodeEvent::Node(node),
-                    });
+                push_node_event(writer, &mut events, NodeEvent::EndObject)?;
+                push_node_event(writer, &mut events, NodeEvent::EndArray)?;
+                let path_start = events.len();
+                writer.admit_work(WorkKind::DocumentVisit, 1)?;
+                let mut path = node.path();
+                loop {
+                    writer.admit_work(WorkKind::DocumentVisit, 1)?;
+                    let Some(segment) = path.next() else { break };
+                    push_node_event(
+                        writer,
+                        &mut events,
+                        match segment {
+                            PathSegmentView::Text(text) => NodeEvent::Text(text),
+                            PathSegmentView::Node(node) => NodeEvent::Node(node),
+                        },
+                    )?;
                 }
+                writer.admit_work(WorkKind::DocumentVisit, (events.len() - path_start) / 2)?;
                 events[path_start..].reverse();
             }
             NodeEvent::Text(text) => writer.string(text)?,
@@ -1000,18 +1460,48 @@ fn encode_node_id<S: Sink + ?Sized>(
     Ok(())
 }
 
+fn push_node_event<'a, S: Sink + ?Sized>(
+    writer: &mut Writer<'_, S>,
+    events: &mut Vec<NodeEvent<'a>>,
+    event: NodeEvent<'a>,
+) -> Result<(), Error> {
+    writer.admit_work(WorkKind::DocumentVisit, 1)?;
+    writer.admit_initialized(
+        InitializedKind::EncodeTask,
+        core::mem::size_of::<NodeEvent<'a>>(),
+    )?;
+    writer.reserve_list(events, 1)?;
+    events.push(event);
+    Ok(())
+}
+
 /// A normalized compound unit: canonical root-unit keys to nonzero exponents.
 /// The empty map is the sole dimensionless unit. Two compound units are equal
 /// exactly when their terms are, which is also when their ids are.
-#[derive(Clone, Debug)]
 pub struct CompoundUnit {
-    terms: BTreeMap<NodeKey, Integer>,
+    terms: OrderedIndex<NodeKey, Integer>,
     dimension: Dimension,
+}
+
+impl Clone for CompoundUnit {
+    fn clone(&self) -> Self {
+        permitting(|funding| self.copy_native(funding))
+    }
+}
+
+impl fmt::Debug for CompoundUnit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CompoundUnit")
+            .field("terms", &self.terms.debug_as_map())
+            .field("dimension", &self.dimension)
+            .finish()
+    }
 }
 
 impl PartialEq for CompoundUnit {
     fn eq(&self, other: &Self) -> bool {
-        self.terms == other.terms
+        crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
     }
 }
 
@@ -1024,20 +1514,62 @@ impl Hash for CompoundUnit {
 }
 
 impl CompoundUnit {
-    pub(crate) fn from_admitted(terms: Vec<(NodeKey, Integer)>, dimension: Dimension) -> Self {
-        Self::new(terms.into_iter().collect(), dimension)
+    pub(crate) fn copy_native<E>(
+        &self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        Ok(Self::new(
+            copy_terms(&self.terms, funding)?,
+            self.dimension.copy_native(funding)?,
+        ))
     }
 
-    fn new(terms: BTreeMap<NodeKey, Integer>, dimension: Dimension) -> Self {
+    pub(crate) fn same_with_funding<E>(
+        &self,
+        other: &Self,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
+        // Compound identity has always been its normalized terms alone; the
+        // separately retained dimension is not an additional identity field.
+        funding.same_index(&self.terms, &other.terms, &mut |a, b| {
+            a.compare_with_funding(b, &mut |request| funding.request(request))
+                .map(core::cmp::Ordering::is_eq)
+                .map_err(crate::native_funding::NativeFunding::native_failure)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_admitted(terms: Vec<(NodeKey, Integer)>, dimension: Dimension) -> Self {
+        crate::native_funding::permitting(|funding| {
+            Self::from_admitted_with_funding(terms, dimension, funding, &mut |_| {})
+        })
+    }
+
+    pub(crate) fn from_admitted_with_funding<E>(
+        terms: Vec<(NodeKey, Integer)>,
+        dimension: Dimension,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+        before_term: &mut impl FnMut(usize),
+    ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
+        Ok(Self::new(funding.index(terms, before_term)?, dimension))
+    }
+
+    fn new(terms: OrderedIndex<NodeKey, Integer>, dimension: Dimension) -> Self {
         Self { terms, dimension }
     }
 
     /// The single-term compound unit `root^1` of a declared unit's root.
-    pub(crate) fn of_root(unit: &Unit) -> Self {
-        Self::new(
-            [(unit.root.clone(), Integer::one())].into(),
-            unit.dimension.clone(),
-        )
+    pub(crate) fn of_root_native<E>(
+        unit: &Unit,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        let mut terms = OrderedIndex::default();
+        funding.insert(
+            &mut terms,
+            funding.node(&unit.root)?,
+            funding.constant_integer(1)?,
+        )?;
+        Ok(Self::new(terms, unit.dimension.copy_native(funding)?))
     }
 
     /// Ascending `(root unit, exponent)` terms.
@@ -1062,25 +1594,51 @@ impl CompoundUnit {
         compound_unit_id(self.terms.iter(), IDENTITY_LIMITS)
     }
 
-    pub(crate) fn multiply(&self, other: &Self) -> Self {
-        Self::new(
-            combine(&self.terms, &other.terms, Integer::add),
-            self.dimension.multiply(&other.dimension),
-        )
+    pub(crate) fn id_native<E>(
+        &self,
+        limits: Limits,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<UnitId, IdentityFailure<E>> {
+        funding.work(1)?;
+        compound_unit_id_native(self.terms.iter(), limits, funding)
     }
 
-    pub(crate) fn divide(&self, other: &Self) -> Self {
-        Self::new(
-            combine(&self.terms, &other.terms, Integer::sub),
-            self.dimension.divide(&other.dimension),
-        )
+    pub(crate) fn multiply_native<E>(
+        &self,
+        other: &Self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        Ok(Self::new(
+            combine(&self.terms, &other.terms, ExponentOperation::Add, funding)?,
+            self.dimension.multiply_native(&other.dimension, funding)?,
+        ))
     }
 
-    pub(crate) fn power(&self, exponent: &Integer) -> Self {
-        Self::new(
-            scale_exponents(&self.terms, exponent),
-            self.dimension.power(exponent),
-        )
+    pub(crate) fn divide_native<E>(
+        &self,
+        other: &Self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        Ok(Self::new(
+            combine(
+                &self.terms,
+                &other.terms,
+                ExponentOperation::Subtract,
+                funding,
+            )?,
+            self.dimension.divide_native(&other.dimension, funding)?,
+        ))
+    }
+
+    pub(crate) fn power_native<E>(
+        &self,
+        exponent: &Integer,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        Ok(Self::new(
+            scale_exponents(&self.terms, exponent, funding)?,
+            self.dimension.power_native(exponent, funding)?,
+        ))
     }
 }
 
@@ -1092,6 +1650,62 @@ mod tests {
 
     fn id(byte: u8) -> NodeKey {
         crate::test_identity::node(u64::from(byte))
+    }
+
+    #[trace("FR-137-AC-2", "FR-137-AC-6")]
+    #[test]
+    fn ordered_unit_terms_keep_duplicate_policy_hash_and_native_map_debug() {
+        use core::hash::{Hash, Hasher};
+        use std::collections::hash_map::DefaultHasher;
+        #[derive(Debug, Hash)]
+        struct Dimension(BTreeMap<NodeKey, Integer>);
+        #[derive(Debug)]
+        struct CompoundUnit {
+            terms: BTreeMap<NodeKey, Integer>,
+            dimension: Dimension,
+        }
+        fn hash(value: &impl Hash) -> u64 {
+            let mut state = DefaultHasher::new();
+            value.hash(&mut state);
+            state.finish()
+        }
+        let input = vec![
+            (id(3), Integer::from(1_i64)),
+            (id(1), Integer::from(-2_i64)),
+            (id(3), Integer::from(7_i64)),
+        ];
+        let expected: BTreeMap<_, _> = input.clone().into_iter().collect();
+        let native = super::Dimension::from_admitted(input.clone());
+        let oracle = Dimension(expected.clone());
+        assert!(native
+            .exponents()
+            .eq(expected.iter().map(|(key, value)| (key.clone(), value))));
+        assert_eq!(native.exponents().count(), oracle.0.len());
+        assert_eq!(hash(&native), hash(&oracle));
+        assert_eq!(alloc::format!("{native:?}"), alloc::format!("{oracle:?}"));
+        assert_eq!(alloc::format!("{native:#?}"), alloc::format!("{oracle:#?}"));
+        let compound = super::CompoundUnit::from_admitted(input.clone(), native);
+        let oracle = CompoundUnit {
+            terms: expected,
+            dimension: oracle,
+        };
+        assert_eq!(hash(&compound), hash(&oracle.terms));
+        assert_eq!(
+            compound.dimension().exponents().count(),
+            oracle.dimension.0.len()
+        );
+        assert_eq!(alloc::format!("{compound:?}"), alloc::format!("{oracle:?}"));
+        assert_eq!(
+            alloc::format!("{compound:#?}"),
+            alloc::format!("{oracle:#?}")
+        );
+        let other_dimension =
+            super::CompoundUnit::from_admitted(input, super::Dimension::dimensionless());
+        assert_eq!(
+            compound, other_dimension,
+            "compound identity depends on root terms, not a repeated dimension witness"
+        );
+        assert_eq!(hash(&compound), hash(&other_dimension));
     }
 
     /// FSL FR-259 Behavior 4: a compound-unit preimage over the byte limit

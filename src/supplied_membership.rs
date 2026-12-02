@@ -5,6 +5,7 @@
 //! records only events it explicitly requests; it does not inspect values or
 //! debit the evaluator's meter.
 
+
 #[cfg(test)]
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
@@ -273,7 +274,7 @@ impl MembershipPathArena {
         if self.resolve(locus).is_none() {
             return Err(PathAppendError::ForeignParent);
         }
-        self.append_child_owned(parent, step, locus, &mut |request| {
+        self.append_child_owned(parent, step, locus, &mut || Ok(()), &mut |request, _, _| {
             if permit(request) {
                 Ok(())
             } else {
@@ -298,9 +299,13 @@ impl MembershipPathArena {
         if self.resolve(locus).is_none() {
             return Err(PathAppendError::ForeignParent);
         }
-        self.append_child_owned(parent, step, locus, &mut |request| {
-            reservation.check_request(request)
-        })
+        self.append_child_owned(
+            parent,
+            step,
+            locus,
+            &mut || reservation.initialize(core::mem::size_of::<PathNode>()),
+            &mut |request, bytes, moved| reservation.check_reservation(request, bytes, moved),
+        )
         .map_err(PathAppendError::Admission)
     }
 
@@ -309,7 +314,8 @@ impl MembershipPathArena {
         parent: PathToken,
         step: PathStep,
         locus: MembershipLocus,
-        reserve: &mut impl FnMut(StorageRequest) -> Result<(), StorageFailure>,
+        initialize: &mut impl FnMut() -> Result<(), StorageFailure>,
+        reserve: &mut impl FnMut(StorageRequest, usize, usize) -> Result<(), StorageFailure>,
     ) -> Result<PathToken, SuppliedAdmissionError<Cause>> {
         let one = StorageRequest::new(1, StorageUnit::AdditionalElements);
         let required = self
@@ -331,6 +337,14 @@ impl MembershipPathArena {
                 locus,
             });
         }
+        initialize().map_err(|failure| match failure {
+            StorageFailure::Allocation(request) => {
+                SuppliedAdmissionError::Allocation { request, locus }
+            }
+            StorageFailure::Capacity(request) => {
+                SuppliedAdmissionError::Capacity { request, locus }
+            }
+        })?;
         if required > self.nodes.capacity() {
             // Amortize path growth while keeping the requested additional
             // elements exactly equal to the fallible Vec reservation. If
@@ -347,7 +361,10 @@ impl MembershipPathArena {
             };
             let additional = target - self.nodes.len();
             let request = StorageRequest::new(additional, StorageUnit::AdditionalElements);
-            reserve(request).map_err(|failure| match failure {
+            let bytes = Layout::array::<PathNode>(target)
+                .map_err(|_| SuppliedAdmissionError::Capacity { request, locus })?
+                .size();
+            reserve(request, bytes, self.nodes.len()).map_err(|failure| match failure {
                 StorageFailure::Allocation(request) => {
                     SuppliedAdmissionError::Allocation { request, locus }
                 }

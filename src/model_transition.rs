@@ -20,8 +20,8 @@ use core::cmp::Ordering;
 use ix_trace_rs::implements;
 
 use quire_canonical::{
-    Encode, Error, Limits, ReadError, Reservation, ReservationDenied, Sink, Writer,
-    encode_with_reservation, read, read_with_reservation, to_vec,
+    encode_with_reservation, read_with_reservation, to_vec, Encode, Error, InitializedKind, Limits,
+    ReadError, Reservation, ReservationDenied, ReservationRequest, Sink, WorkKind, Writer,
 };
 
 use crate::semantic_node::IdentityRefusal;
@@ -175,20 +175,54 @@ impl ModelTransition {
         before_growth: &mut impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Self, TransitionFundingRefusal<E>> {
         let funding = TransitionFunding::new(before_growth);
-        check_with_funding(&operation, limits, &funding).map_err(|failure| match failure {
+        Self::construct_with_funding(operation, receiver, arguments, limits, &funding)
+    }
+
+    /// Validate each original text through one caller admission context.
+    /// Work, initialized lengths and full physical capacity are distinct native
+    /// requests. No allowance is created; the callback retains its original
+    /// cancellation state and consumed prefix.
+    ///
+    /// # Errors
+    /// Returns the exact first caller error or the original typed text site
+    /// and cause. A refused call publishes no transition.
+    pub fn new_with_admission<E: core::error::Error>(
+        operation: String,
+        receiver: Option<String>,
+        arguments: Vec<String>,
+        limits: Limits,
+        before: &mut impl FnMut(ReservationRequest) -> Result<(), E>,
+    ) -> Result<Self, TransitionFundingRefusal<E>> {
+        let funding = TransitionFunding::admitted(before);
+        Self::construct_with_funding(operation, receiver, arguments, limits, &funding)
+    }
+
+    fn construct_with_funding<E: core::error::Error>(
+        operation: String,
+        receiver: Option<String>,
+        arguments: Vec<String>,
+        limits: Limits,
+        funding: &TransitionFunding<'_, E>,
+    ) -> Result<Self, TransitionFundingRefusal<E>> {
+        check_with_funding(&operation, limits, funding).map_err(|failure| match failure {
             CheckFailure::Caller(error) => TransitionFundingRefusal::Caller(error),
             CheckFailure::Cause(cause) => {
                 TransitionFundingRefusal::Invalid(refusal(TransitionSite::Operation, cause))
             }
         })?;
         if let Some(text) = &receiver {
-            check_with_funding(text, limits, &funding).map_err(|failure| match failure {
+            check_with_funding(text, limits, funding).map_err(|failure| match failure {
                 CheckFailure::Caller(error) => TransitionFundingRefusal::Caller(error),
                 CheckFailure::Cause(cause) => {
                     TransitionFundingRefusal::Invalid(refusal(TransitionSite::Receiver, cause))
                 }
             })?;
-            if text == NULL_DOCUMENT {
+            let is_null =
+                same_bytes_with_admission(text.as_bytes(), NULL_DOCUMENT.as_bytes(), &mut || {
+                    funding.comparison()
+                })
+                .map_err(TransitionFundingRefusal::Caller)?;
+            if is_null {
                 return Err(TransitionFundingRefusal::Invalid(refusal(
                     TransitionSite::Receiver,
                     TransitionCause::NullReceiver,
@@ -196,7 +230,7 @@ impl ModelTransition {
             }
         }
         for (index, text) in arguments.iter().enumerate() {
-            check_with_funding(text, limits, &funding).map_err(|failure| match failure {
+            check_with_funding(text, limits, funding).map_err(|failure| match failure {
                 CheckFailure::Caller(error) => TransitionFundingRefusal::Caller(error),
                 CheckFailure::Cause(cause) => TransitionFundingRefusal::Invalid(refusal(
                     TransitionSite::Argument(index),
@@ -290,6 +324,13 @@ impl ModelTransition {
         })
     }
 
+    /// Borrow the native encoder without reading texts or emitting requests.
+    /// Its stored-text reads and document traversal use the supplied writer's
+    /// original reservation and sink when `Encode::encode_into` is called.
+    pub fn encoder(&self) -> &Self {
+        self
+    }
+
     /// The identity bytes, produced one at a time without allocating. Each
     /// stored text is canonical, so it is embedded as written; only the
     /// operation is escaped, as the JSON string it is.
@@ -323,77 +364,95 @@ fn refusal(site: TransitionSite, cause: TransitionCause) -> InvalidModelTransiti
 
 /// Check that `text` is one JSON value equal to its own RFC 8785 re-encoding.
 fn check(text: &str, limits: Limits) -> Result<(), TransitionCause> {
-    let document = read(text.as_bytes(), limits.max_bytes()).map_err(|error| match error {
-        ReadError::Limit(limit) => TransitionCause::InputBytes {
-            bound: limit.bound,
-            required: limit.required,
-        },
-        ReadError::Allocation { requested } => TransitionCause::Allocation { requested },
-        ReadError::Malformed { .. } | ReadError::NumberOutOfRange { .. } => {
-            TransitionCause::NotCanonicalJson
-        }
-        // `ReadError` is non-exhaustive, so `_` is required. A refusal added
-        // later falls through to `NotCanonicalJson` with no compile signal:
-        // check this arm whenever `quire-canonical` is bumped.
-        _ => TransitionCause::NotCanonicalJson,
-    })?;
-    let canonical = to_vec(&document, limits).map_err(|error| match error {
-        Error::Limit(limit) => TransitionCause::InputBytes {
-            bound: limit.bound,
-            required: limit.required,
-        },
-        Error::Allocation { requested } => TransitionCause::Allocation { requested },
-        Error::NonFiniteNumber(_)
-        | Error::IntegerMagnitudeAboveMaximum(_)
-        | Error::UnsignedIntegerMagnitudeAboveMaximum(_)
-        | Error::WideIntegerMagnitudeAboveMaximum(_)
-        | Error::NonStringMemberName { .. }
-        | Error::DuplicateMemberName { .. }
-        | Error::SerdeJsonPrivateToken(_)
-        | Error::Serialize(_) => TransitionCause::NotCanonicalJson,
-        // Encoder faults, not faults of the text. They are unreachable here:
-        // `document` was just read by `read`, and `Document`'s encoder emits a
-        // well-ordered event stream (no `Protocol`) and holds its own
-        // invariants (no `Internal`). FR-120 deliberately keeps four causes,
-        // so these are named, not absorbed by `_`, and reported as
-        // `NotCanonicalJson`. A change that makes either reachable (a new
-        // text source, or a `quire-canonical` that can fault here) must add a
-        // cause to FR-120 and its inventory rather than blame the text.
-        Error::Protocol(_) | Error::Internal { .. } => TransitionCause::NotCanonicalJson,
-        // `Error` is non-exhaustive, so `_` is required. A refusal added later
-        // falls through to `NotCanonicalJson` with no compile signal: check
-        // this arm whenever `quire-canonical` is bumped.
-        _ => TransitionCause::NotCanonicalJson,
-    })?;
-    if canonical == text.as_bytes() {
-        Ok(())
-    } else {
-        Err(TransitionCause::NotCanonicalJson)
+    let mut permit = |_| Ok::<_, core::convert::Infallible>(());
+    let funding = TransitionFunding::new(&mut permit);
+    check_with_funding(text, limits, &funding).map_err(|failure| match failure {
+        CheckFailure::Caller(never) => match never {},
+        CheckFailure::Cause(cause) => cause,
+    })
+}
+
+fn same_bytes_with_admission<E>(
+    left: &[u8],
+    right: &[u8],
+    before_comparison: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    before_comparison()?;
+    if left.len() != right.len() {
+        return Ok(false);
     }
+    for offset in 0..left.len() {
+        before_comparison()?;
+        if left[offset] != right[offset] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+enum TransitionCallback<'a, E> {
+    Growth(&'a mut dyn FnMut(usize) -> Result<(), E>),
+    Admission(&'a mut dyn FnMut(ReservationRequest) -> Result<(), E>),
 }
 
 struct TransitionFunding<'a, E> {
-    before_growth: RefCell<&'a mut dyn FnMut(usize) -> Result<(), E>>,
+    before: RefCell<TransitionCallback<'a, E>>,
     refusal: RefCell<Option<E>>,
 }
 
 impl<'a, E> TransitionFunding<'a, E> {
     fn new(before_growth: &'a mut impl FnMut(usize) -> Result<(), E>) -> Self {
         Self {
-            before_growth: RefCell::new(before_growth),
+            before: RefCell::new(TransitionCallback::Growth(before_growth)),
             refusal: RefCell::new(None),
         }
     }
 
-    #[implements("FR-120-AC-18", "FR-120-AC-19")]
-    fn reserve(&self, bytes: usize) -> Result<(), ReservationDenied> {
-        match (self.before_growth.borrow_mut())(bytes) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                *self.refusal.borrow_mut() = Some(error);
-                Err(ReservationDenied)
-            }
+    fn admitted(before: &'a mut impl FnMut(ReservationRequest) -> Result<(), E>) -> Self {
+        Self {
+            before: RefCell::new(TransitionCallback::Admission(before)),
+            refusal: RefCell::new(None),
         }
+    }
+
+    fn request(&self, request: ReservationRequest) -> Result<(), ReservationDenied> {
+        if self.refusal.borrow().is_some() {
+            return Err(ReservationDenied);
+        }
+        let result = match &mut *self.before.borrow_mut() {
+            TransitionCallback::Growth(before) => match request {
+                ReservationRequest::Capacity { bytes } => before(bytes),
+                _ => Ok(()),
+            },
+            TransitionCallback::Admission(before) => before(request),
+        };
+        if let Err(error) = result {
+            *self.refusal.borrow_mut() = Some(error);
+            return Err(ReservationDenied);
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<(), ReservationDenied> {
+        self.request(ReservationRequest::Capacity { bytes })
+    }
+
+    fn comparison(&self) -> Result<(), E> {
+        self.request(ReservationRequest::Work {
+            kind: WorkKind::InputScan,
+            units: 1,
+        })
+        .map_err(|_| {
+            self.take_refusal()
+                .expect("a native comparison denial retains its original caller error")
+        })
+    }
+
+    fn admit(&self, request: ReservationRequest) -> Result<(), Error> {
+        self.request(request).map_err(|_| match request {
+            ReservationRequest::Capacity { bytes } => Error::ReservationDenied { requested: bytes },
+            request => Error::AdmissionDenied { request },
+        })
     }
 
     fn take_refusal(&self) -> Option<E> {
@@ -406,6 +465,9 @@ struct FundingProxy<'f, 'a, E>(&'f TransitionFunding<'a, E>);
 impl<E> Reservation for FundingProxy<'_, '_, E> {
     fn reserve(&mut self, bytes: usize) -> Result<(), ReservationDenied> {
         self.0.reserve(bytes)
+    }
+    fn request(&mut self, request: ReservationRequest) -> Result<(), ReservationDenied> {
+        self.0.request(request)
     }
 }
 
@@ -434,6 +496,11 @@ fn check_with_funding<E>(
                 || CheckFailure::Cause(TransitionCause::Allocation { requested }),
                 CheckFailure::Caller,
             ),
+            ReadError::AdmissionDenied { .. } => CheckFailure::Caller(
+                funding
+                    .take_refusal()
+                    .expect("a native read denial retains its original caller error"),
+            ),
             ReadError::Malformed { .. }
             | ReadError::NumberOutOfRange { .. }
             | ReadError::DuplicateName { .. } => {
@@ -442,7 +509,9 @@ fn check_with_funding<E>(
             _ => CheckFailure::Cause(TransitionCause::NotCanonicalJson),
         })?;
     let canonical = encode_document_with_funding(&document, limits, funding)?;
-    if canonical == text.as_bytes() {
+    let same = same_bytes_with_admission(&canonical, text.as_bytes(), &mut || funding.comparison())
+        .map_err(CheckFailure::Caller)?;
+    if same {
         Ok(())
     } else {
         Err(CheckFailure::Cause(TransitionCause::NotCanonicalJson))
@@ -463,8 +532,12 @@ impl<'f, 'a, E> ReservedBytes<'f, 'a, E> {
     }
 }
 
-impl<E> Sink for ReservedBytes<'_, '_, E> {
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+impl<E> ReservedBytes<'_, '_, E> {
+    fn write_admitted(
+        &mut self,
+        bytes: &[u8],
+        before_copy: &mut impl FnMut(usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let needed = self
             .bytes
             .len()
@@ -472,22 +545,43 @@ impl<E> Sink for ReservedBytes<'_, '_, E> {
             .ok_or(Error::Allocation {
                 requested: usize::MAX,
             })?;
-        if needed > self.bytes.capacity() {
-            let target = needed.max(self.bytes.capacity().saturating_mul(2)).max(4);
+        let target = if needed > self.bytes.capacity() {
+            Some(needed.max(self.bytes.capacity().saturating_mul(2)).max(4))
+        } else {
+            None
+        };
+        if let Some(target) = target {
             if target > isize::MAX as usize {
                 return Err(Error::Allocation { requested: target });
             }
+        }
+        before_copy(bytes.len())?;
+        if let Some(target) = target {
             self.funding
                 .reserve(target)
                 .map_err(|_| Error::ReservationDenied { requested: target })?;
             self.bytes
                 .try_reserve_exact(target - self.bytes.len())
-                .map_err(|_| Error::Allocation {
-                    requested: target.saturating_sub(self.bytes.capacity()),
-                })?;
+                .map_err(|_| Error::Allocation { requested: target })?;
         }
         self.bytes.extend_from_slice(bytes);
         Ok(())
+    }
+}
+
+impl<E> Sink for ReservedBytes<'_, '_, E> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let funding = self.funding;
+        self.write_admitted(bytes, &mut |bytes| {
+            funding.admit(ReservationRequest::Work {
+                kind: WorkKind::WriterVisit,
+                units: bytes,
+            })?;
+            funding.admit(ReservationRequest::Initialized {
+                kind: InitializedKind::WriterBuffer,
+                bytes,
+            })
+        })
     }
 }
 
@@ -510,6 +604,11 @@ fn encode_document_with_funding<E>(
                 || CheckFailure::Cause(TransitionCause::Allocation { requested }),
                 CheckFailure::Caller,
             ),
+            Error::AdmissionDenied { .. } => CheckFailure::Caller(
+                funding
+                    .take_refusal()
+                    .expect("a native validation encode denial retains its original caller error"),
+            ),
             Error::Limit(limit) => CheckFailure::Cause(TransitionCause::InputBytes {
                 bound: limit.bound,
                 required: limit.required,
@@ -523,43 +622,6 @@ fn encode_document_with_funding<E>(
     Ok(output.bytes)
 }
 
-struct FundedTransition<'t, 'f, 'a, E> {
-    transition: &'t ModelTransition,
-    funding: &'f TransitionFunding<'a, E>,
-}
-
-impl<E> Encode for FundedTransition<'_, '_, '_, E> {
-    #[implements("FR-120-AC-19")]
-    fn encode_into<S: Sink + ?Sized>(&self, writer: &mut Writer<'_, S>) -> Result<(), Error> {
-        encode_transition(writer, self.transition, |writer, text| {
-            embed_with_funding(writer, self.funding, text)
-        })
-    }
-}
-
-#[implements("FR-120-AC-19")]
-fn embed_with_funding<S: Sink + ?Sized, E>(
-    writer: &mut Writer<'_, S>,
-    funding: &TransitionFunding<'_, E>,
-    text: &str,
-) -> Result<(), Error> {
-    let mut reservation = FundingProxy(funding);
-    let document =
-        read_with_reservation(text.as_bytes(), u64::MAX, &mut reservation).map_err(|error| {
-            match error {
-                ReadError::Limit(limit) => Error::Limit(limit),
-                ReadError::Allocation { requested } => Error::Allocation { requested },
-                ReadError::ReservationDenied { requested } => {
-                    Error::ReservationDenied { requested }
-                }
-                _ => Error::Internal {
-                    invariant: "a stored transition text was admitted as canonical JSON",
-                },
-            }
-        })?;
-    document.encode_into(writer)
-}
-
 #[implements("FR-120-AC-19")]
 fn encode_transition_with_funding<E>(
     transition: &ModelTransition,
@@ -568,31 +630,72 @@ fn encode_transition_with_funding<E>(
 ) -> Result<Vec<u8>, EncodeFailure<E>> {
     let mut output = ReservedBytes::new(funding);
     let mut reservation = FundingProxy(funding);
-    let value = FundedTransition {
-        transition,
-        funding,
-    };
-    encode_with_reservation(&mut output, &value, limits, &mut reservation).map_err(|error| {
-        match error {
+    encode_with_reservation(&mut output, transition, limits, &mut reservation).map_err(
+        |error| match error {
             Error::ReservationDenied { requested } => funding.take_refusal().map_or_else(
                 || EncodeFailure::Identity(IdentityRefusal::Allocation { requested }),
                 EncodeFailure::Caller,
             ),
+            Error::AdmissionDenied { .. } => EncodeFailure::Caller(
+                funding
+                    .take_refusal()
+                    .expect("a native transition encode denial retains its original caller error"),
+            ),
             error => EncodeFailure::Identity(IdentityRefusal::from(error)),
-        }
-    })?;
+        },
+    )?;
     Ok(output.bytes)
 }
 
-/// Read a stored text again and embed its document as one value.
+pub(crate) struct ReaderOnWriter<'w, 's, S: Sink + ?Sized> {
+    pub(crate) writer: &'w mut Writer<'s, S>,
+    pub(crate) failure: Option<Error>,
+}
+
+impl<S: Sink + ?Sized> Reservation for ReaderOnWriter<'_, '_, S> {
+    fn reserve(&mut self, bytes: usize) -> Result<(), ReservationDenied> {
+        self.request(ReservationRequest::Capacity { bytes })
+    }
+    fn request(&mut self, request: ReservationRequest) -> Result<(), ReservationDenied> {
+        if self.failure.is_some() {
+            return Err(ReservationDenied);
+        }
+        let result = match request {
+            ReservationRequest::Capacity { bytes } => self.writer.reserve(bytes),
+            ReservationRequest::Work { kind, units } => self.writer.admit_work(kind, units),
+            ReservationRequest::Initialized { kind, bytes } => {
+                self.writer.admit_initialized(kind, bytes)
+            }
+            request => Err(Error::AdmissionDenied { request }),
+        };
+        result.map_err(|error| {
+            self.failure = Some(error);
+            ReservationDenied
+        })
+    }
+}
+
+/// Read and embed one stored document through the caller's existing writer.
 fn embed<S: Sink + ?Sized>(writer: &mut Writer<'_, S>, text: &str) -> Result<(), Error> {
-    let document = read(text.as_bytes(), u64::MAX).map_err(|error| match error {
-        ReadError::Limit(limit) => Error::Limit(limit),
-        ReadError::Allocation { requested } => Error::Allocation { requested },
-        _ => Error::Internal {
-            invariant: "a stored transition text was admitted as canonical JSON",
-        },
-    })?;
+    let document = {
+        let mut reservation = ReaderOnWriter {
+            writer,
+            failure: None,
+        };
+        let result = read_with_reservation(text.as_bytes(), u64::MAX, &mut reservation);
+        if let Some(error) = reservation.failure.take() {
+            return Err(error);
+        }
+        result.map_err(|error| match error {
+            ReadError::Limit(limit) => Error::Limit(limit),
+            ReadError::Allocation { requested } => Error::Allocation { requested },
+            ReadError::ReservationDenied { requested } => Error::ReservationDenied { requested },
+            ReadError::AdmissionDenied { request } => Error::AdmissionDenied { request },
+            _ => Error::Internal {
+                invariant: "a stored transition text was admitted as canonical JSON",
+            },
+        })?
+    };
     document.encode_into(writer)
 }
 
@@ -719,6 +822,502 @@ mod funding_tests {
             Some("{\"receiver\":\"c1\"}".to_owned()),
             vec!["true".to_owned(), "{\"nested\":[1,2,3]}".to_owned()],
         )
+    }
+
+    #[trace("FR-120-AC-20", "FR-120-AC-23")]
+    #[test]
+    fn validation_byte_comparison_stops_at_the_original_declined_byte() {
+        let left = b"canonical";
+        for stop in 0..=left.len() {
+            let mut consumed = 17;
+            let mut calls = 0;
+            let measured = allocation_counter::measure(|| {
+                assert_eq!(
+                    same_bytes_with_admission(left, left, &mut || {
+                        calls += 1;
+                        if consumed == 17 + stop {
+                            return Err(CallerStop(consumed));
+                        }
+                        consumed += 1;
+                        Ok(())
+                    }),
+                    Err(CallerStop(17 + stop))
+                );
+            });
+            assert_eq!(consumed, 17 + stop);
+            assert_eq!(calls, stop + 1);
+            assert_eq!(measured.count_total, 0);
+        }
+        let mut calls = 0;
+        assert_eq!(
+            same_bytes_with_admission(b"true", b"trXe", &mut || {
+                calls += 1;
+                Ok::<_, CallerStop>(())
+            }),
+            Ok(false)
+        );
+        assert_eq!(
+            calls, 4,
+            "length and the three reached bytes are the entire compared prefix"
+        );
+        assert_eq!(
+            same_bytes_with_admission(b"null", b"null", &mut || Ok::<_, CallerStop>(())),
+            Ok(true)
+        );
+        assert_eq!(
+            same_bytes_with_admission(b"[]", b"[ ]", &mut || Ok::<_, CallerStop>(())),
+            Ok(false)
+        );
+    }
+
+    #[trace("FR-120-AC-21", "FR-120-AC-23")]
+    #[test]
+    fn private_output_copy_admission_precedes_growth_and_spare_capacity_writes() {
+        use core::cell::Cell;
+        for capacity in [4, 64] {
+            let growths = Cell::new(0);
+            let mut before_growth = |_| {
+                growths.set(growths.get() + 1);
+                Ok::<_, CallerStop>(())
+            };
+            let funding = TransitionFunding::new(&mut before_growth);
+            let mut output = ReservedBytes::new(&funding);
+            output.bytes.try_reserve_exact(capacity).unwrap();
+            output.bytes.extend_from_slice(b"seed");
+            let measured = allocation_counter::measure(|| {
+                assert!(matches!(
+                    output.write_admitted(b"tail", &mut |bytes| {
+                        assert_eq!(bytes, 4);
+                        assert_eq!(growths.get(), 0);
+                        Err(Error::ReservationDenied { requested: 7319 })
+                    }),
+                    Err(Error::ReservationDenied { requested: 7319 })
+                ));
+            });
+            assert_eq!(measured.count_total, 0);
+            assert_eq!(growths.get(), 0);
+            assert_eq!(output.bytes, b"seed");
+            let mut copied = 0;
+            let measured = allocation_counter::measure(|| {
+                output
+                    .write_admitted(b"tail", &mut |bytes| {
+                        copied += bytes;
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            assert_eq!(copied, 4);
+            assert_eq!(output.bytes, b"seedtail");
+            assert_eq!(growths.get(), usize::from(capacity == 4));
+            assert_eq!(measured.count_total, u64::from(capacity == 4));
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[error("original caller stopped at prefix {prefix}: {request:?}")]
+    struct AdmissionStop {
+        request: ReservationRequest,
+        prefix: usize,
+    }
+
+    fn admitted_inputs() -> (String, Option<String>, Vec<String>) {
+        (
+            r#"{"aaaaaaaa-long-name":"雪","aaaaaaaa-long-names":[true,{"x":2}]}"#.to_owned(),
+            Some(r#"{"owner":"c1"}"#.to_owned()),
+            vec![
+                "false".to_owned(),
+                r#"{"a":[null,{"nested":"text"}],"b":3}"#.to_owned(),
+            ],
+        )
+    }
+
+    #[trace("FR-120-AC-20", "FR-120-AC-21", "FR-120-AC-23")]
+    #[test]
+    fn original_admission_controls_every_reached_validation_action_and_retains_first_error() {
+        let (operation, receiver, arguments) = admitted_inputs();
+        let ordinary = ModelTransition::new(
+            operation.clone(),
+            receiver.clone(),
+            arguments.clone(),
+            Limits::new(4096),
+        )
+        .unwrap();
+        let mut trace = Vec::new();
+        let actual = ModelTransition::new_with_admission(
+            operation,
+            receiver,
+            arguments,
+            Limits::new(4096),
+            &mut |request| {
+                trace.push(request);
+                Ok::<_, AdmissionStop>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(actual, ordinary);
+        for kind in [
+            WorkKind::InputScan,
+            WorkKind::ReaderNameCompare,
+            WorkKind::WriterNameDecode,
+            WorkKind::WriterNameCompare,
+            WorkKind::DocumentVisit,
+        ] {
+            assert!(trace.iter().any(|request| matches!(request, ReservationRequest::Work { kind: actual, .. } if *actual == kind)), "the native {kind:?} owner must be reached");
+        }
+        for kind in [
+            InitializedKind::ReaderText,
+            InitializedKind::ArenaEntry,
+            InitializedKind::EncodeTask,
+            InitializedKind::WriterBuffer,
+        ] {
+            assert!(trace.iter().any(|request| matches!(request, ReservationRequest::Initialized { kind: actual, .. } if *actual == kind)));
+        }
+        assert!(
+            matches!(
+                trace.last(),
+                Some(ReservationRequest::Work {
+                    kind: WorkKind::InputScan,
+                    units: 1
+                })
+            ),
+            "the late canonical-byte comparison uses the original caller too"
+        );
+        for denied_at in 0..trace.len() {
+            let (operation, receiver, arguments) = admitted_inputs();
+            let mut observed = Vec::new();
+            let mut consumed = 17;
+            let actual = ModelTransition::new_with_admission(
+                operation,
+                receiver,
+                arguments,
+                Limits::new(4096),
+                &mut |request| {
+                    observed.push(request);
+                    if consumed == 17 + denied_at {
+                        return Err(AdmissionStop {
+                            request,
+                            prefix: consumed,
+                        });
+                    }
+                    consumed += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                actual,
+                Err(TransitionFundingRefusal::Caller(AdmissionStop {
+                    request: trace[denied_at],
+                    prefix: 17 + denied_at
+                }))
+            );
+            assert_eq!(consumed, 17 + denied_at);
+            assert_eq!(
+                observed,
+                trace[..=denied_at],
+                "no action follows original denial/cancellation at {denied_at}"
+            );
+        }
+        let mut calls = 0;
+        let result = ModelTransition::new_with_admission(
+            "true".to_owned(),
+            None,
+            Vec::new(),
+            Limits::new(3),
+            &mut |request| {
+                calls += 1;
+                Err(AdmissionStop {
+                    request,
+                    prefix: 17,
+                })
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(TransitionFundingRefusal::Invalid(InvalidModelTransition {
+                site: TransitionSite::Operation,
+                cause: TransitionCause::InputBytes {
+                    bound: 3,
+                    required: 4
+                }
+            }))
+        ));
+        assert_eq!(calls, 0, "the native input limit precedes any admission");
+        for (operation, receiver, arguments) in [
+            ("bad", Some("bad"), vec!["bad"]),
+            ("true", Some("bad"), vec!["bad"]),
+            ("true", Some("null"), vec!["bad"]),
+            ("true", None, vec!["true", "{\"b\":1,\"a\":2}", "bad"]),
+        ] {
+            let ordinary = ModelTransition::new(
+                operation.to_owned(),
+                receiver.map(ToOwned::to_owned),
+                arguments.iter().map(|v| (*v).to_owned()).collect(),
+                Limits::new(4096),
+            );
+            let actual = ModelTransition::new_with_admission(
+                operation.to_owned(),
+                receiver.map(ToOwned::to_owned),
+                arguments.iter().map(|v| (*v).to_owned()).collect(),
+                Limits::new(4096),
+                &mut |_| Ok::<_, AdmissionStop>(()),
+            );
+            assert_eq!(actual, ordinary.map_err(TransitionFundingRefusal::Invalid));
+        }
+    }
+
+    #[trace("FR-120-AC-20", "FR-120-AC-23")]
+    #[test]
+    fn construction_retains_original_shared_scope_ceiling_and_native_cancel() {
+        use filament_exact::{
+            Cancel, CancelCause, Charge, ChargePoint, Incomplete, Integer, LimitKind, ScalarLimits,
+            WorkScope,
+        };
+        #[derive(Debug, Eq, PartialEq, thiserror::Error)]
+        enum Stop {
+            #[error("original shared scope: {0:?}")]
+            Scope(Incomplete),
+            #[error("original cancellation: {0:?}")]
+            Cancelled(CancelCause),
+        }
+        let limits = ScalarLimits {
+            integer_bits: 64,
+            decimal_digits: 20,
+            scale_expansion: 0,
+            text_input_bytes: 128,
+            text_scalars: 128,
+            normalized_scalars: 128,
+            unit_edges: 0,
+            value_occurrences: 16,
+            work_units: 4,
+            result_units: 16,
+        };
+        let scope = WorkScope::new(limits);
+        scope
+            .meter()
+            .charge(Charge::new(ChargePoint::CollectionVisit).work(Integer::from(2_u64)))
+            .unwrap();
+        let mut caller = scope
+            .narrow(ScalarLimits {
+                work_units: 3,
+                ..limits
+            })
+            .meter();
+        let mut visits = 0;
+        let actual = ModelTransition::new_with_admission(
+            "true".to_owned(),
+            None,
+            Vec::new(),
+            Limits::new(128),
+            &mut |request| {
+                visits += 1;
+                if let ReservationRequest::Work { units, .. } = request {
+                    caller
+                        .charge(
+                            Charge::new(ChargePoint::CollectionVisit).work(Integer::from(units)),
+                        )
+                        .map_err(Stop::Scope)?;
+                }
+                Ok(())
+            },
+        );
+        let Err(TransitionFundingRefusal::Caller(Stop::Scope(cause))) = actual else {
+            panic!("the original stricter shared scope must stop native input inspection")
+        };
+        assert_eq!(cause.limit_kind, LimitKind::WorkUnits);
+        assert_eq!((cause.limit, cause.consumed), (3, 3));
+        assert_eq!(cause.next_charge, Integer::one());
+        assert_eq!(scope.consumed_work(), 3);
+        assert_eq!(visits, 2);
+
+        for before_start in [true, false] {
+            let cancel = Cancel::new();
+            if before_start {
+                cancel.cancel(CancelCause::Requested);
+            }
+            let mut visits = 0;
+            let mut cancelled_at = None;
+            let (operation, receiver, arguments) = admitted_inputs();
+            let actual = ModelTransition::new_with_admission(
+                operation,
+                receiver,
+                arguments,
+                Limits::new(4096),
+                &mut |request| {
+                    visits += 1;
+                    if cancel.poll() {
+                        return Err(Stop::Cancelled(cancel.cause().unwrap()));
+                    }
+                    if matches!(
+                        request,
+                        ReservationRequest::Work {
+                            kind: WorkKind::ReaderNameCompare,
+                            ..
+                        }
+                    ) {
+                        cancelled_at = Some(visits);
+                        cancel.cancel(CancelCause::Deadline);
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                actual,
+                Err(TransitionFundingRefusal::Caller(Stop::Cancelled(
+                    if before_start {
+                        CancelCause::Requested
+                    } else {
+                        CancelCause::Deadline
+                    }
+                )))
+            );
+            assert_eq!(
+                visits,
+                cancelled_at.unwrap_or(0) + 1,
+                "the next native action polls the same original handle before acting"
+            );
+        }
+    }
+
+    struct OriginalReservation {
+        trace: Vec<ReservationRequest>,
+        consumed: usize,
+        denied_at: Option<usize>,
+        first_error: Option<AdmissionStop>,
+    }
+
+    impl OriginalReservation {
+        fn request_original(&mut self, request: ReservationRequest) -> Result<(), AdmissionStop> {
+            self.trace.push(request);
+            if self.denied_at == Some(self.consumed) {
+                let stop = AdmissionStop {
+                    request,
+                    prefix: self.consumed,
+                };
+                self.first_error = Some(stop);
+                return Err(stop);
+            }
+            self.consumed += 1;
+            Ok(())
+        }
+    }
+
+    impl Reservation for OriginalReservation {
+        fn reserve(&mut self, bytes: usize) -> Result<(), ReservationDenied> {
+            self.request(ReservationRequest::Capacity { bytes })
+        }
+        fn request(&mut self, request: ReservationRequest) -> Result<(), ReservationDenied> {
+            self.request_original(request)
+                .map_err(|_| ReservationDenied)
+        }
+    }
+
+    #[derive(Default)]
+    struct OriginalSink {
+        bytes: Vec<u8>,
+        writes: usize,
+    }
+
+    impl Sink for OriginalSink {
+        fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    #[trace("FR-120-AC-20", "FR-120-AC-22", "FR-120-AC-23")]
+    #[test]
+    fn lazy_encode_reuses_original_writer_reservation_and_sink_after_paid_construction() {
+        let mut original = OriginalReservation {
+            trace: Vec::new(),
+            consumed: 17,
+            denied_at: None,
+            first_error: None,
+        };
+        let (operation, receiver, arguments) = admitted_inputs();
+        let transition = ModelTransition::new_with_admission(
+            operation,
+            receiver,
+            arguments,
+            Limits::new(4096),
+            &mut |request| original.request_original(request),
+        )
+        .unwrap();
+        let constructor_prefix = original.consumed;
+        let events = original.trace.len();
+        let measured = allocation_counter::measure(|| {
+            let _unused_recommendation = transition.encoder();
+        });
+        assert_eq!(measured.count_total, 0);
+        assert_eq!(
+            original.trace.len(),
+            events,
+            "binding an unused recommendation performs no native work"
+        );
+        let expected = transition.canonical_bytes(Limits::new(4096)).unwrap();
+        let mut output = OriginalSink::default();
+        let mut writer = Writer::with_reservation(&mut output, Limits::new(4096), &mut original);
+        transition.encoder().encode_into(&mut writer).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(output.bytes, expected);
+        assert_eq!(
+            output.writes, 1,
+            "the supplied native sorting writer retains its own publication authority"
+        );
+        let encoding_trace = original.trace[events..].to_vec();
+        assert!(
+            encoding_trace.iter().any(|request| matches!(
+                request,
+                ReservationRequest::Work {
+                    kind: WorkKind::InputScan,
+                    ..
+                }
+            )),
+            "stored receiver/argument rereads use the supplied writer's ledger"
+        );
+        assert!(encoding_trace.iter().any(|request| matches!(
+            request,
+            ReservationRequest::Initialized {
+                kind: InitializedKind::EncodeTask,
+                ..
+            }
+        )));
+        for denied_at in 0..encoding_trace.len() {
+            let mut original = OriginalReservation {
+                trace: Vec::new(),
+                consumed: constructor_prefix,
+                denied_at: Some(constructor_prefix + denied_at),
+                first_error: None,
+            };
+            let mut output = OriginalSink::default();
+            let mut writer =
+                Writer::with_reservation(&mut output, Limits::new(4096), &mut original);
+            let error = transition.encoder().encode_into(&mut writer).unwrap_err();
+            match encoding_trace[denied_at] {
+                ReservationRequest::Capacity { bytes } => assert!(
+                    matches!(error, Error::ReservationDenied { requested } if requested == bytes)
+                ),
+                request => assert!(
+                    matches!(error, Error::AdmissionDenied { request: actual } if actual == request)
+                ),
+            }
+            assert!(writer.null().is_err());
+            drop(writer);
+            assert_eq!(
+                original.first_error,
+                Some(AdmissionStop {
+                    request: encoding_trace[denied_at],
+                    prefix: constructor_prefix + denied_at
+                })
+            );
+            assert_eq!(original.consumed, constructor_prefix + denied_at);
+            assert_eq!(original.trace, encoding_trace[..=denied_at]);
+            assert_eq!(
+                output.writes, 0,
+                "the original writer publishes no denied identity"
+            );
+            assert!(output.bytes.is_empty());
+        }
     }
 
     #[trace("FR-120-AC-18")]

@@ -3,9 +3,9 @@
 //! kernel.
 //!
 //! It holds the runtime semantic values that a compiler, an evaluator and a
-//! backend share, so the code exists once. Its dependencies are the
-//! `filament-exact` kernel, the one RFC 8785 encoder (`quire-canonical`, built
-//! without `std`) and `thiserror`. It uses only `core` and `alloc`.
+//! backend share, so the code exists once. Shared kernel, canonical encoding
+//! and native storage primitives support its runtime owners. It uses only
+//! `core` and `alloc`.
 #![no_std]
 
 extern crate alloc;
@@ -29,6 +29,7 @@ pub mod location;
 pub mod loss;
 pub mod memory;
 pub mod model_transition;
+mod native_funding;
 pub mod object_closure;
 pub mod protocol;
 pub mod provenance;

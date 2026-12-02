@@ -12,7 +12,7 @@
 //! [`SuppliedAdmissionError::Capacity`] with the exact native request.
 
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 use filament_exact::{
     Cancel, DecimalMembershipFailure, NumericMembershipFailure, NumericTypeEqualityFailure,
@@ -20,9 +20,10 @@ use filament_exact::{
 };
 
 use super::{
-    reserve_elements, CompositeShape, GlobalReservations, ReservationPolicy, StorageFailure,
-    StorageRequest, TypeEnvironment,
+    reserve_elements, CompositeShape, GlobalReservations, ReservationPolicy, SlotFundingRefusal,
+    StorageFailure, StorageRequest, TypeEnvironment,
 };
+use crate::native_funding::{FundingFailure, NativeFunding, NativeKey};
 use crate::supplied_membership::{
     BoundedSuppliedAdmissionError, DecimalMembershipOperand, InvalidMembershipCause,
     MembershipEvent, MembershipLocus, MembershipPart, MembershipPathArena, PathAppendError,
@@ -39,6 +40,8 @@ pub(super) enum MembershipBoundary {
     AfterHelper(MembershipEvent, MembershipLocus),
     /// Refuse an unqualified helper in supplied admission before calling it.
     RequiresQualification(UnsupportedHelperFamily, MembershipEvent, MembershipLocus),
+    /// Native descriptor comparison work, separate from supplied logical events.
+    NativeWork(usize),
 }
 
 type Callback<'f, Error> = dyn FnMut(MembershipBoundary) -> Result<(), Error> + 'f;
@@ -49,8 +52,49 @@ type TypeNumericCallback<'f, Error> =
     dyn FnMut(&ValueType, &ValueType, MembershipLocus) -> Result<Option<bool>, Error> + 'f;
 
 struct NumericChecks<'f, Error> {
+    native: &'f mut dyn FnMut(filament_exact::ValueFundingRequest) -> Result<(), Error>,
     value: &'f mut ValueNumericCallback<'f, Error>,
     type_link: &'f mut TypeNumericCallback<'f, Error>,
+    cause: fn(&ValueType, &Value) -> InvalidMembershipCause,
+}
+
+fn metadata_compare<Cause, Error: From<SuppliedAdmissionError<Cause>>, K: NativeKey + ?Sized>(
+    left: &K,
+    right: &K,
+    native: &mut dyn FnMut(filament_exact::ValueFundingRequest) -> Result<(), Error>,
+    locus: MembershipLocus,
+) -> Result<core::cmp::Ordering, Error> {
+    NativeFunding::new(native)
+        .compare(left, right)
+        .map_err(|failure| match failure {
+            FundingFailure::Caller(error) => error,
+            FundingFailure::Storage(failure) => storage(failure, locus).into(),
+        })
+}
+
+fn metadata_equal<Cause, Error: From<SuppliedAdmissionError<Cause>>>(
+    left: &filament_exact::UnionMember,
+    right: &filament_exact::UnionMember,
+    native: &mut dyn FnMut(filament_exact::ValueFundingRequest) -> Result<(), Error>,
+    locus: MembershipLocus,
+) -> Result<bool, Error> {
+    left.same_with_funding(right, &mut |request| native(request))
+        .map_err(|failure| match failure {
+            filament_exact::ValueFundingError::Policy(error) => error,
+            filament_exact::ValueFundingError::Capacity { requested } => storage(
+                StorageFailure::Capacity(StorageRequest::new(requested, super::StorageUnit::Bytes)),
+                locus,
+            )
+            .into(),
+            filament_exact::ValueFundingError::Allocation { requested } => storage(
+                StorageFailure::Allocation(StorageRequest::new(
+                    requested,
+                    super::StorageUnit::Bytes,
+                )),
+                locus,
+            )
+            .into(),
+        })
 }
 
 struct BoundedNumericControls<'a, R> {
@@ -85,6 +129,24 @@ impl<'a, R: ReservationPolicy> Frontier<'_, 'a, R> {
             path: parent,
             part: MembershipPart::Child(first),
         };
+        let request = StorageRequest::new(additional, super::StorageUnit::AdditionalElements);
+        // Preserve the original pending-length/layout refusal, including its
+        // element unit, before asking for initialization of a valid batch.
+        super::native_growth::<Pending<'a>>(
+            self.pending.len(),
+            self.pending.capacity(),
+            additional,
+            request,
+        )
+        .map_err(|failure| Error::from(storage(failure, locus)))?;
+        let bytes = core::alloc::Layout::array::<Pending<'a>>(additional)
+            .map_err(|_| Error::from(storage(StorageFailure::Capacity(request), locus)))?
+            .size();
+        if bytes != 0 {
+            self.reservation
+                .initialize(bytes)
+                .map_err(|failure| Error::from(storage(failure, locus)))?;
+        }
         reserve_elements(&mut self.pending, additional, self.reservation)
             .map_err(|failure| Error::from(storage(failure, locus)))?;
         on_boundary(MembershipBoundary::AfterHelper(
@@ -198,31 +260,46 @@ fn carried_quantity_admits(
     carried: &filament_exact::CarriedQuantityType,
     quantity: &filament_exact::Quantity,
 ) -> bool {
-    if quantity.unit() != carried.unit() {
-        return false;
+    crate::native_funding::permitting(|funding| {
+        carried_quantity_admits_native(carried, quantity, funding)
+    })
+}
+
+fn carried_quantity_admits_native<E>(
+    carried: &filament_exact::CarriedQuantityType,
+    quantity: &filament_exact::Quantity,
+    funding: &NativeFunding<'_, E>,
+) -> Result<bool, FundingFailure<E>> {
+    if !quantity
+        .unit()
+        .same_with_funding(carried.unit(), &mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)?
+    {
+        return Ok(false);
     }
-    match carried.carrier() {
+    let admitted = match carried.carrier() {
         QuantityCarrier::Integer { domain, .. } => {
-            quantity.magnitude().is_integer() && domain.contains(quantity.magnitude().numerator())
+            funding.work(1)?;
+            // Canonical positive denominators fit u64 only through the
+            // native fixed-width view. This tests one without creating a
+            // temporary Integer or scanning a large denominator.
+            if quantity.magnitude().denominator().to_u64() != Some(1) {
+                return Ok(false);
+            }
+            domain.contains_with_funding(quantity.magnitude().numerator(), &mut |request| {
+                funding.request(request)
+            })
         }
-        QuantityCarrier::Decimal(domain) => {
-            let Ok(exact) = filament_exact::DecimalType::new(
-                domain.lower().clone(),
-                domain.upper().clone(),
-                u64::from(domain.min_scale()),
-                u64::from(domain.max_scale()),
-                filament_exact::RoundingMode::Exact,
-            ) else {
-                return false;
-            };
-            exact
-                .placement(quantity.magnitude())
-                .and_then(|placement| placement.materialize())
-                .and_then(|placed| placed.admit())
-                .is_ok()
-        }
-        QuantityCarrier::Rational(domain) => domain.contains(quantity.magnitude()),
-    }
+        QuantityCarrier::Decimal(domain) => domain
+            .contains_rational_exact_with_funding(quantity.magnitude(), &mut |request| {
+                funding.request(request)
+            }),
+        QuantityCarrier::Rational(domain) => domain
+            .contains_with_funding(quantity.magnitude(), &mut |request| {
+                funding.request(request)
+            }),
+    };
+    admitted.map_err(NativeFunding::native_failure)
 }
 
 fn invalid<Cause: From<InvalidMembershipCause>>(
@@ -373,10 +450,14 @@ fn same_type_walk<
                     TypeStep::Mismatch
                 }
             }
-            (ValueType::Composite(_), ValueType::Composite(_))
-                if environment.same_type(left, right) =>
-            {
-                TypeStep::Equal
+            (ValueType::Composite(_), ValueType::Composite(_)) => {
+                if environment.same_type_with_work(left, right, &mut || {
+                    on_boundary(MembershipBoundary::NativeWork(1))
+                })? {
+                    TypeStep::Equal
+                } else {
+                    TypeStep::Mismatch
+                }
             }
             (left, right) if left == right => TypeStep::Equal,
             _ => TypeStep::Mismatch,
@@ -496,8 +577,11 @@ impl TypeEnvironment {
                     budget.check_cancel(event, locus, cancel)?;
                     Err(SuppliedAdmissionError::UnsupportedHelper { family, locus }.into())
                 }
+                MembershipBoundary::NativeWork(_) => Ok(()),
             },
             &mut NumericChecks {
+                native: &mut |_| Ok(()),
+                cause: leaf_cause,
                 value: &mut |expected, value, locus| {
                     if let (ValueType::CarriedQuantity(carried), Value::Quantity(quantity)) =
                         (expected, value)
@@ -772,7 +856,8 @@ impl TypeEnvironment {
             &mut |boundary| match boundary {
                 MembershipBoundary::Event(event, locus) => on_event(event, locus),
                 MembershipBoundary::AfterHelper(..)
-                | MembershipBoundary::RequiresQualification(..) => Ok(()),
+                | MembershipBoundary::RequiresQualification(..)
+                | MembershipBoundary::NativeWork(_) => Ok(()),
             },
             reservation,
         )
@@ -780,15 +865,19 @@ impl TypeEnvironment {
 
     /// Internal walk retaining both event requests and post-helper response
     /// boundaries for the caller-owned cancellation handle.
-    pub(super) fn admits_walk_observed<'a, Cause: From<InvalidMembershipCause>>(
+    pub(super) fn admits_walk_observed<
+        'a,
+        Cause: From<InvalidMembershipCause>,
+        Error: From<SuppliedAdmissionError<Cause>>,
+    >(
         &'a self,
         expected: &'a ValueType,
         value: &'a Value,
         arena: &mut MembershipPathArena,
         at: MembershipLocus,
-        on_boundary: &mut impl FnMut(MembershipBoundary) -> Result<(), SuppliedAdmissionError<Cause>>,
+        on_boundary: &mut impl FnMut(MembershipBoundary) -> Result<(), Error>,
         reservation: &impl ReservationPolicy,
-    ) -> Result<(), SuppliedAdmissionError<Cause>> {
+    ) -> Result<(), Error> {
         self.admits_walk_core(
             expected,
             value,
@@ -796,8 +885,78 @@ impl TypeEnvironment {
             at,
             on_boundary,
             &mut NumericChecks {
+                native: &mut |_| Ok(()),
+                cause: leaf_cause,
                 value: &mut |_, _, _| Ok(None),
                 type_link: &mut |_, _, _| Ok(None),
+            },
+            reservation,
+        )
+    }
+
+    pub(super) fn admits_walk_with_closure_funding<'a, E>(
+        &'a self,
+        expected: &'a ValueType,
+        value: &'a Value,
+        arena: &mut MembershipPathArena,
+        at: MembershipLocus,
+        funding: &NativeFunding<'_, E>,
+        reservation: &impl ReservationPolicy,
+    ) -> Result<(), SlotFundingRefusal<E>> {
+        self.admits_walk_core(
+            expected,
+            value,
+            arena,
+            at,
+            &mut |boundary| {
+                let amount = match boundary {
+                    MembershipBoundary::Event(..) => 1,
+                    MembershipBoundary::NativeWork(amount) => amount,
+                    MembershipBoundary::AfterHelper(..)
+                    | MembershipBoundary::RequiresQualification(..) => 0,
+                };
+                funding.work(amount).map_err(SlotFundingRefusal::Funding)
+            },
+            &mut NumericChecks {
+                native: &mut |request| {
+                    funding
+                        .request(request)
+                        .map_err(SlotFundingRefusal::Funding)
+                },
+                value: &mut |expected, value, _| {
+                    if let (ValueType::CarriedQuantity(carried), Value::Quantity(quantity)) =
+                        (expected, value)
+                    {
+                        return carried_quantity_admits_native(carried, quantity, funding)
+                            .map(Some)
+                            .map_err(SlotFundingRefusal::Funding);
+                    }
+                    funding
+                        .admits(expected, value)
+                        .map(Some)
+                        .map_err(SlotFundingRefusal::Funding)
+                },
+                type_link: &mut |expected, actual, _| match (expected, actual) {
+                    (ValueType::Option(_), ValueType::Option(_))
+                    | (ValueType::Collection(_), ValueType::Collection(_))
+                    | (ValueType::Map(_), ValueType::Map(_)) => Ok(None),
+                    (ValueType::Composite(left), ValueType::Composite(right)) => self
+                        .same_composite_with_comparison(
+                            left,
+                            right,
+                            &mut || funding.work(1),
+                            &mut |left, right| funding.compare(left, right),
+                        )
+                        .map(Some)
+                        .map_err(SlotFundingRefusal::Funding),
+                    _ => funding
+                        .same_type(expected, actual)
+                        .map(Some)
+                        .map_err(SlotFundingRefusal::Funding),
+                },
+                // Closure construction retains only its field's TypeMismatch,
+                // so it does not compute a discarded unit/payload diagnostic.
+                cause: |_, _| InvalidMembershipCause::Kind,
             },
             reservation,
         )
@@ -826,7 +985,12 @@ impl TypeEnvironment {
             reservation,
         };
         let mut next = Some((expected, value, at.path));
-        while let Some((expected, value, path)) = next.take().or_else(|| frontier.pending.pop()) {
+        loop {
+            on_boundary(MembershipBoundary::NativeWork(1))?;
+            let Some((expected, value, path)) = next.take().or_else(|| frontier.pending.pop())
+            else {
+                break;
+            };
             let here = MembershipLocus {
                 path,
                 part: MembershipPart::Value,
@@ -871,7 +1035,14 @@ impl TypeEnvironment {
                     MembershipEvent::DescriptorQuery,
                     query,
                 ))?;
-                let conforms = self.conforms_ref(reference.object_type(), declared);
+                let conforms = self.conforms_ref_with_comparison(
+                    reference.object_type(),
+                    declared,
+                    &mut || on_boundary(MembershipBoundary::NativeWork(1)),
+                    &mut |left, right| {
+                        metadata_compare::<Cause, Error, _>(left, right, numeric.native, query)
+                    },
+                )?;
                 on_boundary(MembershipBoundary::AfterHelper(
                     MembershipEvent::DescriptorQuery,
                     query,
@@ -885,7 +1056,14 @@ impl TypeEnvironment {
                     MembershipEvent::DescriptorQuery,
                     query,
                 ))?;
-                let conforms = self.composite_conforms_ref(composite.declaration(), declared);
+                let conforms = self.composite_conforms_ref_with_comparison(
+                    composite.declaration(),
+                    declared,
+                    &mut || on_boundary(MembershipBoundary::NativeWork(1)),
+                    &mut |left, right| {
+                        metadata_compare::<Cause, Error, _>(left, right, numeric.native, query)
+                    },
+                )?;
                 on_boundary(MembershipBoundary::AfterHelper(
                     MembershipEvent::DescriptorQuery,
                     query,
@@ -899,7 +1077,8 @@ impl TypeEnvironment {
                     MembershipEvent::DescriptorQuery,
                     query,
                 ))?;
-                let admitted = expected.admits(value);
+                let admitted = (numeric.value)(expected, value, here)?
+                    .unwrap_or_else(|| expected.admits(value));
                 on_boundary(MembershipBoundary::AfterHelper(
                     MembershipEvent::DescriptorQuery,
                     query,
@@ -913,23 +1092,103 @@ impl TypeEnvironment {
                     MembershipEvent::DescriptorQuery,
                     query,
                 ))?;
-                let expected_handle = self.union_handles.get(declared).unwrap_or(declared);
+                let native = RefCell::new(&mut *numeric.native);
+                let expected_handle = self
+                    .union_handles
+                    .get_with_comparison(
+                        declared,
+                        &mut || on_boundary(MembershipBoundary::NativeWork(1)),
+                        &mut |left, right| {
+                            metadata_compare::<Cause, Error, _>(
+                                left,
+                                right,
+                                &mut **native.borrow_mut(),
+                                query,
+                            )
+                        },
+                    )?
+                    .unwrap_or(declared);
                 let union_shape = matches!(
                     self.composites
-                        .get(expected_handle)
+                        .get_with_comparison(
+                            expected_handle,
+                            &mut || on_boundary(MembershipBoundary::NativeWork(1)),
+                            &mut |left, right| metadata_compare::<Cause, Error, _>(
+                                left,
+                                right,
+                                &mut **native.borrow_mut(),
+                                query
+                            )
+                        )?
                         .map(|declaration| &declaration.shape),
                     Some(CompositeShape::Union(_))
                 );
-                let final_key = self.union_keys.get(expected_handle);
-                let member = if final_key == Some(union.declaration()) {
-                    self.union_member_ref(expected_handle, union.variant())
-                        .map(|(_, member)| member)
+                let final_key = self.union_keys.get_with_comparison(
+                    expected_handle,
+                    &mut || on_boundary(MembershipBoundary::NativeWork(1)),
+                    &mut |left, right| {
+                        metadata_compare::<Cause, Error, _>(
+                            left,
+                            right,
+                            &mut **native.borrow_mut(),
+                            query,
+                        )
+                    },
+                )?;
+                on_boundary(MembershipBoundary::NativeWork(1))?;
+                let same_declaration = match final_key {
+                    Some(key) => metadata_compare::<Cause, Error, _>(
+                        key,
+                        union.declaration(),
+                        &mut **native.borrow_mut(),
+                        query,
+                    )?
+                    .is_eq(),
+                    None => false,
+                };
+                let member = if same_declaration {
+                    self.union_member_ref_with_comparison(
+                        expected_handle,
+                        union.variant(),
+                        &mut || on_boundary(MembershipBoundary::NativeWork(1)),
+                        &mut |left, right| {
+                            metadata_compare::<Cause, Error, _>(
+                                left,
+                                right,
+                                &mut **native.borrow_mut(),
+                                query,
+                            )
+                        },
+                        &mut |left, right| {
+                            metadata_compare::<Cause, Error, _>(
+                                left,
+                                right,
+                                &mut **native.borrow_mut(),
+                                query,
+                            )
+                        },
+                    )?
+                    .map(|(_, member)| member)
                 } else {
                     None
                 };
-                let positions = member
-                    .filter(|member| member.member() == Some(union.member()))
-                    .map(|member| member.positions());
+                on_boundary(MembershipBoundary::NativeWork(1))?;
+                let positions = match member {
+                    Some(member) => match member.member() {
+                        Some(binding)
+                            if metadata_equal::<Cause, Error>(
+                                binding,
+                                union.member(),
+                                &mut **native.borrow_mut(),
+                                query,
+                            )? =>
+                        {
+                            Some(member.positions())
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
                 on_boundary(MembershipBoundary::AfterHelper(
                     MembershipEvent::DescriptorQuery,
                     query,
@@ -1071,7 +1330,7 @@ impl TypeEnvironment {
                     here,
                 ))?;
                 if !admitted {
-                    return Err(invalid(leaf_cause(expected, value), here).into());
+                    return Err(invalid((numeric.cause)(expected, value), here).into());
                 }
             }
         }

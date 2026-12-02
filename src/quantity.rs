@@ -3,18 +3,24 @@
 //! affine conversion through the canonical root and the named `unit.*`
 //! charges of `filament.value.accounting/v1`.
 
+use crate::declaration::OrderedIndex;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+#[cfg(test)]
 use alloc::vec;
+#[cfg(test)]
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::fmt;
 
-use crate::semantic_node::IdentityRefusal;
+use crate::native_funding::{FundedStop, FundingFailure, NativeFunding};
+use crate::semantic_node::{IdentityRefusal, IDENTITY_LIMITS};
 use crate::stop::{outcome_from_stop, Stop};
+use crate::unit::{identity_permitting, identity_result, IdentityFailure};
 use crate::unit::{CompoundUnit, Dimension, NominalUnitNode, Unit, UnitEdge, UnitGraph};
-use filament_exact::{rational_arithmetic_bits, Rational, RationalArithmetic};
+use filament_exact::{rational_arithmetic_bits_with_funding, Rational, RationalArithmetic};
 use filament_exact::{
-    sbits, sdigits, DecimalLoss, DecimalResult, DecimalType, Placed, RoundingMode,
+    sbits_with_funding, sdigits_with_funding, DecimalLoss, DecimalResult, DecimalType, Placed,
+    RoundingMode,
 };
 use filament_exact::{
     BoundedInteger, Charge, ChargePoint, Integer, IntegerInterval, LimitKind, Meter, Quantity,
@@ -24,10 +30,15 @@ use filament_exact::{
     CheckedInvariantCause, InexactTarget, Outcome, QuantityCarrier, Refusal, Undefined,
 };
 use filament_exact::{ComparisonOperator, IllTyped, IllTypedCause};
+use quire_canonical::Limits;
 
 /// The unit of a quantity: an admitted declared unit or a compound unit
 /// produced by multiplication, division or power.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[allow(
+    clippy::derived_hash_with_manual_eq,
+    reason = "manual equality shares caller-funded comparison without changing the derived field identity or hash"
+)]
+#[derive(Debug, Hash)]
 pub enum QuantityUnit {
     /// An admitted declared unit.
     Declared(Box<Unit>),
@@ -36,7 +47,48 @@ pub enum QuantityUnit {
     Compound(CompoundUnit),
 }
 
+impl Clone for QuantityUnit {
+    fn clone(&self) -> Self {
+        crate::native_funding::permitting(|funding| self.copy_native(funding))
+    }
+}
+
+impl PartialEq for QuantityUnit {
+    fn eq(&self, other: &Self) -> bool {
+        crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
+    }
+}
+impl Eq for QuantityUnit {}
+
 impl QuantityUnit {
+    pub(crate) fn copy_native<E>(
+        &self,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
+        funding.work(1)?;
+        match self {
+            Self::Declared(unit) => funding
+                .boxed(unit.copy_native(funding)?)
+                .map(Self::Declared),
+            Self::Compound(unit) => unit.copy_native(funding).map(Self::Compound),
+        }
+    }
+
+    pub(crate) fn same_with_funding<E>(
+        &self,
+        other: &Self,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
+        funding.work(1)?;
+        match (self, other) {
+            (Self::Declared(a), Self::Declared(b)) => a.same_with_funding(b, funding),
+            (Self::Compound(a), Self::Compound(b)) => a.same_with_funding(b, funding),
+            (Self::Declared(_), Self::Compound(_)) | (Self::Compound(_), Self::Declared(_)) => {
+                Ok(false)
+            }
+        }
+    }
+
     /// The kernel [`UnitId`] a quantity in this unit carries: the declared
     /// unit's node key or the compound unit's ordered root terms.
     ///
@@ -45,9 +97,31 @@ impl QuantityUnit {
     /// A compound unit's bounded structural encoding refuses as
     /// [`CompoundUnit::id`] does.
     pub fn id(&self) -> Result<UnitId, IdentityRefusal> {
+        identity_permitting(|funding| self.id_native(IDENTITY_LIMITS, funding))
+    }
+
+    /// Identify this actual unit under the original caller's identity limit
+    /// and native admission. The inner result preserves identity refusals.
+    /// # Errors
+    /// Returns the original caller denial or native capacity/allocation error.
+    pub fn id_with_funding<E>(
+        &self,
+        limits: Limits,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Result<UnitId, IdentityRefusal>, filament_exact::ValueFundingError<E>> {
+        identity_result(self.id_native(limits, &NativeFunding::new(before)))
+            .map_err(FundingFailure::into_value)
+    }
+
+    fn id_native<E>(
+        &self,
+        limits: Limits,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<UnitId, IdentityFailure<E>> {
+        funding.work(1)?;
         match self {
             Self::Declared(unit) => Ok(unit.id()),
-            Self::Compound(unit) => unit.id(),
+            Self::Compound(unit) => unit.id_native(limits, funding),
         }
     }
 
@@ -70,12 +144,25 @@ impl QuantityUnit {
     /// conversion class. Equal maps alone (torque and energy) are not enough;
     /// a compound side compares normalized base-dimension maps.
     pub fn converts_to(&self, target: &Self) -> bool {
+        crate::native_funding::permitting(|funding| self.converts_to_native(target, funding))
+    }
+
+    fn converts_to_native<E>(
+        &self,
+        target: &Self,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
+        funding.work(1)?;
         match (self, target) {
-            (Self::Declared(source), Self::Declared(target)) => {
-                source.dimension_node() == target.dimension_node()
-                    || source.conversion_class() == target.conversion_class()
-            }
-            _ => self.has_dimension_of(target),
+            (Self::Declared(source), Self::Declared(target)) => Ok(funding
+                .compare(source.dimension_node_ref(), target.dimension_node_ref())?
+                .is_eq()
+                || funding
+                    .compare(source.conversion_class(), target.conversion_class())?
+                    .is_eq()),
+            _ => self
+                .dimension()
+                .same_with_funding(target.dimension(), funding),
         }
     }
 
@@ -94,18 +181,29 @@ impl QuantityUnit {
     /// A declared operand's canonical-root value in the compound of its
     /// base-class roots (FR-134 behavior 3): uncharged, one without a
     /// derived class root.
-    fn in_compound(&self, value: Rational) -> Rational {
+    fn in_compound_native<E>(
+        &self,
+        value: Rational,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Rational, FundingFailure<E>> {
+        funding.work(1)?;
         match self {
-            Self::Declared(unit) => value.mul(unit.coherence()),
-            Self::Compound(_) => value,
+            Self::Declared(unit) => value
+                .mul_with_funding(unit.coherence(), &mut |request| funding.request(request))
+                .map_err(NativeFunding::native_failure),
+            Self::Compound(_) => Ok(value),
         }
     }
 
     /// The compound unit of this unit's canonical root.
-    fn canonical_compound(&self) -> CompoundUnit {
+    fn canonical_compound_native<E>(
+        &self,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<CompoundUnit, crate::native_funding::FundingFailure<E>> {
+        funding.work(1)?;
         match self {
-            Self::Declared(unit) => CompoundUnit::of_root(unit),
-            Self::Compound(unit) => unit.clone(),
+            Self::Declared(unit) => CompoundUnit::of_root_native(unit, funding),
+            Self::Compound(unit) => unit.copy_native(funding),
         }
     }
 }
@@ -126,8 +224,30 @@ impl IdentifiedUnit {
     ///
     /// As [`QuantityUnit::id`].
     pub fn new(unit: QuantityUnit) -> Result<Self, IdentityRefusal> {
+        identity_permitting(|funding| Self::new_native(unit, IDENTITY_LIMITS, funding))
+    }
+
+    /// Carry one newly identified unit through the original native caller.
+    /// The input unit is moved; its earlier formation is not charged again.
+    /// # Errors
+    /// The inner result preserves identity refusals; the outer error retains
+    /// the first original caller or native storage failure.
+    pub fn new_with_funding<E>(
+        unit: QuantityUnit,
+        limits: Limits,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Result<Self, IdentityRefusal>, filament_exact::ValueFundingError<E>> {
+        identity_result(Self::new_native(unit, limits, &NativeFunding::new(before)))
+            .map_err(FundingFailure::into_value)
+    }
+
+    fn new_native<E>(
+        unit: QuantityUnit,
+        limits: Limits,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, IdentityFailure<E>> {
         Ok(Self {
-            id: unit.id()?,
+            id: unit.id_native(limits, funding)?,
             unit,
         })
     }
@@ -149,12 +269,22 @@ impl IdentifiedUnit {
 /// this crate). A table read from an admitted graph also holds each
 /// admitted dimension's and unit's nominal preimage bytes, which lowering
 /// builds their nodes from (FSL FR-094).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct UnitTable {
-    units: BTreeMap<UnitId, QuantityUnit>,
+    units: OrderedIndex<UnitId, QuantityUnit>,
     /// Each admitted dimension and unit node as lowering builds it, by its
     /// structural key.
-    nominal: BTreeMap<filament_exact::NodeKey, NominalUnitNode>,
+    nominal: OrderedIndex<filament_exact::NodeKey, NominalUnitNode>,
+}
+
+impl fmt::Debug for UnitTable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UnitTable")
+            .field("units", &self.units.debug_as_map())
+            .field("nominal", &self.nominal.debug_as_map())
+            .finish()
+    }
 }
 
 impl UnitTable {
@@ -166,7 +296,7 @@ impl UnitTable {
                 .units()
                 .map(|unit| (unit.id(), QuantityUnit::Declared(Box::new(unit.clone()))))
                 .collect(),
-            nominal: BTreeMap::new(),
+            nominal: OrderedIndex::default(),
         };
         table.nominal = graph
             .nominal_nodes()
@@ -186,30 +316,116 @@ impl UnitTable {
 
     /// Record `unit` under `id`, the id another table already holds it by.
     pub(crate) fn insert_held(&mut self, id: UnitId, unit: QuantityUnit) {
-        self.units.entry(id).or_insert(unit);
+        crate::native_funding::permitting(|funding| {
+            self.insert_held_with_funding(id, unit, funding)
+        })
+    }
+
+    pub(crate) fn insert_held_with_funding<E>(
+        &mut self,
+        id: UnitId,
+        unit: QuantityUnit,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<(), crate::native_funding::FundingFailure<E>> {
+        self.units.insert_controlled(
+            id,
+            unit,
+            &mut |amount| funding.work(amount),
+            &mut |left, right| funding.compare(left, right),
+            (|entries| funding.reserve(entries, 1), &mut |bytes| {
+                funding.initialize(bytes)
+            }),
+            crate::declaration::ExistingEntry::Keep,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn insert_materialized<E, X>(
+        &mut self,
+        id: &UnitId,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+        map: &impl Fn(crate::native_funding::FundingFailure<E>) -> X,
+        build: impl FnOnce() -> Result<QuantityUnit, X>,
+    ) -> Result<(), X> {
+        self.units.insert_candidate(
+            id,
+            &mut |amount| funding.work(amount).map_err(map),
+            &mut |left, right| funding.compare(left, *right).map_err(map),
+            (
+                |entries| funding.reserve(entries, 1).map_err(map),
+                &mut |bytes| funding.initialize(bytes).map_err(map),
+            ),
+            |id| {
+                let id = funding.unit_id(id).map_err(map)?;
+                Ok((id, build()?))
+            },
+            crate::declaration::ExistingEntry::Keep,
+        )?;
+        Ok(())
     }
 
     /// Move every unit of `other` into this table under the id it already
     /// has, keeping this table's entry where both hold an id.
     pub fn append(&mut self, other: Self) {
         for (id, unit) in other.units {
-            self.units.entry(id).or_insert(unit);
+            self.units.insert_if_absent(id, unit);
         }
         for (key, node) in other.nominal {
-            self.nominal.entry(key).or_insert(node);
+            self.nominal.insert_if_absent(key, node);
         }
     }
 
     /// Record a unit whose id is already computed and return the id.
     fn insert_identified(&mut self, unit: IdentifiedUnit) -> UnitId {
-        let IdentifiedUnit { id, unit } = unit;
-        self.units.entry(id.clone()).or_insert(unit);
-        id
+        crate::native_funding::permitting(|funding| self.insert_identified_native(unit, funding))
+    }
+
+    fn insert_identified_native<E>(
+        &mut self,
+        identified: IdentifiedUnit,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<UnitId, crate::native_funding::FundingFailure<E>> {
+        let IdentifiedUnit { id, unit } = identified;
+        let copied = funding.unit_id(&id)?;
+        self.insert_held_with_funding(copied, unit, funding)?;
+        Ok(id)
     }
 
     /// The unit with this id.
     pub fn get(&self, id: UnitId) -> Option<&QuantityUnit> {
         self.units.get(&id)
+    }
+
+    /// Borrow an original table entry through caller-funded native comparisons.
+    /// # Errors
+    /// Returns the first caller or native storage error, without copying the id.
+    pub fn get_with_funding<E>(
+        &self,
+        id: &UnitId,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Option<&QuantityUnit>, filament_exact::ValueFundingError<E>> {
+        self.get_native(id, &crate::native_funding::NativeFunding::new(before))
+            .map_err(crate::native_funding::FundingFailure::into_value)
+    }
+
+    fn get_native<E>(
+        &self,
+        id: &UnitId,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<Option<&QuantityUnit>, crate::native_funding::FundingFailure<E>> {
+        funding.get(&self.units, id)
+    }
+
+    /// Resolve a borrowed quantity through the existing table's native lookup.
+    /// # Errors
+    /// Returns the first caller or native storage error, with no intermediate id.
+    pub fn resolve_with_funding<'q, E>(
+        &'q self,
+        quantity: &'q Quantity,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Option<UnitQuantity<'q>>, filament_exact::ValueFundingError<E>> {
+        self.get_with_funding(quantity.unit(), before)
+            .map(|unit| unit.map(|unit| UnitQuantity { quantity, unit }))
     }
 
     /// The admitted dimension or unit node named by the structural key
@@ -233,10 +449,13 @@ impl UnitTable {
 
 impl IntoIterator for UnitTable {
     type Item = QuantityUnit;
-    type IntoIter = alloc::collections::btree_map::IntoValues<UnitId, QuantityUnit>;
+    type IntoIter = core::iter::Map<
+        alloc::vec::IntoIter<(UnitId, QuantityUnit)>,
+        fn((UnitId, QuantityUnit)) -> QuantityUnit,
+    >;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.units.into_values()
+        self.units.into_iter().map(|(_, unit)| unit)
     }
 }
 
@@ -264,13 +483,82 @@ impl<'a> UnitScope<'a> {
         self.package.get(id.clone()).or_else(|| self.formed.get(id))
     }
 
+    /// Borrow an original package or stage-formed unit using the shared native
+    /// lookup owner, in the ordinary package-then-formed order.
+    /// # Errors
+    /// Returns the original caller or native storage failure.
+    pub fn get_with_funding<E>(
+        &self,
+        id: &UnitId,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Option<&QuantityUnit>, filament_exact::ValueFundingError<E>> {
+        self.get_native(id, &crate::native_funding::NativeFunding::new(before))
+            .map_err(crate::native_funding::FundingFailure::into_value)
+    }
+
+    pub(crate) fn get_native<E>(
+        &self,
+        id: &UnitId,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<Option<&QuantityUnit>, crate::native_funding::FundingFailure<E>> {
+        match self.package.get_native(id, funding)? {
+            Some(unit) => Ok(Some(unit)),
+            None => self.formed.get_native(id, funding),
+        }
+    }
+
+    /// Resolve through the same package-then-formed lookup without copying the
+    /// quantity's original id.
+    /// # Errors
+    /// Returns the first caller or native storage failure.
+    pub fn resolve_with_funding<'q, E>(
+        &'q self,
+        quantity: &'q Quantity,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Option<UnitQuantity<'q>>, filament_exact::ValueFundingError<E>> {
+        self.resolve_native(quantity, &crate::native_funding::NativeFunding::new(before))
+            .map_err(crate::native_funding::FundingFailure::into_value)
+    }
+
+    pub(crate) fn resolve_native<'q, E>(
+        &'q self,
+        quantity: &'q Quantity,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<Option<UnitQuantity<'q>>, crate::native_funding::FundingFailure<E>> {
+        self.get_native(quantity.unit(), funding)
+            .map(|unit| unit.map(|unit| UnitQuantity { quantity, unit }))
+    }
+
     /// Record a unit this stage formed and return its id.
     pub fn form(&mut self, unit: IdentifiedUnit) -> UnitId {
-        let id = unit.id();
-        if self.package.get(id.clone()).is_none() {
-            self.formed.insert_identified(unit);
+        crate::native_funding::permitting(|funding| self.form_native(unit, funding))
+    }
+
+    /// Move an already identified unit into this stage's original table,
+    /// controlling lookup, the actual id copy and new native entry before
+    /// mutation. The unit's earlier formation is not funded retrospectively.
+    /// # Errors
+    /// Returns the original caller or native storage error. No failed request
+    /// publishes a table mutation; an existing package or formed entry wins.
+    pub fn form_with_funding<E>(
+        &mut self,
+        unit: IdentifiedUnit,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<UnitId, filament_exact::ValueFundingError<E>> {
+        self.form_native(unit, &crate::native_funding::NativeFunding::new(before))
+            .map_err(crate::native_funding::FundingFailure::into_value)
+    }
+
+    fn form_native<E>(
+        &mut self,
+        unit: IdentifiedUnit,
+        funding: &crate::native_funding::NativeFunding<'_, E>,
+    ) -> Result<UnitId, crate::native_funding::FundingFailure<E>> {
+        let id = funding.unit_id(&unit.id)?;
+        if self.package.get_native(&id, funding)?.is_none() {
+            self.formed.insert_identified_native(unit, funding)?;
         }
-        id
+        Ok(id)
     }
 
     /// Every unit this stage formed. FSL FR-094: the check stage keeps them
@@ -413,11 +701,60 @@ impl Conversion {
     /// quantity of the unit. [`HandoffRefusal::Identity`] when the target
     /// compound unit has no id, as [`QuantityUnit::id`].
     pub fn identified_quantity(&self) -> Result<(Quantity, IdentifiedUnit), HandoffRefusal> {
+        crate::native_funding::permitting(|funding| {
+            self.identified_quantity_native(IDENTITY_LIMITS, funding, true)
+        })
+    }
+
+    /// The same exact handoff, controlling unit copying, bounded identity
+    /// formation and the actual outgoing quantity before publication.
+    /// # Errors
+    /// `NotExact` remains the first ordinary refusal. The outer error retains
+    /// original caller denial/cancellation and native storage failure.
+    pub fn identified_quantity_with_funding<E>(
+        &self,
+        limits: Limits,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<
+        Result<(Quantity, IdentifiedUnit), HandoffRefusal>,
+        filament_exact::ValueFundingError<E>,
+    > {
+        self.identified_quantity_native(limits, &NativeFunding::new(before), false)
+            .map_err(FundingFailure::into_value)
+    }
+
+    fn identified_quantity_native<E>(
+        &self,
+        limits: Limits,
+        funding: &NativeFunding<'_, E>,
+        legacy_identity_errors: bool,
+    ) -> Result<Result<(Quantity, IdentifiedUnit), HandoffRefusal>, FundingFailure<E>> {
+        funding.work(1)?;
         let ConvertedValue::Exact(value) = &self.value else {
-            return Err(HandoffRefusal::NotExact);
+            return Ok(Err(HandoffRefusal::NotExact));
         };
-        let unit = IdentifiedUnit::new(self.unit.clone())?;
-        Ok((Quantity::new(value.clone(), unit.id()), unit))
+        let unit = self.unit.copy_native(funding)?;
+        let unit = match IdentifiedUnit::new_native(unit, limits, funding) {
+            Ok(unit) => unit,
+            Err(IdentityFailure::Identity(error)) => {
+                return Ok(Err(HandoffRefusal::Identity(error)))
+            }
+            Err(IdentityFailure::Funding(FundingFailure::Storage(error)))
+                if legacy_identity_errors =>
+            {
+                let requested = match error {
+                    crate::declaration::StorageFailure::Allocation(request)
+                    | crate::declaration::StorageFailure::Capacity(request) => request.amount(),
+                };
+                return Ok(Err(HandoffRefusal::Identity(IdentityRefusal::Allocation {
+                    requested,
+                })));
+            }
+            Err(IdentityFailure::Funding(error)) => return Err(error),
+        };
+        let value = funding.rational(value)?;
+        let id = funding.unit_id(&unit.id)?;
+        Ok(Ok((Quantity::new(value, id), unit)))
     }
 }
 
@@ -461,11 +798,73 @@ pub fn evaluate_quantity(
 pub fn evaluate_quantity_unit(
     operation: QuantityOperation<'_>,
     meter: &mut Meter,
-) -> Result<(Outcome<Quantity>, IdentifiedUnit), QuantityRefusal> {
-    let unit = IdentifiedUnit::new(type_check(operation)?)?;
-    let outcome = outcome_from_stop(evaluate(operation, unit.id(), meter));
-    Ok((outcome, unit))
+) -> QuantityUnitEvaluation {
+    crate::native_funding::permitting(|funding| {
+        evaluate_quantity_unit_native(operation, IDENTITY_LIMITS, meter, funding, true)
+    })
 }
+
+/// Evaluate the ordinary quantity operation with the caller's original
+/// identity bound, semantic Meter and native admission capability.
+/// # Errors
+/// Type/identity refusals remain inside the original result. The outer error
+/// preserves caller denial/cancellation and native capacity/allocation failure.
+pub fn evaluate_quantity_unit_with_funding<E>(
+    operation: QuantityOperation<'_>,
+    limits: Limits,
+    meter: &mut Meter,
+    before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+) -> Result<QuantityUnitEvaluation, filament_exact::ValueFundingError<E>> {
+    evaluate_quantity_unit_native(operation, limits, meter, &NativeFunding::new(before), false)
+        .map_err(FundingFailure::into_value)
+}
+
+/// As the funded unit-returning evaluator, discarding only its completed unit.
+/// # Errors
+/// Preserves the same caller/native error and ordinary quantity refusal layers.
+pub fn evaluate_quantity_with_funding<E>(
+    operation: QuantityOperation<'_>,
+    limits: Limits,
+    meter: &mut Meter,
+    before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+) -> Result<Result<Outcome<Quantity>, QuantityRefusal>, filament_exact::ValueFundingError<E>> {
+    evaluate_quantity_unit_with_funding(operation, limits, meter, before)
+        .map(|result| result.map(|(outcome, _)| outcome))
+}
+
+fn evaluate_quantity_unit_native<E>(
+    operation: QuantityOperation<'_>,
+    limits: Limits,
+    meter: &mut Meter,
+    funding: &NativeFunding<'_, E>,
+    legacy_identity_errors: bool,
+) -> Result<QuantityUnitEvaluation, FundingFailure<E>> {
+    let unit = match type_check_native(operation, funding)? {
+        Ok(unit) => unit,
+        Err(error) => return Ok(Err(QuantityRefusal::IllTyped(error))),
+    };
+    let unit = match IdentifiedUnit::new_native(unit, limits, funding) {
+        Ok(unit) => unit,
+        Err(IdentityFailure::Identity(error)) => return Ok(Err(QuantityRefusal::Identity(error))),
+        Err(IdentityFailure::Funding(FundingFailure::Storage(error))) if legacy_identity_errors => {
+            let requested = match error {
+                crate::declaration::StorageFailure::Allocation(request)
+                | crate::declaration::StorageFailure::Capacity(request) => request.amount(),
+            };
+            return Ok(Err(QuantityRefusal::Identity(
+                IdentityRefusal::Allocation { requested },
+            )));
+        }
+        Err(IdentityFailure::Funding(error)) => return Err(error),
+    };
+    let id = funding.unit_id(&unit.id)?;
+    FundedStop::split(evaluate_native(operation, id, meter, funding))
+        .map(|result| Ok((outcome_from_stop(result), unit)))
+}
+
+/// The original evaluated quantity together with its once-identified unit,
+/// or the operation's original type/identity refusal.
+pub type QuantityUnitEvaluation = Result<(Outcome<Quantity>, IdentifiedUnit), QuantityRefusal>;
 
 /// Why [`evaluate_quantity`] produced no outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -486,47 +885,92 @@ pub fn convert_quantity(
     target: &QuantityTarget,
     meter: &mut Meter,
 ) -> Result<Outcome<Conversion>, IllTyped> {
-    if !source.unit.converts_to(unit) {
-        return Err(ill_typed(IllTypedCause::IncompatibleDimensions));
+    crate::native_funding::permitting(|funding| {
+        convert_quantity_native(source, unit, target, meter, funding)
+    })
+}
+
+/// Convert through the original Unit.* schedule and native stage owners.
+/// # Errors
+/// The outer error preserves the original caller/native failure. Ill-typing,
+/// semantic refusal, undefined values and scalar limits retain their layer.
+pub fn convert_quantity_with_funding<E>(
+    source: UnitQuantity<'_>,
+    unit: &QuantityUnit,
+    target: &QuantityTarget,
+    meter: &mut Meter,
+    before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+) -> Result<Result<Outcome<Conversion>, IllTyped>, filament_exact::ValueFundingError<E>> {
+    convert_quantity_native(source, unit, target, meter, &NativeFunding::new(before))
+        .map_err(FundingFailure::into_value)
+}
+
+pub(crate) fn convert_quantity_native<E>(
+    source: UnitQuantity<'_>,
+    unit: &QuantityUnit,
+    target: &QuantityTarget,
+    meter: &mut Meter,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Result<Outcome<Conversion>, IllTyped>, FundingFailure<E>> {
+    if !source.unit.converts_to_native(unit, funding)? {
+        return Ok(Err(ill_typed(IllTypedCause::IncompatibleDimensions)));
     }
+    let target = match prepare_target_native(target, funding)? {
+        Ok(target) => target,
+        Err(error) => return Ok(Err(error)),
+    };
+    FundedStop::split(convert_native(source, unit, &target, meter, funding))
+        .map(|result| Ok(outcome_from_stop(result)))
+}
+
+fn prepare_target_native<'a, E>(
+    target: &'a QuantityTarget,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Result<Target<'a>, IllTyped>, FundingFailure<E>> {
+    funding.work(1)?;
     let target = match target {
         QuantityTarget::Exact => Target::Exact,
         QuantityTarget::Decimal(decimal) => Target::Decimal {
-            decimal: decimal.clone(),
-            inexact_conversion: None,
+            decimal,
+            inexact_conversion: false,
         },
-        QuantityTarget::Integer { domain, rounding } => Target::Integer {
-            placement: DecimalType::new(
-                domain.lower().clone(),
-                domain.upper().clone(),
-                0,
-                0,
-                *rounding,
-            )?,
-            domain,
-            inexact_conversion: None,
-        },
-        QuantityTarget::Rational(domain) => Target::Rational(domain.clone()),
+        QuantityTarget::Integer { domain, rounding } => {
+            return integer_target_native(domain, *rounding, false, funding)
+        }
+        QuantityTarget::Rational(domain) => Target::Rational(domain),
         QuantityTarget::Carried(carrier) => match carrier {
             QuantityCarrier::Decimal(decimal) => Target::Decimal {
-                decimal: decimal.clone(),
-                inexact_conversion: Some(InexactTarget::Decimal(Box::new(decimal.clone()))),
+                decimal,
+                inexact_conversion: true,
             },
-            QuantityCarrier::Integer { domain, rounding } => Target::Integer {
-                placement: DecimalType::new(
-                    domain.lower().clone(),
-                    domain.upper().clone(),
-                    0,
-                    0,
-                    *rounding,
-                )?,
-                domain,
-                inexact_conversion: Some(InexactTarget::Integer(Box::new(domain.clone()))),
-            },
-            QuantityCarrier::Rational(domain) => Target::Rational(domain.clone()),
+            QuantityCarrier::Integer { domain, rounding } => {
+                return integer_target_native(domain, *rounding, true, funding)
+            }
+            QuantityCarrier::Rational(domain) => Target::Rational(domain),
         },
     };
-    Ok(outcome_from_stop(convert(source, unit, &target, meter)))
+    Ok(Ok(target))
+}
+
+fn integer_target_native<'a, E>(
+    domain: &'a IntegerInterval,
+    rounding: RoundingMode,
+    inexact_conversion: bool,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Result<Target<'a>, IllTyped>, FundingFailure<E>> {
+    let lower = funding.integer(domain.lower())?;
+    let upper = funding.integer(domain.upper())?;
+    DecimalType::new_with_funding(lower, upper, 0, 0, rounding, &mut |request| {
+        funding.request(request)
+    })
+    .map(|result| {
+        result.map(|placement| Target::Integer {
+            placement,
+            domain,
+            inexact_conversion,
+        })
+    })
+    .map_err(NativeFunding::native_failure)
 }
 
 /// Compare two quantities of the identical unit under
@@ -540,10 +984,48 @@ pub fn compare_quantity(
     right: UnitQuantity<'_>,
     meter: &mut Meter,
 ) -> Result<Outcome<bool>, IllTyped> {
-    check_comparable(left.unit, right.unit)?;
-    Ok(outcome_from_stop(
-        compare(left, right, meter).map(|ordering| operator.holds(ordering)),
-    ))
+    crate::native_funding::permitting(|funding| {
+        compare_quantity_native(operator, left, right, meter, funding)
+    })
+}
+
+/// Compare resolved quantities through their original Unit.* schedule and the
+/// original caller's native work, initialization and storage control.
+/// # Errors
+/// The outer error retains the first caller/native failure. Eligibility,
+/// scalar resource exhaustion and semantic outcomes keep their original layer.
+pub fn compare_quantity_with_funding<E>(
+    operator: ComparisonOperator,
+    left: UnitQuantity<'_>,
+    right: UnitQuantity<'_>,
+    meter: &mut Meter,
+    before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+) -> Result<Result<Outcome<bool>, IllTyped>, filament_exact::ValueFundingError<E>> {
+    compare_quantity_native(
+        operator,
+        left,
+        right,
+        meter,
+        &crate::native_funding::NativeFunding::new(before),
+    )
+    .map_err(crate::native_funding::FundingFailure::into_value)
+}
+
+pub(crate) fn compare_quantity_native<E>(
+    operator: ComparisonOperator,
+    left: UnitQuantity<'_>,
+    right: UnitQuantity<'_>,
+    meter: &mut Meter,
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<Result<Outcome<bool>, IllTyped>, crate::native_funding::FundingFailure<E>> {
+    if let Err(error) = check_comparable_native(left.unit, right.unit, funding)? {
+        return Ok(Err(error));
+    }
+    crate::native_funding::FundedStop::split(compare(left, right, meter, funding)).map(|result| {
+        Ok(outcome_from_stop(
+            result.map(|ordering| operator.holds(ordering)),
+        ))
+    })
 }
 
 fn ill_typed(cause: IllTypedCause) -> IllTyped {
@@ -557,38 +1039,67 @@ fn refused(refusal: Refusal) -> Stop {
 
 /// One `unit.identity-read` per operand, each sized over the operands read so
 /// far.
-fn read_identities(operands: &[UnitQuantity<'_>], meter: &mut Meter) -> Result<(), Stop> {
+fn read_identities_native<'a, E>(
+    operands: impl IntoIterator<Item = UnitQuantity<'a>>,
+    meter: &mut Meter,
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<(), crate::native_funding::FundedStop<E>> {
     let mut bits = 0;
-    for (read, operand) in (1_u64..).zip(operands) {
+    funding.work(1)?;
+    let mut operands = (1_u64..).zip(operands);
+    loop {
+        funding.work(1)?;
+        let Some((read, operand)) = operands.next() else {
+            return Ok(());
+        };
         bits = operand.value().max_part_bits().max(bits);
-        meter.charge(
+        funding.charge(
+            meter,
             Charge::new(ChargePoint::UnitIdentityRead)
                 .size(LimitKind::ValueOccurrences, read)
                 .size(LimitKind::IntegerBits, bits),
         )?;
     }
-    Ok(())
 }
 
-/// One scheduled exact rational event, charged from its operands before the
-/// result is computed.
-pub(crate) fn rational_event(
+pub(crate) fn rational_event_with_funding<E>(
     operation: RationalArithmetic<'_>,
     meter: &mut Meter,
-) -> Result<Rational, Stop> {
-    meter.charge(
-        Charge::new(ChargePoint::UnitRationalArithmetic)
-            .exact_size(LimitKind::IntegerBits, rational_arithmetic_bits(operation)),
-    )?;
-    Ok(match operation {
-        RationalArithmetic::Add(left, right) => left.add(right),
-        RationalArithmetic::Subtract(left, right) => left.sub(right),
-        RationalArithmetic::Multiply(left, right) => left.mul(right),
-        RationalArithmetic::Divide(left, right) => left
-            .div(right)
-            .ok_or(Stop::Undefined(Undefined::DivisionByZero))?,
-        RationalArithmetic::Negate(operand) => operand.neg(),
-    })
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<Rational, crate::native_funding::FundedStop<E>> {
+    use crate::native_funding::{FundedStop, NativeFunding};
+    let bits =
+        rational_arithmetic_bits_with_funding(operation, &mut |request| funding.request(request))
+            .map_err(NativeFunding::native_failure)?;
+    let charge = Charge::new(ChargePoint::UnitRationalArithmetic)
+        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    funding.charge(meter, charge)?;
+    let result = match operation {
+        RationalArithmetic::Add(left, right) => {
+            left.add_with_funding(right, &mut |request| funding.request(request))
+        }
+        RationalArithmetic::Subtract(left, right) => {
+            left.sub_with_funding(right, &mut |request| funding.request(request))
+        }
+        RationalArithmetic::Multiply(left, right) => {
+            left.mul_with_funding(right, &mut |request| funding.request(request))
+        }
+        RationalArithmetic::Divide(left, right) => {
+            return left
+                .div_with_funding(right, &mut |request| funding.request(request))
+                .map_err(NativeFunding::native_failure)?
+                .ok_or_else(|| FundedStop::Semantic(Stop::Undefined(Undefined::DivisionByZero)))
+        }
+        RationalArithmetic::Negate(value) => {
+            value.neg_with_funding(&mut |request| funding.request(request))
+        }
+    };
+    result
+        .map_err(NativeFunding::native_failure)
+        .map_err(FundedStop::Funding)
 }
 
 /// The direction an edge is traversed.
@@ -602,66 +1113,91 @@ enum Direction {
 
 /// Charge one `unit.edge` per traversed edge, numbered across every root path
 /// of the operation; every edge is charged before any rational event.
-fn charge_edges(count: usize, meter: &mut Meter) -> Result<(), Stop> {
-    for edge in (1_u64..).take(count) {
-        meter.charge(Charge::new(ChargePoint::UnitEdge).size(LimitKind::UnitEdges, edge))?;
+fn charge_edges_native<E>(
+    count: usize,
+    meter: &mut Meter,
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<(), crate::native_funding::FundedStop<E>> {
+    funding.work(1)?;
+    let mut edges = (1_u64..).take(count);
+    loop {
+        funding.work(1)?;
+        let Some(edge) = edges.next() else { break };
+        funding.charge(
+            meter,
+            Charge::new(ChargePoint::UnitEdge).size(LimitKind::UnitEdges, edge),
+        )?;
     }
     Ok(())
 }
 
 /// Forward edges from a unit to its canonical root.
-fn to_root(unit: &QuantityUnit) -> Vec<(&UnitEdge, Direction)> {
-    unit.path()
-        .iter()
-        .map(|edge| (edge, Direction::Forward))
-        .collect()
+fn to_root(
+    unit: &QuantityUnit,
+) -> impl ExactSizeIterator<Item = (&UnitEdge, Direction)> + DoubleEndedIterator {
+    unit.path().iter().map(|edge| (edge, Direction::Forward))
 }
 
 /// `unit.target-domain` with no size amount for an unbounded exact rational
 /// result, whose size its last rational event or identity read already
 /// charged.
-fn charge_rational_target(meter: &mut Meter) -> Result<(), Stop> {
-    meter
-        .charge(Charge::new(ChargePoint::UnitTargetDomain))
-        .map_err(Stop::from)
+fn charge_rational_target_native<E>(
+    meter: &mut Meter,
+    funding: &NativeFunding<'_, E>,
+) -> Result<(), FundedStop<E>> {
+    funding.charge(meter, Charge::new(ChargePoint::UnitTargetDomain))
 }
 
 /// `unit.result-retain` of one result: `occ(result) = 1`. Integer conversion
 /// has already paid for its retained scalar at `unit.target-domain`.
-fn charge_retain(meter: &mut Meter, work_units: u64) -> Result<(), Stop> {
-    meter
-        .charge(
-            Charge::new(ChargePoint::UnitResultRetain)
-                .size(LimitKind::ValueOccurrences, 1)
-                .work(Integer::from(work_units))
-                .results(1),
-        )
-        .map_err(Stop::from)
+fn charge_retain_native<E>(
+    meter: &mut Meter,
+    work_units: u64,
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<(), crate::native_funding::FundedStop<E>> {
+    let work = funding.constant_integer(i128::from(work_units))?;
+    funding.charge(
+        meter,
+        Charge::new(ChargePoint::UnitResultRetain)
+            .size(LimitKind::ValueOccurrences, 1)
+            .work(work)
+            .results(1),
+    )
 }
 
 /// The type-time refusals of an operation, in cause order: incompatible
 /// dimensions, affine-unit arithmetic, distinct units; otherwise its result
 /// unit.
-fn type_check(operation: QuantityOperation<'_>) -> Result<QuantityUnit, IllTyped> {
+fn type_check_native<E>(
+    operation: QuantityOperation<'_>,
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<Result<QuantityUnit, IllTyped>, crate::native_funding::FundingFailure<E>> {
     let (unit_operation, a, b) = match operation {
         QuantityOperation::Negate(operand) => {
+            funding.work(1)?;
             if operand.unit.is_affine() {
-                return Err(ill_typed(IllTypedCause::AffineUnitArithmetic));
+                return Ok(Err(ill_typed(IllTypedCause::AffineUnitArithmetic)));
             }
-            return Ok(operand.unit.clone());
+            return operand.unit.copy_native(funding).map(Ok);
         }
         QuantityOperation::Add(a, b) => (UnitOperation::Add, a, b),
         QuantityOperation::Subtract(a, b) => (UnitOperation::Subtract, a, b),
         QuantityOperation::Multiply(a, b) => (UnitOperation::Multiply, a, b),
         QuantityOperation::Divide(a, b) => (UnitOperation::Divide, a, b),
-        QuantityOperation::Power(a, n) => {
+        QuantityOperation::Power(a, exponent) => {
+            funding.work(1)?;
             if a.unit.is_affine() {
-                return Err(ill_typed(IllTypedCause::AffineUnitArithmetic));
+                return Ok(Err(ill_typed(IllTypedCause::AffineUnitArithmetic)));
             }
-            return Ok(QuantityUnit::Compound(a.unit.canonical_compound().power(n)));
+            return a
+                .unit
+                .canonical_compound_native(funding)?
+                .power_native(exponent, funding)
+                .map(QuantityUnit::Compound)
+                .map(Ok);
         }
     };
-    result_unit(unit_operation, a.unit, b.unit)
+    result_unit_native(unit_operation, a.unit, b.unit, funding)
 }
 
 /// A binary quantity operation, before its operand values exist.
@@ -686,31 +1222,73 @@ pub fn result_unit(
     left: &QuantityUnit,
     right: &QuantityUnit,
 ) -> Result<QuantityUnit, IllTyped> {
+    crate::native_funding::permitting(|funding| result_unit_native(operation, left, right, funding))
+}
+
+/// Form the ordinary normalized result unit through its original native
+/// maps, Integer arithmetic, identity comparisons and copy owners.
+/// # Errors
+/// The outer error retains original caller/native storage failures. The
+/// inner error preserves the original type-time cause order with no Meter.
+pub fn result_unit_with_funding<E>(
+    operation: UnitOperation,
+    left: &QuantityUnit,
+    right: &QuantityUnit,
+    before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+) -> Result<Result<QuantityUnit, IllTyped>, filament_exact::ValueFundingError<E>> {
+    result_unit_native(
+        operation,
+        left,
+        right,
+        &crate::native_funding::NativeFunding::new(before),
+    )
+    .map_err(crate::native_funding::FundingFailure::into_value)
+}
+
+fn result_unit_native<E>(
+    operation: UnitOperation,
+    left: &QuantityUnit,
+    right: &QuantityUnit,
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<Result<QuantityUnit, IllTyped>, crate::native_funding::FundingFailure<E>> {
     match operation {
         UnitOperation::Add | UnitOperation::Subtract => {
-            if !left.has_dimension_of(right) {
-                return Err(ill_typed(IllTypedCause::IncompatibleDimensions));
+            if !left
+                .dimension()
+                .same_with_funding(right.dimension(), funding)?
+            {
+                return Ok(Err(ill_typed(IllTypedCause::IncompatibleDimensions)));
             }
-            if left.is_affine() || right.is_affine() {
-                return Err(ill_typed(IllTypedCause::AffineUnitArithmetic));
+            funding.work(1)?;
+            if left.is_affine() {
+                return Ok(Err(ill_typed(IllTypedCause::AffineUnitArithmetic)));
             }
-            if left != right {
-                return Err(ill_typed(IllTypedCause::DistinctUnits));
+            funding.work(1)?;
+            if right.is_affine() {
+                return Ok(Err(ill_typed(IllTypedCause::AffineUnitArithmetic)));
             }
-            Ok(left.clone())
+            if !left.same_with_funding(right, funding)? {
+                return Ok(Err(ill_typed(IllTypedCause::DistinctUnits)));
+            }
+            left.copy_native(funding).map(Ok)
         }
         UnitOperation::Multiply | UnitOperation::Divide => {
-            if left.is_affine() || right.is_affine() {
-                return Err(ill_typed(IllTypedCause::AffineUnitArithmetic));
+            funding.work(1)?;
+            if left.is_affine() {
+                return Ok(Err(ill_typed(IllTypedCause::AffineUnitArithmetic)));
             }
-            let (left, right) = (left.canonical_compound(), right.canonical_compound());
-            Ok(QuantityUnit::Compound(
-                if operation == UnitOperation::Multiply {
-                    left.multiply(&right)
-                } else {
-                    left.divide(&right)
-                },
-            ))
+            funding.work(1)?;
+            if right.is_affine() {
+                return Ok(Err(ill_typed(IllTypedCause::AffineUnitArithmetic)));
+            }
+            let left = left.canonical_compound_native(funding)?;
+            let right = right.canonical_compound_native(funding)?;
+            let result = if operation == UnitOperation::Multiply {
+                left.multiply_native(&right, funding)?
+            } else {
+                left.divide_native(&right, funding)?
+            };
+            Ok(Ok(QuantityUnit::Compound(result)))
         }
     }
 }
@@ -718,13 +1296,24 @@ pub fn result_unit(
 /// Whether quantities in `left` and `right` may be compared: equal dimensions,
 /// then the identical unit.
 pub fn check_comparable(left: &QuantityUnit, right: &QuantityUnit) -> Result<(), IllTyped> {
-    if !left.has_dimension_of(right) {
-        return Err(ill_typed(IllTypedCause::IncompatibleDimensions));
+    crate::native_funding::permitting(|funding| check_comparable_native(left, right, funding))
+}
+
+fn check_comparable_native<E>(
+    left: &QuantityUnit,
+    right: &QuantityUnit,
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<Result<(), IllTyped>, crate::native_funding::FundingFailure<E>> {
+    if !left
+        .dimension()
+        .same_with_funding(right.dimension(), funding)?
+    {
+        return Ok(Err(ill_typed(IllTypedCause::IncompatibleDimensions)));
     }
-    if left != right {
-        return Err(ill_typed(IllTypedCause::DistinctUnits));
+    if !left.same_with_funding(right, funding)? {
+        return Ok(Err(ill_typed(IllTypedCause::DistinctUnits)));
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// The uncharged runtime conditions after the identity reads, first match
@@ -747,215 +1336,344 @@ fn check_undefined(operation: QuantityOperation<'_>) -> Result<(), Stop> {
 }
 
 /// Evaluate a type-checked operation whose result unit has id `unit`.
-fn evaluate(
+fn evaluate_native<E>(
     operation: QuantityOperation<'_>,
     unit: UnitId,
     meter: &mut Meter,
-) -> Result<Quantity, Stop> {
-    let operands = match operation {
-        QuantityOperation::Negate(a) => vec![a],
+    funding: &NativeFunding<'_, E>,
+) -> Result<Quantity, FundedStop<E>> {
+    funding.work(1)?;
+    let (first, second) = match operation {
+        QuantityOperation::Negate(a) | QuantityOperation::Power(a, _) => (a, None),
         QuantityOperation::Add(a, b)
         | QuantityOperation::Subtract(a, b)
         | QuantityOperation::Multiply(a, b)
-        | QuantityOperation::Divide(a, b) => vec![a, b],
-        QuantityOperation::Power(a, _) => vec![a],
+        | QuantityOperation::Divide(a, b) => (a, Some(b)),
     };
-    read_identities(&operands, meter)?;
+    read_identities_native(core::iter::once(first).chain(second), meter, funding)?;
+    funding.work(1)?;
     check_undefined(operation)?;
     let result = match operation {
         QuantityOperation::Negate(a) => Quantity::new(
-            rational_event(RationalArithmetic::Negate(a.value()), meter)?,
+            rational_event_with_funding(RationalArithmetic::Negate(a.value()), meter, funding)?,
             unit,
         ),
         QuantityOperation::Add(a, b) => Quantity::new(
-            rational_event(RationalArithmetic::Add(a.value(), b.value()), meter)?,
+            rational_event_with_funding(
+                RationalArithmetic::Add(a.value(), b.value()),
+                meter,
+                funding,
+            )?,
             unit,
         ),
         QuantityOperation::Subtract(a, b) => Quantity::new(
-            rational_event(RationalArithmetic::Subtract(a.value(), b.value()), meter)?,
+            rational_event_with_funding(
+                RationalArithmetic::Subtract(a.value(), b.value()),
+                meter,
+                funding,
+            )?,
             unit,
         ),
         QuantityOperation::Multiply(a, b) | QuantityOperation::Divide(a, b) => {
             let (left_edges, right_edges) = (to_root(a.unit), to_root(b.unit));
-            charge_edges(left_edges.len() + right_edges.len(), meter)?;
-            let left = events(a.value(), &left_edges, meter)?;
-            let right = events(b.value(), &right_edges, meter)?;
-            let (left, right) = (a.unit.in_compound(left), b.unit.in_compound(right));
+            let count = left_edges
+                .len()
+                .checked_add(right_edges.len())
+                .ok_or(crate::declaration::StorageFailure::Capacity(
+                    crate::declaration::StorageRequest::new(
+                        usize::MAX,
+                        crate::declaration::StorageUnit::Bytes,
+                    ),
+                ))
+                .map_err(FundingFailure::from)?;
+            charge_edges_native(count, meter, funding)?;
+            let left = events_native(a.value(), left_edges, meter, funding)?;
+            let right = events_native(b.value(), right_edges, meter, funding)?;
+            let left = a.unit.in_compound_native(left, funding)?;
+            let right = b.unit.in_compound_native(right, funding)?;
             let value = if matches!(operation, QuantityOperation::Multiply(..)) {
-                rational_event(RationalArithmetic::Multiply(&left, &right), meter)?
+                rational_event_with_funding(
+                    RationalArithmetic::Multiply(&left, &right),
+                    meter,
+                    funding,
+                )?
             } else {
-                rational_event(RationalArithmetic::Divide(&left, &right), meter)?
+                rational_event_with_funding(
+                    RationalArithmetic::Divide(&left, &right),
+                    meter,
+                    funding,
+                )?
             };
             Quantity::new(value, unit)
         }
         QuantityOperation::Power(a, exponent) => {
             let edges = to_root(a.unit);
-            charge_edges(edges.len(), meter)?;
-            let base = events(a.value(), &edges, meter)?;
-            let base = a.unit.in_compound(base);
+            charge_edges_native(edges.len(), meter, funding)?;
+            let base = events_native(a.value(), edges, meter, funding)?;
+            let base = a.unit.in_compound_native(base, funding)?;
             Quantity::new(
-                power(&base, exponent, meter)?.ok_or(Stop::Undefined(Undefined::DivisionByZero))?,
+                power_native(&base, exponent, meter, funding)?
+                    .ok_or(Stop::Undefined(Undefined::DivisionByZero))?,
                 unit,
             )
         }
     };
-    charge_rational_target(meter)?;
-    charge_retain(meter, 1)?;
+    charge_rational_target_native(meter, funding)?;
+    charge_retain_native(meter, 1, funding)?;
     Ok(result)
 }
 
 /// The two rational events of each edge, in traversal order.
-fn events(
+fn events_native<'a, E>(
     value: &Rational,
-    edges: &[(&UnitEdge, Direction)],
+    edges: impl IntoIterator<Item = (&'a UnitEdge, Direction)>,
     meter: &mut Meter,
-) -> Result<Rational, Stop> {
-    let mut current = value.clone();
-    for (edge, direction) in edges {
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<Rational, crate::native_funding::FundedStop<E>> {
+    let mut current = funding.rational(value)?;
+    funding.work(1)?;
+    let mut edges = edges.into_iter();
+    loop {
+        funding.work(1)?;
+        let Some((edge, direction)) = edges.next() else {
+            return Ok(current);
+        };
         current = match direction {
             Direction::Forward => {
-                let scaled =
-                    rational_event(RationalArithmetic::Multiply(&current, edge.scale()), meter)?;
-                rational_event(RationalArithmetic::Add(&scaled, edge.offset()), meter)?
+                let scaled = rational_event_with_funding(
+                    RationalArithmetic::Multiply(&current, edge.scale()),
+                    meter,
+                    funding,
+                )?;
+                rational_event_with_funding(
+                    RationalArithmetic::Add(&scaled, edge.offset()),
+                    meter,
+                    funding,
+                )?
             }
             Direction::Reverse => {
-                let shifted =
-                    rational_event(RationalArithmetic::Subtract(&current, edge.offset()), meter)?;
-                // Admitted scales are nonzero.
-                rational_event(RationalArithmetic::Divide(&shifted, edge.scale()), meter)?
+                let shifted = rational_event_with_funding(
+                    RationalArithmetic::Subtract(&current, edge.offset()),
+                    meter,
+                    funding,
+                )?;
+                rational_event_with_funding(
+                    RationalArithmetic::Divide(&shifted, edge.scale()),
+                    meter,
+                    funding,
+                )?
             }
         };
     }
-    Ok(current)
 }
 
 /// Charge the powered result's exact size before computing it. `0^0` is one;
 /// `None` is a zero base under a negative exponent, which `check_undefined`
 /// has already refused.
-fn power(base: &Rational, exponent: &Integer, meter: &mut Meter) -> Result<Option<Rational>, Stop> {
-    // `max(1, |n| × maxparts(x))` bounds both parts of `x^n`.
-    let bits = exponent
-        .abs()
-        .mul(&Integer::from(base.max_part_bits()))
-        .max(Integer::one());
-    meter.charge(
-        Charge::new(ChargePoint::UnitRationalArithmetic).exact_size(LimitKind::IntegerBits, bits),
-    )?;
-    Ok(base.pow(exponent))
+fn power_native<E>(
+    base: &Rational,
+    exponent: &Integer,
+    meter: &mut Meter,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Option<Rational>, FundedStop<E>> {
+    let absolute = funding.numeric(|reservation| exponent.abs_reserved(reservation))?;
+    let max_parts = funding.constant_integer(i128::from(base.max_part_bits()))?;
+    let bits = funding.numeric(|reservation| absolute.mul_reserved(&max_parts, reservation))?;
+    let one = funding.constant_integer(1)?;
+    let bits = if bits
+        .compare_with_funding(&one, &mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)?
+        .is_lt()
+    {
+        one
+    } else {
+        bits
+    };
+    let charge = Charge::new(ChargePoint::UnitRationalArithmetic)
+        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    funding.charge(meter, charge)?;
+    base.pow_with_funding(exponent, &mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)
+        .map_err(FundedStop::Funding)
 }
 
 /// A conversion target resolved at type-check time.
 enum Target<'a> {
     Exact,
     Decimal {
-        decimal: DecimalType,
-        inexact_conversion: Option<InexactTarget>,
+        decimal: &'a DecimalType,
+        inexact_conversion: bool,
     },
     Integer {
         placement: DecimalType,
         domain: &'a IntegerInterval,
-        inexact_conversion: Option<InexactTarget>,
+        inexact_conversion: bool,
     },
-    Rational(RationalDomain),
+    Rational(&'a RationalDomain),
 }
 
 /// `source → root → target` in full, with no shortcut and no operation event.
+#[cfg(test)]
 fn convert(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
     target: &Target<'_>,
     meter: &mut Meter,
 ) -> Result<Conversion, Stop> {
-    read_identities(&[source], meter)?;
+    crate::native_funding::semantic_permitting(|funding| {
+        convert_native(source, unit, target, meter, funding)
+    })
+}
+
+fn convert_native<E>(
+    source: UnitQuantity<'_>,
+    unit: &QuantityUnit,
+    target: &Target<'_>,
+    meter: &mut Meter,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Conversion, FundedStop<E>> {
+    read_identities_native([source], meter, funding)?;
+    funding.work(1)?;
     let source_edges = to_root(source.unit);
-    let target_edges: Vec<_> = unit
+    let target_edges = unit
         .path()
         .iter()
         .rev()
-        .map(|edge| (edge, Direction::Reverse))
-        .collect();
-    charge_edges(source_edges.len() + target_edges.len(), meter)?;
-    let canonical = events(source.value(), &source_edges, meter)?;
+        .map(|edge| (edge, Direction::Reverse));
+    let count = source_edges
+        .len()
+        .checked_add(target_edges.len())
+        .ok_or(crate::declaration::StorageFailure::Capacity(
+            crate::declaration::StorageRequest::new(
+                usize::MAX,
+                crate::declaration::StorageUnit::Bytes,
+            ),
+        ))
+        .map_err(FundingFailure::from)?;
+    charge_edges_native(count, meter, funding)?;
+    let canonical = events_native(source.value(), source_edges, meter, funding)?;
+    funding.work(1)?;
     let canonical = match (source.unit, unit) {
         (QuantityUnit::Declared(_), QuantityUnit::Compound(_)) => {
-            source.unit.in_compound(canonical)
+            source.unit.in_compound_native(canonical, funding)?
         }
         (QuantityUnit::Compound(_), QuantityUnit::Declared(target)) => canonical
-            .div(target.coherence())
-            .ok_or(Stop::Undefined(Undefined::DivisionByZero))?,
+            .div_with_funding(target.coherence(), &mut |request| funding.request(request))
+            .map_err(NativeFunding::native_failure)?
+            .ok_or_else(|| FundedStop::Semantic(Stop::Undefined(Undefined::DivisionByZero)))?,
         _ => canonical,
     };
-    let exact = events(&canonical, &target_edges, meter)?;
+    let exact = events_native(&canonical, target_edges, meter, funding)?;
     let value = match target {
         Target::Exact => {
-            charge_rational_target(meter)?;
-            charge_retain(meter, 1)?;
+            charge_rational_target_native(meter, funding)?;
+            charge_retain_native(meter, 1, funding)?;
             ConvertedValue::Exact(exact)
         }
         Target::Rational(domain) => {
-            meter.charge(
-                Charge::new(ChargePoint::UnitTargetDomain)
-                    .exact_size(LimitKind::IntegerBits, exact.max_part_bits().into()),
-            )?;
-            if !domain.contains(&exact) {
-                return Err(Stop::Refused(Refusal::RationalOutOfDomain {
-                    target: Box::new(domain.clone()),
-                }));
+            let bits = funding.constant_integer(i128::from(exact.max_part_bits()))?;
+            let charge = Charge::new(ChargePoint::UnitTargetDomain)
+                .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
+                    funding.request(request)
+                })
+                .map_err(NativeFunding::native_failure)?;
+            funding.charge(meter, charge)?;
+            if !domain
+                .contains_with_funding(&exact, &mut |request| funding.request(request))
+                .map_err(NativeFunding::native_failure)?
+            {
+                let target = domain
+                    .refusal_target_with_funding(&mut |request| funding.request(request))
+                    .map_err(NativeFunding::native_failure)?;
+                return Err(FundedStop::Semantic(Stop::Refused(
+                    Refusal::RationalOutOfDomain { target },
+                )));
             }
-            charge_retain(meter, 1)?;
+            charge_retain_native(meter, 1, funding)?;
             ConvertedValue::Exact(exact)
         }
         Target::Decimal {
             decimal,
             inexact_conversion,
         } => {
-            let admitted = place(
+            let placed = place_native(
                 &exact,
                 decimal,
                 Retained::Decimal,
-                inexact_conversion.as_ref(),
+                *inexact_conversion,
                 meter,
-            )?
-            .admit()
-            .map_err(refused)?;
-            charge_retain(meter, 1)?;
-            ConvertedValue::Decimal(admitted.retain())
+                funding,
+            )?;
+            let admitted = placed
+                .admit_with_funding(&mut |request| funding.request(request))
+                .map_err(NativeFunding::native_failure)?
+                .map_err(|refusal| FundedStop::Semantic(refused(refusal)))?;
+            charge_retain_native(meter, 1, funding)?;
+            let retained = admitted
+                .retain_with_funding(&mut |request| funding.request(request))
+                .map_err(NativeFunding::native_failure)?;
+            ConvertedValue::Decimal(retained)
         }
         Target::Integer {
             placement,
             domain,
             inexact_conversion,
         } => {
-            let out_of_domain = || {
-                Stop::Refused(Refusal::IntegerOutOfDomain {
-                    target: Box::new((*domain).clone()),
-                })
-            };
-            // The scale-zero placement's membership is the integer domain.
-            let (coefficient, loss) = place(
+            let placed = place_native(
                 &exact,
                 placement,
                 Retained::Integer(domain),
-                inexact_conversion.as_ref(),
+                *inexact_conversion,
                 meter,
-            )?
-            .admit()
-            .map_err(|_| out_of_domain())?
-            .into_integer()
-            .ok_or(Stop::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::ExpectedIntegerPlacement,
-            }))?;
-            let value = domain.admit(coefficient).map_err(|_| out_of_domain())?;
-            charge_retain(meter, 0)?;
+                funding,
+            )?;
+            let admitted = match placed
+                .admit_with_funding(&mut |request| funding.request(request))
+                .map_err(NativeFunding::native_failure)?
+            {
+                Ok(admitted) => admitted,
+                Err(_) => return Err(integer_domain_refusal(domain, funding)?),
+            };
+            funding.work(1)?;
+            let (coefficient, loss) = admitted.into_integer().ok_or_else(|| {
+                FundedStop::Semantic(Stop::Refused(Refusal::CheckedInvariant {
+                    cause: CheckedInvariantCause::ExpectedIntegerPlacement,
+                }))
+            })?;
+            let value = match domain
+                .admit_with_funding(coefficient, &mut |request| funding.request(request))
+                .map_err(NativeFunding::native_failure)?
+            {
+                Ok(value) => value,
+                Err(_) => return Err(integer_domain_refusal(domain, funding)?),
+            };
+            charge_retain_native(meter, 0, funding)?;
             ConvertedValue::Integer { value, loss }
         }
     };
+    let source = funding.numeric(|budget| source.quantity.try_clone_with_budget(budget))?;
+    let unit = unit.copy_native(funding)?;
     Ok(Conversion {
-        source: source.quantity.clone(),
+        source,
         canonical,
         value,
-        unit: unit.clone(),
+        unit,
     })
+}
+
+fn integer_domain_refusal<E>(
+    domain: &IntegerInterval,
+    funding: &NativeFunding<'_, E>,
+) -> Result<FundedStop<E>, FundingFailure<E>> {
+    let target = domain
+        .refusal_target_with_funding(&mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)?;
+    Ok(FundedStop::Semantic(Stop::Refused(
+        Refusal::IntegerOutOfDomain { target },
+    )))
 }
 
 /// The representation a placed coefficient is retained as, which selects the
@@ -972,60 +1690,122 @@ enum Retained<'a> {
 /// Place `exact` at the decimal target's scale and charge
 /// `unit.target-domain` with the analytically sized retained coefficient
 /// before materializing it. Strict `exact` refuses before the charge.
-fn place(
+fn place_native<E>(
     exact: &Rational,
     decimal: &DecimalType,
     retained: Retained<'_>,
-    inexact_conversion: Option<&InexactTarget>,
+    inexact_conversion: bool,
     meter: &mut Meter,
-) -> Result<Placed, Stop> {
-    // An integer target's strict-`exact` refusal names the declared
-    // `Int[..]`, not the scale-zero placement type (FSL FR-096).
-    let refuse = |refusal: Refusal| match refusal {
-        Refusal::InexactDecimal { target } => match inexact_conversion {
-            Some(target) => Stop::Refused(Refusal::InexactConversion {
-                target: target.clone(),
-            }),
-            None => match (target, retained) {
-                (_, Retained::Integer(domain)) => Stop::Refused(Refusal::InexactDecimal {
-                    target: InexactTarget::Integer(Box::new(domain.clone())),
-                }),
-                (target, Retained::Decimal) => Stop::Refused(Refusal::InexactDecimal { target }),
-            },
-        },
-        refusal => refused(refusal),
+    funding: &NativeFunding<'_, E>,
+) -> Result<Placed, FundedStop<E>> {
+    let placement = match decimal
+        .placement_with_funding(exact, &mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)?
+    {
+        Ok(placement) => placement,
+        Err(refusal) => {
+            return Err(placement_refusal_native(
+                refusal,
+                retained,
+                inexact_conversion,
+                funding,
+            )?)
+        }
     };
-    let placement = decimal.placement(exact).map_err(refuse)?;
-    // Sized from the reduced exact numerator `a`, before placement
-    // materializes any coefficient.
     let numerator = exact.numerator();
     let charge = Charge::new(ChargePoint::UnitTargetDomain);
-    meter.charge(match retained {
+    let charge = match retained {
         Retained::Decimal => {
             let scale = u64::from(decimal.max_scale());
+            let bits =
+                sbits_with_funding(numerator, scale, &mut |request| funding.request(request))
+                    .map_err(NativeFunding::native_failure)?;
+            let charge = charge
+                .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
+                    funding.request(request)
+                })
+                .map_err(NativeFunding::native_failure)?;
+            let digits =
+                sdigits_with_funding(numerator, scale, &mut |request| funding.request(request))
+                    .map_err(NativeFunding::native_failure)?;
             charge
-                .exact_size(LimitKind::IntegerBits, sbits(numerator, scale))
-                .exact_size(LimitKind::DecimalDigits, sdigits(numerator, scale))
+                .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
+                    funding.request(request)
+                })
+                .map_err(NativeFunding::native_failure)?
         }
         Retained::Integer(_) => charge.size(LimitKind::IntegerBits, numerator.magnitude_bits()),
-    })?;
-    placement.materialize().map_err(refuse)
+    };
+    funding.charge(meter, charge)?;
+    match placement
+        .materialize_with_funding(&mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)?
+    {
+        Ok(placed) => Ok(placed),
+        Err(refusal) => Err(placement_refusal_native(
+            refusal,
+            retained,
+            inexact_conversion,
+            funding,
+        )?),
+    }
+}
+
+fn placement_refusal_native<E>(
+    refusal: Refusal,
+    retained: Retained<'_>,
+    inexact_conversion: bool,
+    funding: &NativeFunding<'_, E>,
+) -> Result<FundedStop<E>, FundingFailure<E>> {
+    let refusal = match refusal {
+        Refusal::InexactDecimal { target } => {
+            let target = match retained {
+                Retained::Decimal => target,
+                Retained::Integer(domain) => InexactTarget::Integer(
+                    domain
+                        .refusal_target_with_funding(&mut |request| funding.request(request))
+                        .map_err(NativeFunding::native_failure)?,
+                ),
+            };
+            if inexact_conversion {
+                Refusal::InexactConversion { target }
+            } else {
+                Refusal::InexactDecimal { target }
+            }
+        }
+        refusal => refusal,
+    };
+    Ok(FundedStop::Semantic(refused(refusal)))
 }
 
 /// The top-level equality and ordering schedule: both root paths, left then
 /// right, with no operation event and no `unit.target-domain`.
-fn compare(
+fn compare<E>(
     left: UnitQuantity<'_>,
     right: UnitQuantity<'_>,
     meter: &mut Meter,
-) -> Result<Ordering, Stop> {
-    read_identities(&[left, right], meter)?;
+    funding: &crate::native_funding::NativeFunding<'_, E>,
+) -> Result<Ordering, crate::native_funding::FundedStop<E>> {
+    read_identities_native([left, right], meter, funding)?;
+    funding.work(1)?;
     let (left_edges, right_edges) = (to_root(left.unit), to_root(right.unit));
-    charge_edges(left_edges.len() + right_edges.len(), meter)?;
-    let left = events(left.value(), &left_edges, meter)?;
-    let right = events(right.value(), &right_edges, meter)?;
-    charge_retain(meter, 1)?;
-    Ok(left.cmp(&right))
+    let count = left_edges
+        .len()
+        .checked_add(right_edges.len())
+        .ok_or(crate::declaration::StorageFailure::Capacity(
+            crate::declaration::StorageRequest::new(
+                usize::MAX,
+                crate::declaration::StorageUnit::Bytes,
+            ),
+        ))
+        .map_err(crate::native_funding::FundingFailure::from)?;
+    charge_edges_native(count, meter, funding)?;
+    let left = events_native(left.value(), left_edges, meter, funding)?;
+    let right = events_native(right.value(), right_edges, meter, funding)?;
+    charge_retain_native(meter, 1, funding)?;
+    left.compare_with_funding(&right, &mut |request| funding.request(request))
+        .map_err(crate::native_funding::NativeFunding::native_failure)
+        .map_err(crate::native_funding::FundedStop::from)
 }
 
 #[cfg(test)]
@@ -1048,6 +1828,77 @@ mod checked_invariant_tests {
             work_units: 1024,
             result_units: 1024,
         })
+    }
+
+    #[trace("FR-137-AC-2", "FR-137-AC-6")]
+    #[test]
+    fn native_unit_tables_keep_first_insert_order_and_exact_iterator_hints_without_output_allocation(
+    ) {
+        fn unit(key: filament_exact::NodeKey, dimension: Dimension) -> QuantityUnit {
+            QuantityUnit::Declared(Box::new(Unit::from_admitted(
+                key.clone(),
+                key.clone(),
+                dimension,
+                key,
+                Vec::new(),
+                UnitEdge::identity(),
+            )))
+        }
+        let first = crate::test_identity::node(1);
+        let second = crate::test_identity::node(2);
+        let third = crate::test_identity::node(3);
+        let dimension = Dimension::from_admitted(vec![(first.clone(), Integer::one())]);
+        let mut table = UnitTable::default();
+        for key in [third.clone(), first.clone(), second.clone()] {
+            table.insert(unit(key, dimension.clone())).unwrap();
+        }
+        table
+            .insert(unit(first.clone(), Dimension::dimensionless()))
+            .unwrap();
+        assert_eq!(
+            table
+                .get(UnitId::declared(first.clone()))
+                .unwrap()
+                .dimension(),
+            &dimension
+        );
+        let mut incoming = UnitTable::default();
+        incoming
+            .insert(unit(first.clone(), Dimension::dimensionless()))
+            .unwrap();
+        table.append(incoming);
+        assert_eq!(
+            table
+                .get(UnitId::declared(first.clone()))
+                .unwrap()
+                .dimension(),
+            &dimension
+        );
+        let expected = [first, second, third].map(UnitId::declared);
+        let measured = allocation_counter::measure(|| {
+            let mut ids = table.ids();
+            for (position, expected) in expected.iter().enumerate() {
+                let remaining = 3 - position;
+                assert_eq!(ids.size_hint(), (remaining, Some(remaining)));
+                assert_eq!(ids.next().as_ref(), Some(expected));
+            }
+            assert_eq!(ids.size_hint(), (0, Some(0)));
+            assert_eq!(ids.next(), None);
+        });
+        assert_eq!(measured.count_total, 0);
+        let measured = allocation_counter::measure(|| {
+            let mut units = table.into_iter();
+            for (position, expected) in expected.iter().enumerate() {
+                let remaining = 3 - position;
+                assert_eq!(units.size_hint(), (remaining, Some(remaining)));
+                assert_eq!(units.next().unwrap().id().as_ref(), Ok(expected));
+            }
+            assert!(units.next().is_none());
+        });
+        assert_eq!(
+            measured.count_total, 0,
+            "consuming the real table creates no replacement output vector"
+        );
     }
 
     /// QSL-1731 AC1 / FR-142: negating a unit-less quantity returns the exact
@@ -1238,7 +2089,7 @@ mod checked_invariant_tests {
         let converted = convert(
             table.resolve(&value).unwrap(),
             &unit,
-            &Target::Rational(domain.clone()),
+            &Target::Rational(&domain),
             &mut meter,
         )
         .unwrap();
@@ -1256,7 +2107,7 @@ mod checked_invariant_tests {
             convert(
                 table.resolve(&out_of_range).unwrap(),
                 &unit,
-                &Target::Rational(domain.clone()),
+                &Target::Rational(&domain),
                 &mut meter,
             ),
             Err(Stop::Refused(Refusal::RationalOutOfDomain { .. }))
@@ -1282,7 +2133,7 @@ mod checked_invariant_tests {
         let target = Target::Integer {
             placement,
             domain: &domain,
-            inexact_conversion: None,
+            inexact_conversion: false,
         };
         let mut meter = Meter::new(ScalarLimits {
             integer_bits: 1024,

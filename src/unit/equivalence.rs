@@ -323,5 +323,5 @@ fn normalize(dimension: &Dimension, base_classes: &BTreeMap<NodeKey, NodeKey>) -
         *prior = prior.add(exponent);
     }
     normalized.retain(|_, exponent| !exponent.is_zero());
-    Dimension(normalized)
+    Dimension(normalized.into_iter().collect())
 }
