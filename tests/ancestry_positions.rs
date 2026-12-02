@@ -172,8 +172,7 @@ fn ancestor_step_bounds_count_edges_from_each_reached_type_once() {
             u128::from(bound) + 1,
         ));
         let strict = TypeEnvironment::bounded([], declarations(parents), limits)
-            .err()
-            .expect("one short refuses");
+            .expect_err("one short refuses");
         assert_eq!(strict, expected, "{name}: strict bound");
         let cancel = Cancel::new();
         let staged =
@@ -208,8 +207,7 @@ fn missing_parent_precedes_cycles_and_cycles_follow_key_order() {
     for (parents, refusal) in cases {
         let expected = EnvironmentFailure::Refused(refusal.clone());
         let strict = TypeEnvironment::new([], declarations(parents))
-            .err()
-            .expect("structural graph fault refuses");
+            .expect_err("structural graph fault refuses");
         assert_eq!(strict, expected);
         let cancel = Cancel::new();
         let staged = TypeEnvironment::stage_model_with_cancel(
