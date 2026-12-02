@@ -3,10 +3,13 @@
 
 mod common;
 
+use std::cell::RefCell;
+
 use filament_exact::{Cancel, EffectiveId, Presence, ValueType};
 use filament_semantic_value::declaration::{
     DeclarationCause, EnvironmentFailure, EnvironmentLimit, EnvironmentLimitKind, FieldDeclaration,
-    FieldRef, InvalidDeclaration, ObjectTypeDeclaration, TypeEnvironment, TypeEnvironmentLimits,
+    FieldRef, InvalidDeclaration, ObjectTypeDeclaration, ReservationDecision, TypeEnvironment,
+    TypeEnvironmentLimits,
 };
 use ix_trace_rs::trace;
 
@@ -219,5 +222,52 @@ fn missing_parent_precedes_cycles_and_cycles_follow_key_order() {
         .err()
         .expect("structural graph fault refuses before a model verdict");
         assert_eq!(staged, expected);
+    }
+}
+
+#[trace("FR-108-AC-1", "FR-108-AC-3")]
+#[test]
+fn every_observed_ancestry_storage_denial_is_typed_and_retryable() {
+    let parents: &[&[usize]] = &[&[4], &[4, 2, 4], &[], &[1, 0], &[2]];
+    let requests = RefCell::new(Vec::new());
+    let expected = TypeEnvironment::bounded_with_reservation(
+        [],
+        declarations(parents),
+        TypeEnvironmentLimits::default(),
+        &|request| {
+            requests.borrow_mut().push(request);
+            ReservationDecision::Permit
+        },
+    )
+    .expect("branching graph admits with actual reservations permitted");
+    assert_public_results("storage control", parents, &expected);
+    let requests = requests.into_inner();
+    assert!(!requests.is_empty(), "admission must observe real growth");
+    for (deny_at, request) in requests.iter().copied().enumerate() {
+        let observed = RefCell::new(Vec::new());
+        let refused = TypeEnvironment::bounded_with_reservation(
+            [],
+            declarations(parents),
+            TypeEnvironmentLimits::default(),
+            &|request| {
+                let at = observed.borrow().len();
+                observed.borrow_mut().push(request);
+                if at == deny_at {
+                    ReservationDecision::AllocationDenied
+                } else {
+                    ReservationDecision::Permit
+                }
+            },
+        );
+        assert_eq!(refused, Err(EnvironmentFailure::Allocation(request)));
+        assert_eq!(
+            observed.into_inner(),
+            requests[..=deny_at],
+            "denial stops before any later reservation"
+        );
+        let retried = TypeEnvironment::new([], declarations(parents))
+            .expect("removing the storage denial admits the same graph");
+        assert_eq!(retried, expected, "retry retains the complete environment");
+        assert_public_results("storage retry", parents, &retried);
     }
 }
