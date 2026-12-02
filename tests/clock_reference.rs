@@ -9,7 +9,8 @@ mod common;
 use filament_exact::{
     from_admitted, from_admitted_map, Cancel, ClockPlaceReference, CollectionKind, CollectionType,
     FieldValue, IllTypedCause, Integer, MapType, Meter, ObjectId, ObjectReference, OptionValue,
-    Outcome, Presence, ScalarLimits, UnionMember, UniverseId, Value, ValueType,
+    Outcome, Presence, Reservation, ReservationDenied, ScalarLimits, UnionMember, UniverseId,
+    Value, ValueType,
 };
 use filament_semantic_value::declaration::{
     CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentFailure, EqualityOperand,
@@ -44,9 +45,18 @@ fn place_text(k: &str) -> String {
     )
 }
 
+struct AllowAllReservations;
+
+impl Reservation for AllowAllReservations {
+    fn reserve(&mut self, _bytes: usize) -> Result<(), ReservationDenied> {
+        Ok(())
+    }
+}
+
 fn clock(universe: UniverseId, k: &str) -> Value {
     Value::ClockReference(
-        ClockPlaceReference::new(universe, &place_text(k)).expect("canonical place id"),
+        ClockPlaceReference::new(universe, &place_text(k), &mut AllowAllReservations)
+            .expect("canonical place id"),
     )
 }
 
