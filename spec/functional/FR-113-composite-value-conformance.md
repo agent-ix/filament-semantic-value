@@ -137,6 +137,12 @@ conformance.
     same lookup paths without a work callback.
 22. Caller-funded query work SHALL be separate from the environment's
     admission `work_units` ceiling.
+23. `TypeEnvironment::bounded_with_work` SHALL request caller permission with
+    the exact charge immediately before each charge that passes the native
+    cancellation and work-limit checks. On caller denial, the method returns
+    the callback's typed error unchanged and leaves the environment budget
+    unchanged; native limits, cancellation and declaration refusals retain
+    their existing failures.
 
 ## Acceptance Criteria
 
@@ -157,6 +163,7 @@ conformance.
 | FR-113-AC-13 | The funded queries charge at actual comparisons through the callback and do not estimate comparison counts or reproduce the lookup. | Test (TC-912) |
 | FR-113-AC-14 | The existing `composite` and `conforms` convenience methods use the same lookup paths without a work callback. | Test (TC-912) |
 | FR-113-AC-15 | Caller-funded query work is separate from the environment's admission `work_units` ceiling. | Test (TC-912) |
+| FR-113-AC-16 | `bounded_with_work` requests permission immediately before each charge that passes native cancellation and work-limit checks, returns a typed caller denial unchanged without charging that event, and preserves the existing typed environment limit without invoking the callback when the native ceiling is reached first. | Test (TC-912) |
 
 ## Dependencies
 
