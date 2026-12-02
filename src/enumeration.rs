@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use triomphe::Arc;
 
+use ix_trace_rs::implements;
 
 use crate::semantic_node::{InvalidSemanticGraph, SemanticGraphCause};
 use crate::stop::outcome_from_stop;
@@ -45,6 +46,7 @@ pub struct EnumDeclaration {
 }
 
 impl PartialEq for EnumDeclaration {
+    #[implements("FR-137-AC-6")]
     fn eq(&self, other: &Self) -> bool {
         permitting(|funding| self.same_with_funding(other, funding))
     }
@@ -52,6 +54,7 @@ impl PartialEq for EnumDeclaration {
 impl Eq for EnumDeclaration {}
 
 impl EnumDeclaration {
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub(crate) fn same_with_funding<E>(
         &self,
         other: &Self,
@@ -67,6 +70,7 @@ impl EnumDeclaration {
         same_member_lists(&self.members, &other.members, funding)
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn from_admitted_with_funding<E>(
         key: NodeKey,
         ordered: bool,
@@ -126,6 +130,7 @@ impl EnumDeclaration {
         Self::sorted_if_unordered(key, false, members)
     }
 
+    #[implements("FR-136-AC-5", "FR-137-AC-6")]
     fn sorted_if_unordered(
         key: NodeKey,
         ordered: bool,
@@ -202,6 +207,7 @@ pub struct EnumValue {
 }
 
 impl EnumValue {
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn from_admitted_with_funding<E>(
         declaration: &EnumDeclaration,
         member: NodeKey,
@@ -228,6 +234,7 @@ impl EnumValue {
     }
 
     /// The original declaration key, without cloning its shared node reference.
+    #[implements("FR-136-AC-3")]
     pub fn declaration_ref(&self) -> &NodeKey {
         &self.declaration
     }
@@ -238,6 +245,7 @@ impl EnumValue {
     }
 
     /// The original member key, without cloning its shared node reference.
+    #[implements("FR-136-AC-3")]
     pub fn member_ref(&self) -> &NodeKey {
         &self.member
     }
@@ -263,6 +271,7 @@ impl EnumValue {
     /// The actual native member-list owner, borrowed without acquiring a reference.
     /// `Arc::ptr_eq` against another such owner or a retained native pin tests
     /// shared payload independently of equal contents.
+    #[implements("FR-136-AC-2", "FR-136-AC-3", "FR-136-AC-5")]
     pub fn declaration_members_owner(&self) -> &Arc<Vec<String>> {
         &self.members
     }
@@ -273,6 +282,7 @@ impl EnumValue {
     /// # Errors
     ///
     /// Returns the caller's error unchanged, before acquiring the reference.
+    #[implements("FR-136-AC-4", "FR-136-AC-5")]
     pub fn pin_declaration_members_with_admission<E>(
         &self,
         before: &mut impl FnMut() -> Result<(), E>,
@@ -313,12 +323,14 @@ impl EnumValue {
 pub struct EnumMemberIndex(Arc<OrderedIndex<VariantId, EnumValue>>);
 
 impl Default for EnumMemberIndex {
+    #[implements("FR-136-AC-1", "FR-136-AC-5", "FR-137-AC-6")]
     fn default() -> Self {
         permitting(Self::empty_with_funding)
     }
 }
 
 impl fmt::Debug for EnumMemberIndex {
+    #[implements("FR-136-AC-5", "FR-137-AC-6")]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_tuple("EnumMemberIndex")
@@ -328,12 +340,14 @@ impl fmt::Debug for EnumMemberIndex {
 }
 
 impl EnumMemberIndex {
+    #[implements("FR-136-AC-1", "FR-137-AC-3", "FR-137-AC-5")]
     pub(crate) fn empty_with_funding<E>(
         funding: &NativeFunding<'_, E>,
     ) -> Result<Self, FundingFailure<E>> {
         funding.shared(OrderedIndex::default()).map(Self)
     }
 
+    #[implements("FR-136-AC-5", "FR-137-AC-5")]
     pub(crate) fn record_with_funding<E>(
         &mut self,
         variant: VariantId,
@@ -349,6 +363,7 @@ impl EnumMemberIndex {
     /// index lookup and identity comparisons; no VariantId is copied.
     /// # Errors
     /// Returns the original caller or native storage failure.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub fn resolve_with_funding<E>(
         &self,
         variant: &VariantId,
@@ -358,6 +373,7 @@ impl EnumMemberIndex {
             .map_err(FundingFailure::into_value)
     }
 
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub(crate) fn resolve_native<E>(
         &self,
         variant: &VariantId,
@@ -369,6 +385,7 @@ impl EnumMemberIndex {
     /// Whether both indexes retain the same actual native map owner.
     /// Independent empty or equal maps are distinct; native clones share until
     /// a write through the existing copy-on-write owner detaches one root.
+    #[implements("FR-136-AC-1", "FR-136-AC-2")]
     pub fn shares_storage_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -380,6 +397,7 @@ impl EnumMemberIndex {
     /// # Errors
     ///
     /// Returns the caller's error unchanged, before acquiring the reference.
+    #[implements("FR-136-AC-1", "FR-136-AC-4", "FR-136-AC-5")]
     pub fn pin_with_admission<E>(
         &self,
         before: &mut impl FnMut() -> Result<(), E>,
@@ -392,6 +410,7 @@ impl EnumMemberIndex {
     /// The iterator borrows the complete index without filtering, allocation,
     /// cloning or key reconstruction. Metered callers admit acquisition and
     /// each advance through [`Self::entries_with_admission`].
+    #[implements("FR-136-AC-1", "FR-136-AC-3")]
     pub fn entries(
         &self,
     ) -> impl DoubleEndedIterator<Item = (&VariantId, &EnumValue)>
@@ -413,6 +432,7 @@ impl EnumMemberIndex {
     ///
     /// Initial denial returns the caller's error before cursor acquisition.
     /// A later denial is the next iterator item, unchanged.
+    #[implements("FR-136-AC-4")]
     pub fn entries_with_admission<'s, 'p, E: 'p>(
         &'s self,
         before: &'p mut impl FnMut() -> Result<(), E>,
@@ -439,10 +459,12 @@ impl EnumMemberIndex {
         .fuse())
     }
 
+    #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
     pub(crate) fn record_admitted(&mut self, variant: VariantId, member: EnumValue) {
         permitting(|funding| self.record_with_funding(variant, member, funding))
     }
 
+    #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
     fn record_with_storage<E>(
         &mut self,
         variant: VariantId,
@@ -461,6 +483,7 @@ impl EnumMemberIndex {
         )
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn record_materialized<E>(
         &mut self,
         variant: &VariantId,
@@ -475,6 +498,7 @@ impl EnumMemberIndex {
         )
     }
 
+    #[implements("FR-136-AC-5", "FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     fn record_candidate<C, E>(
         &mut self,
         candidate: C,
@@ -554,6 +578,7 @@ impl EnumMemberIndex {
     /// identical members (same declaration, same case) share one
     /// `VariantId`, so recording either is equivalent; with keys taken as
     /// given, the index is keyed by whatever key the caller admitted.
+    #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
     pub fn record(&mut self, member: EnumValue) {
         self.record_admitted(member.variant(), member);
     }
@@ -584,6 +609,7 @@ impl EnumMemberIndex {
 /// Compare two enum values. Differing admitted declaration keys, ordered flags
 /// or complete member lists, and ordering over an unordered declaration, are
 /// ill-typed and consume nothing.
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
 pub fn compare_enum(
     operator: ComparisonOperator,
     left: &EnumValue,
@@ -598,6 +624,7 @@ pub fn compare_enum(
 /// # Errors
 /// The outer error preserves the first caller or native storage failure;
 /// the inner result preserves ordinary eligibility and semantic outcomes.
+#[implements("FR-137-AC-1", "FR-137-AC-5")]
 pub fn compare_enum_with_funding<E>(
     operator: ComparisonOperator,
     left: &EnumValue,
@@ -609,6 +636,7 @@ pub fn compare_enum_with_funding<E>(
         .map_err(FundingFailure::into_value)
 }
 
+#[implements("FR-137-AC-1", "FR-137-AC-5")]
 fn same_member_lists<E>(
     left: &Arc<Vec<String>>,
     right: &Arc<Vec<String>>,
@@ -633,6 +661,7 @@ fn same_member_lists<E>(
     Ok(true)
 }
 
+#[implements("FR-137-AC-1", "FR-137-AC-5")]
 pub(crate) fn compare_enum_native<E>(
     operator: ComparisonOperator,
     left: &EnumValue,
@@ -665,6 +694,7 @@ pub(crate) fn compare_enum_native<E>(
         .map(|result| Ok(outcome_from_stop(result)))
 }
 
+#[implements("FR-137-AC-1", "FR-137-AC-5")]
 fn compare<E>(
     operator: ComparisonOperator,
     left: &EnumValue,

@@ -69,6 +69,7 @@ pub enum ObjectClosureCause<R = Box<ObjectReference>> {
 }
 
 impl ObjectClosureRefusal<ObjectReference> {
+    #[implements("FR-106-AC-16")]
     fn into_boxed(self) -> ObjectClosureRefusal {
         let cause = match self.cause {
             ObjectClosureCause::DuplicateObject => ObjectClosureCause::DuplicateObject,
@@ -169,7 +170,7 @@ impl ObjectClosure {
     /// passes the references its check 8 skipped, because they name an
     /// incomplete population nothing requires; every other caller passes
     /// `&[]`.
-    #[implements("FR-106-AC-10", "FR-106-AC-15")]
+    #[implements("FR-106-AC-10", "FR-106-AC-15", "FR-106-AC-16")]
     pub fn new<'n>(
         types: &TypeEnvironment,
         objects: impl IntoIterator<Item = (ObjectReference, Vec<(&'n str, FieldValue)>)>,
@@ -208,6 +209,7 @@ impl ObjectClosure {
     /// Returns the callback's original error unchanged, the existing semantic
     /// refusal, or the native allocation/capacity request. No later action is
     /// requested after denial.
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     pub fn new_with_funding<'n, E: core::error::Error>(
         types: &TypeEnvironment,
         objects: impl IntoIterator<Item = (ObjectReference, Vec<(&'n str, FieldValue)>)>,
@@ -218,6 +220,7 @@ impl ObjectClosure {
         Self::admit_with_funding(types, objects, tolerated_dangling, &funding)
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn admit_with_funding<'n, E: core::error::Error>(
         types: &TypeEnvironment,
         objects: impl IntoIterator<Item = (ObjectReference, Vec<(&'n str, FieldValue)>)>,
@@ -403,6 +406,13 @@ impl ObjectClosure {
         }
     }
 
+    #[implements(
+        "FR-106-AC-11",
+        "FR-106-AC-13",
+        "FR-106-AC-15",
+        "FR-106-AC-16",
+        "FR-106-AC-17"
+    )]
     fn check_closed_with_funding<E: core::error::Error>(
         &self,
         owner: &ObjectReference,
@@ -492,6 +502,7 @@ impl ObjectClosure {
     }
 }
 
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 fn queue_present<'a, E>(
     pending: &mut Vec<&'a Value>,
     slots: &'a [FieldValue],
@@ -509,6 +520,7 @@ fn queue_present<'a, E>(
     Ok(())
 }
 
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 fn queue_closure_values<'a, E>(
     pending: &mut Vec<&'a Value>,
     values: &'a [Value],
@@ -525,6 +537,7 @@ fn queue_closure_values<'a, E>(
 }
 
 /// Stable merge order, with fallible permission before each comparison and move.
+#[implements("FR-106-AC-13", "FR-106-AC-16", "FR-106-AC-17")]
 fn sort_map_entries<E>(
     entries: &mut [&(Value, Value)],
     funding: &NativeFunding<'_, E>,

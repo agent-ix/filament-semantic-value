@@ -186,6 +186,7 @@ impl ModelTransition {
     /// # Errors
     /// Returns the exact first caller error or the original typed text site
     /// and cause. A refused call publishes no transition.
+    #[implements("FR-120-AC-20", "FR-120-AC-21", "FR-120-AC-23")]
     pub fn new_with_admission<E: core::error::Error>(
         operation: String,
         receiver: Option<String>,
@@ -197,6 +198,7 @@ impl ModelTransition {
         Self::construct_with_funding(operation, receiver, arguments, limits, &funding)
     }
 
+    #[implements("FR-120-AC-20", "FR-120-AC-23")]
     fn construct_with_funding<E: core::error::Error>(
         operation: String,
         receiver: Option<String>,
@@ -327,6 +329,7 @@ impl ModelTransition {
     /// Borrow the native encoder without reading texts or emitting requests.
     /// Its stored-text reads and document traversal use the supplied writer's
     /// original reservation and sink when `Encode::encode_into` is called.
+    #[implements("FR-120-AC-22", "FR-120-AC-23")]
     pub fn encoder(&self) -> &Self {
         self
     }
@@ -363,6 +366,7 @@ fn refusal(site: TransitionSite, cause: TransitionCause) -> InvalidModelTransiti
 }
 
 /// Check that `text` is one JSON value equal to its own RFC 8785 re-encoding.
+#[implements("FR-120-AC-20", "FR-120-AC-23")]
 fn check(text: &str, limits: Limits) -> Result<(), TransitionCause> {
     let mut permit = |_| Ok::<_, core::convert::Infallible>(());
     let funding = TransitionFunding::new(&mut permit);
@@ -372,6 +376,7 @@ fn check(text: &str, limits: Limits) -> Result<(), TransitionCause> {
     })
 }
 
+#[implements("FR-120-AC-20", "FR-120-AC-23")]
 fn same_bytes_with_admission<E>(
     left: &[u8],
     right: &[u8],
@@ -408,6 +413,7 @@ impl<'a, E> TransitionFunding<'a, E> {
         }
     }
 
+    #[implements("FR-120-AC-20", "FR-120-AC-23")]
     fn admitted(before: &'a mut impl FnMut(ReservationRequest) -> Result<(), E>) -> Self {
         Self {
             before: RefCell::new(TransitionCallback::Admission(before)),
@@ -415,6 +421,7 @@ impl<'a, E> TransitionFunding<'a, E> {
         }
     }
 
+    #[implements("FR-120-AC-20", "FR-120-AC-21", "FR-120-AC-23")]
     fn request(&self, request: ReservationRequest) -> Result<(), ReservationDenied> {
         if self.refusal.borrow().is_some() {
             return Err(ReservationDenied);
@@ -433,10 +440,12 @@ impl<'a, E> TransitionFunding<'a, E> {
         Ok(())
     }
 
+    #[implements("FR-120-AC-21", "FR-120-AC-23")]
     fn reserve(&self, bytes: usize) -> Result<(), ReservationDenied> {
         self.request(ReservationRequest::Capacity { bytes })
     }
 
+    #[implements("FR-120-AC-20", "FR-120-AC-23")]
     fn comparison(&self) -> Result<(), E> {
         self.request(ReservationRequest::Work {
             kind: WorkKind::InputScan,
@@ -448,6 +457,7 @@ impl<'a, E> TransitionFunding<'a, E> {
         })
     }
 
+    #[implements("FR-120-AC-21", "FR-120-AC-23")]
     fn admit(&self, request: ReservationRequest) -> Result<(), Error> {
         self.request(request).map_err(|_| match request {
             ReservationRequest::Capacity { bytes } => Error::ReservationDenied { requested: bytes },
@@ -455,6 +465,7 @@ impl<'a, E> TransitionFunding<'a, E> {
         })
     }
 
+    #[implements("FR-120-AC-23")]
     fn take_refusal(&self) -> Option<E> {
         self.refusal.borrow_mut().take()
     }
@@ -463,9 +474,11 @@ impl<'a, E> TransitionFunding<'a, E> {
 struct FundingProxy<'f, 'a, E>(&'f TransitionFunding<'a, E>);
 
 impl<E> Reservation for FundingProxy<'_, '_, E> {
+    #[implements("FR-120-AC-20", "FR-120-AC-21", "FR-120-AC-23")]
     fn reserve(&mut self, bytes: usize) -> Result<(), ReservationDenied> {
         self.0.reserve(bytes)
     }
+    #[implements("FR-120-AC-20", "FR-120-AC-21", "FR-120-AC-23")]
     fn request(&mut self, request: ReservationRequest) -> Result<(), ReservationDenied> {
         self.0.request(request)
     }
@@ -477,6 +490,7 @@ enum CheckFailure<E> {
 }
 
 #[implements("FR-120-AC-18")]
+#[implements("FR-120-AC-20", "FR-120-AC-21", "FR-120-AC-23")]
 fn check_with_funding<E>(
     text: &str,
     limits: Limits,
@@ -533,6 +547,7 @@ impl<'f, 'a, E> ReservedBytes<'f, 'a, E> {
 }
 
 impl<E> ReservedBytes<'_, '_, E> {
+    #[implements("FR-120-AC-21", "FR-120-AC-23")]
     fn write_admitted(
         &mut self,
         bytes: &[u8],
@@ -570,6 +585,7 @@ impl<E> ReservedBytes<'_, '_, E> {
 }
 
 impl<E> Sink for ReservedBytes<'_, '_, E> {
+    #[implements("FR-120-AC-21", "FR-120-AC-23")]
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let funding = self.funding;
         self.write_admitted(bytes, &mut |bytes| {
@@ -591,6 +607,7 @@ enum EncodeFailure<E> {
 }
 
 #[implements("FR-120-AC-18")]
+#[implements("FR-120-AC-20", "FR-120-AC-21", "FR-120-AC-23")]
 fn encode_document_with_funding<E>(
     document: &quire_canonical::Document,
     limits: Limits,
@@ -623,6 +640,7 @@ fn encode_document_with_funding<E>(
 }
 
 #[implements("FR-120-AC-19")]
+#[implements("FR-120-AC-21", "FR-120-AC-23")]
 fn encode_transition_with_funding<E>(
     transition: &ModelTransition,
     limits: Limits,
@@ -653,9 +671,11 @@ pub(crate) struct ReaderOnWriter<'w, 's, S: Sink + ?Sized> {
 }
 
 impl<S: Sink + ?Sized> Reservation for ReaderOnWriter<'_, '_, S> {
+    #[implements("FR-120-AC-22", "FR-120-AC-23")]
     fn reserve(&mut self, bytes: usize) -> Result<(), ReservationDenied> {
         self.request(ReservationRequest::Capacity { bytes })
     }
+    #[implements("FR-120-AC-22", "FR-120-AC-23")]
     fn request(&mut self, request: ReservationRequest) -> Result<(), ReservationDenied> {
         if self.failure.is_some() {
             return Err(ReservationDenied);
@@ -676,6 +696,7 @@ impl<S: Sink + ?Sized> Reservation for ReaderOnWriter<'_, '_, S> {
 }
 
 /// Read and embed one stored document through the caller's existing writer.
+#[implements("FR-120-AC-22", "FR-120-AC-23")]
 fn embed<S: Sink + ?Sized>(writer: &mut Writer<'_, S>, text: &str) -> Result<(), Error> {
     let document = {
         let mut reservation = ReaderOnWriter {
@@ -703,12 +724,14 @@ impl Encode for ModelTransition {
     /// Push the identity as events. The shape above the stored texts is fixed
     /// (object, array, texts); each text is embedded by `quire-canonical`'s
     /// own explicit-stack encoding, so no step follows a text's nesting.
+    #[implements("FR-120-AC-22", "FR-120-AC-23")]
     fn encode_into<S: Sink + ?Sized>(&self, writer: &mut Writer<'_, S>) -> Result<(), Error> {
         encode_transition(writer, self, embed)
     }
 }
 
 #[implements("FR-120-AC-9", "FR-120-AC-19")]
+#[implements("FR-120-AC-22", "FR-120-AC-23")]
 fn encode_transition<S, F>(
     writer: &mut Writer<'_, S>,
     transition: &ModelTransition,

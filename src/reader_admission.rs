@@ -9,6 +9,7 @@
     reason = "first denial retains original typed records inline and must not allocate an error box"
 )]
 
+use ix_trace_rs::implements;
 
 use crate::native_funding::{FundedStop, FundingFailure, NativeFunding};
 
@@ -220,10 +221,12 @@ struct Materialization<'f, 'a, E> {
 }
 
 impl<E: core::error::Error> Materialization<'_, '_, E> {
+    #[implements("FR-137-AC-3")]
     fn at(&self, locus: EqualityMaterializationLocus) {
         self.locus.set(locus);
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn native(&self, failure: FundingFailure<E>) -> EqualityMaterializationFundingError<E> {
         let locus = self.locus.get();
         match failure {
@@ -247,6 +250,7 @@ impl<E: core::error::Error> Materialization<'_, '_, E> {
         }
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn stopped(&self, failure: FundedStop<E>) -> EqualityMaterializationFundingError<E> {
         let locus = self.locus.get();
         match failure {
@@ -260,10 +264,12 @@ impl<E: core::error::Error> Materialization<'_, '_, E> {
         }
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn work(&self) -> Result<(), EqualityMaterializationFundingError<E>> {
         self.funding.work(1).map_err(|failure| self.native(failure))
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn charge(
         &self,
         meter: &mut Meter,
@@ -276,6 +282,7 @@ impl<E: core::error::Error> Materialization<'_, '_, E> {
             .map_err(|failure| self.stopped(failure))
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     fn reserved<T>(&self, count: usize) -> Result<Vec<T>, EqualityMaterializationFundingError<E>> {
         Layout::array::<T>(count).map_err(|_| EqualityMaterializationError::Capacity {
             locus: self.locus.get(),
@@ -293,6 +300,7 @@ enum TermKind {
     Compound,
 }
 
+#[implements("FR-137-AC-3")]
 fn term_locus(row: usize, term: usize, kind: TermKind) -> EqualityMaterializationLocus {
     match kind {
         TermKind::Dimension => EqualityMaterializationLocus::DimensionTerm { row, term },
@@ -300,6 +308,7 @@ fn term_locus(row: usize, term: usize, kind: TermKind) -> EqualityMaterializatio
     }
 }
 
+#[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
 fn terms<E: core::error::Error>(
     source: &[(NodeKey, Integer)],
     row: usize,
@@ -338,6 +347,7 @@ fn terms<E: core::error::Error>(
     Ok(values)
 }
 
+#[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
 fn dimension<E: core::error::Error>(
     source: &[(NodeKey, Integer)],
     row: usize,
@@ -360,6 +370,7 @@ struct MeteredAffine<'m, 'f, 'a, E> {
 }
 
 impl<E: core::error::Error> MeteredAffine<'_, '_, '_, E> {
+    #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn event(
         &mut self,
         operation: RationalArithmetic<'_>,
@@ -377,6 +388,7 @@ impl<E: core::error::Error> MeteredAffine<'_, '_, '_, E> {
 
 impl<E: core::error::Error> AffineArithmetic for MeteredAffine<'_, '_, '_, E> {
     type Error = EqualityMaterializationFundingError<E>;
+    #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn multiply(&mut self, left: &Rational, right: &Rational) -> Result<Rational, Self::Error> {
         let step = if self.multiplication == 0 {
             AffineStep::Scale
@@ -386,11 +398,13 @@ impl<E: core::error::Error> AffineArithmetic for MeteredAffine<'_, '_, '_, E> {
         self.multiplication += 1;
         self.event(RationalArithmetic::Multiply(left, right), step)
     }
+    #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn add(&mut self, left: &Rational, right: &Rational) -> Result<Rational, Self::Error> {
         self.event(RationalArithmetic::Add(left, right), AffineStep::OffsetAdd)
     }
 }
 
+#[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
 fn unit<E: core::error::Error>(
     source: &EqualityUnitDescriptor,
     row: usize,
@@ -517,6 +531,7 @@ fn unit<E: core::error::Error>(
 /// # Errors
 /// Returns the original resource/arithmetic/storage/identity failure and locus.
 #[doc(hidden)]
+#[implements("FR-137-AC-3", "FR-137-AC-6")]
 pub fn mint_admitted_equality_decision(
     seal: ReaderSeal,
     descriptor: EqualityDecisionDescriptor,
@@ -540,6 +555,7 @@ pub fn mint_admitted_equality_decision(
 /// original typed materialization failure. All original scalar limits and
 /// ordered semantic charges remain on `meter`.
 #[doc(hidden)]
+#[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 pub fn mint_admitted_equality_decision_with_funding<E: core::error::Error>(
     _seal: ReaderSeal,
     descriptor: EqualityDecisionDescriptor,
@@ -559,6 +575,7 @@ pub fn mint_admitted_equality_decision_with_funding<E: core::error::Error>(
     materialize(descriptor, meter, &control)
 }
 
+#[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
 fn materialize<E: core::error::Error>(
     mut descriptor: EqualityDecisionDescriptor,
     meter: &mut Meter,

@@ -1080,6 +1080,7 @@ fn refuse<T>(component: Component, cause: ConstructionCause) -> Result<T, Constr
 /// repeated name. This module's own `TypeEnvironment::evaluate_record` uses
 /// it to match supplied `FieldExpression`s to declared fields the same way
 /// [`fill_slots`] matches supplied `FieldValue`s.
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 fn match_names<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>, T>(
     declared: D,
     supplied: Vec<(&str, T)>,
@@ -1101,12 +1102,14 @@ pub(crate) enum SlotFundingRefusal<E> {
 }
 
 impl<E> From<FundingFailure<E>> for SlotFundingRefusal<E> {
+    #[implements("FR-106-AC-17")]
     fn from(failure: FundingFailure<E>) -> Self {
         Self::Funding(failure)
     }
 }
 
 impl<E> From<SuppliedAdmissionError<InvalidMembershipCause>> for SlotFundingRefusal<E> {
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn from(failure: SuppliedAdmissionError<InvalidMembershipCause>) -> Self {
         match failure {
             SuppliedAdmissionError::Invalid { .. } => Self::Invalid(ConstructionRefusal {
@@ -1130,6 +1133,7 @@ impl<E> From<SuppliedAdmissionError<InvalidMembershipCause>> for SlotFundingRefu
     }
 }
 
+#[implements("FR-106-AC-16")]
 fn slot_storage_refusal(failure: FundingFailure<core::convert::Infallible>) -> ConstructionRefusal {
     match failure {
         FundingFailure::Caller(never) => match never {},
@@ -1140,6 +1144,7 @@ fn slot_storage_refusal(failure: FundingFailure<core::convert::Infallible>) -> C
     }
 }
 
+#[implements("FR-106-AC-16")]
 fn legacy_slot_refusal(
     failure: SlotFundingRefusal<core::convert::Infallible>,
 ) -> ConstructionRefusal {
@@ -1149,6 +1154,7 @@ fn legacy_slot_refusal(
     }
 }
 
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 fn field_refusal<E>(
     field: &str,
     cause: ConstructionCause,
@@ -1161,6 +1167,7 @@ fn field_refusal<E>(
     }))
 }
 
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 fn match_names_with_funding<'n, F: AsRef<FieldDeclaration>, T, E>(
     declared: &[F],
     supplied: Vec<(&'n str, T)>,
@@ -1208,6 +1215,7 @@ fn match_names_with_funding<'n, F: AsRef<FieldDeclaration>, T, E>(
 /// ([`TypeEnvironment::attributes`]), so an inherited field has a slot. A
 /// present value must be admitted by its field's type under `types`'
 /// conformance ([`TypeEnvironment::admits`]).
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 pub fn fill_slots<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>>(
     types: &TypeEnvironment,
     declared: D,
@@ -1226,6 +1234,7 @@ pub fn fill_slots<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>>
         .map_err(legacy_slot_refusal)
 }
 
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 pub(crate) fn fill_slots_with_funding<F: AsRef<FieldDeclaration>, E>(
     types: &TypeEnvironment,
     declared: &[F],
@@ -1874,6 +1883,7 @@ pub struct AttributeIter<'a> {
 impl<'a> Iterator for AttributeIter<'a> {
     type Item = EffectiveAttribute<'a>;
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn next(&mut self) -> Option<Self::Item> {
         match self.next_with_work(&mut || Ok::<_, core::convert::Infallible>(())) {
             Ok(attribute) => attribute,
@@ -1883,6 +1893,7 @@ impl<'a> Iterator for AttributeIter<'a> {
 }
 
 impl<'a> AttributeIter<'a> {
+    #[implements("FR-106-AC-17")]
     pub(crate) fn next_with_work<E>(
         &mut self,
         before: &mut impl FnMut() -> Result<(), E>,
@@ -1890,6 +1901,7 @@ impl<'a> AttributeIter<'a> {
         self.next_with_comparison(before, &mut |left, right| Ok(left.cmp(right)))
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
     fn next_with_comparison<E>(
         &mut self,
         before: &mut impl FnMut() -> Result<(), E>,
@@ -1909,6 +1921,7 @@ impl<'a> AttributeIter<'a> {
         }
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
     pub(crate) fn next_with_funding<E>(
         &mut self,
         funding: &NativeFunding<'_, E>,
@@ -2310,6 +2323,7 @@ pub(crate) trait ReservationPolicy {
         }
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn check_reservation(
         &self,
         request: StorageRequest,
@@ -2388,6 +2402,7 @@ impl From<StorageFailure> for EnvironmentFailure {
     }
 }
 
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 pub(crate) fn reserve_elements<T, R: ReservationPolicy>(
     values: &mut Vec<T>,
     additional: usize,
@@ -2405,6 +2420,7 @@ pub(crate) fn reserve_elements<T, R: ReservationPolicy>(
         .map_err(|_| StorageFailure::Allocation(request))
 }
 
+#[implements("FR-106-AC-17", "FR-137-AC-4", "FR-137-AC-6")]
 pub(crate) fn native_growth<T>(
     length: usize,
     capacity: usize,
@@ -2535,6 +2551,7 @@ pub(crate) struct OrderedIndex<K, V> {
 }
 
 impl<K: PartialEq, V: PartialEq> PartialEq for OrderedIndex<K, V> {
+    #[implements("FR-137-AC-6")]
     fn eq(&self, other: &Self) -> bool {
         match self.same_with_comparison(
             other,
@@ -2550,6 +2567,7 @@ impl<K: PartialEq, V: PartialEq> PartialEq for OrderedIndex<K, V> {
 impl<K: Eq, V: Eq> Eq for OrderedIndex<K, V> {}
 
 impl<K, V> OrderedIndex<K, V> {
+    #[implements("FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn same_with_comparison<E>(
         &self,
         other: &Self,
@@ -2590,6 +2608,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         }
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     pub(crate) fn get_with_work<Error>(
         &self,
         key: &K,
@@ -2600,6 +2619,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         })
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn get_with_comparison<E>(
         &self,
         key: &K,
@@ -2628,6 +2648,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.get(key).is_some()
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn remove(&mut self, key: &K) -> Option<V> {
         match self.remove_with_work(key, &mut |_| Ok::<_, core::convert::Infallible>(())) {
             Ok(value) => value,
@@ -2635,6 +2656,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         }
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn remove_with_work<E>(
         &mut self,
         key: &K,
@@ -2643,6 +2665,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.remove_with_comparison(key, before_work, &mut |left, right| Ok(left.cmp(right)))
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn remove_with_comparison<E>(
         &mut self,
         key: &K,
@@ -2674,6 +2697,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.entries.iter().map(|(key, _)| key)
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     pub(crate) fn iter(
         &self,
     ) -> impl DoubleEndedIterator<Item = (&K, &V)> + ExactSizeIterator + core::iter::FusedIterator + Clone
@@ -2685,14 +2709,17 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.entries.len()
     }
 
+    #[implements("FR-137-AC-6")]
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.insert_ordinary(key, value, ExistingEntry::Replace)
     }
 
+    #[implements("FR-137-AC-6")]
     pub(crate) fn insert_if_absent(&mut self, key: K, value: V) {
         self.insert_ordinary(key, value, ExistingEntry::Keep);
     }
 
+    #[implements("FR-137-AC-6")]
     fn insert_ordinary(&mut self, key: K, value: V, occupied: ExistingEntry) -> Option<V> {
         crate::native_funding::permitting(|funding| {
             self.insert_with_policy(
@@ -2710,6 +2737,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.entries.is_empty()
     }
 
+    #[implements("FR-137-AC-6")]
     pub(crate) fn try_copy_with<E>(
         &self,
         before_visit: &mut impl FnMut() -> Result<(), E>,
@@ -2730,6 +2758,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         Ok(Self { entries })
     }
 
+    #[implements("FR-137-AC-6")]
     pub(crate) fn debug_as_map(&self) -> impl fmt::Debug + '_
     where
         K: fmt::Debug,
@@ -2753,6 +2782,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.insert_with(key, value, |entries| reserve_elements(entries, 1, reserve))
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn insert_with<E>(
         &mut self,
         key: K,
@@ -2762,6 +2792,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.insert_with_work(key, value, &mut |_| Ok(()), reserve)
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn insert_with_work<E>(
         &mut self,
         key: K,
@@ -2778,6 +2809,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         )
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn insert_with_comparison<E>(
         &mut self,
         key: K,
@@ -2796,6 +2828,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         )
     }
 
+    #[implements("FR-137-AC-6")]
     fn insert_with_policy<E>(
         &mut self,
         key: K,
@@ -2815,6 +2848,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         )
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn insert_controlled<E>(
         &mut self,
         key: K,
@@ -2837,6 +2871,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         )
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn insert_candidate<C, E>(
         &mut self,
         candidate: C,
@@ -2894,6 +2929,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
 
 /// Search the same ascending, unique keys used by `OrderedIndex`, requesting
 /// caller work immediately before each comparison.
+#[implements("FR-106-AC-17", "FR-113-AC-16", "FR-113-AC-17")]
 fn binary_search_with_work<Error>(
     len: usize,
     mut compare: impl FnMut(usize) -> core::cmp::Ordering,
@@ -2909,6 +2945,7 @@ fn binary_search_with_work<Error>(
 // Both lookup and insertion use this one native index search. The original
 // comparison owner can decline inside a variable-sized key before returning
 // its ordering, without a second lookup or an owned key wrapper.
+#[implements("FR-106-AC-17")]
 fn ordered_position<E>(
     len: usize,
     mut compare: impl FnMut(usize) -> Result<core::cmp::Ordering, E>,
@@ -2933,6 +2970,7 @@ pub(crate) enum ExistingEntry {
 }
 
 impl<K: Ord, V> FromIterator<(K, V)> for OrderedIndex<K, V> {
+    #[implements("FR-137-AC-6")]
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
         let mut index = Self::default();
         for (key, value) in iter {
@@ -2943,6 +2981,7 @@ impl<K: Ord, V> FromIterator<(K, V)> for OrderedIndex<K, V> {
 }
 
 impl<K: Ord, V, const N: usize> From<[(K, V); N]> for OrderedIndex<K, V> {
+    #[implements("FR-137-AC-6")]
     fn from(entries: [(K, V); N]) -> Self {
         entries.into_iter().collect()
     }
@@ -2951,12 +2990,14 @@ impl<K: Ord, V, const N: usize> From<[(K, V); N]> for OrderedIndex<K, V> {
 impl<K, V> IntoIterator for OrderedIndex<K, V> {
     type Item = (K, V);
     type IntoIter = alloc::vec::IntoIter<(K, V)>;
+    #[implements("FR-137-AC-6")]
     fn into_iter(self) -> Self::IntoIter {
         self.entries.into_iter()
     }
 }
 
 impl<K: core::hash::Hash, V: core::hash::Hash> core::hash::Hash for OrderedIndex<K, V> {
+    #[implements("FR-137-AC-6")]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.entries.hash(state);
     }
@@ -2966,6 +3007,7 @@ impl<'a, K: Ord, V> IntoIterator for &'a OrderedIndex<K, V> {
     type Item = (&'a K, &'a V);
     type IntoIter = core::iter::Map<core::slice::Iter<'a, (K, V)>, fn(&(K, V)) -> (&K, &V)>;
 
+    #[implements("FR-137-AC-6")]
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter().map(|(key, value)| (key, value))
     }
@@ -3499,6 +3541,7 @@ impl TypeEnvironment {
     /// appears once; a field a more derived attribute of the set stands for
     /// is left out, and that attribute keeps its own place. `None` for a key
     /// that is no admitted object type.
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     pub fn attributes(&self, object_type: EffectiveId) -> Option<AttributeSet<'_>> {
         match self
             .attributes_with_work(&object_type, &mut || Ok::<_, core::convert::Infallible>(()))
@@ -3508,6 +3551,7 @@ impl TypeEnvironment {
         }
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn attributes_with_work<E>(
         &self,
         object_type: &EffectiveId,
@@ -3516,6 +3560,7 @@ impl TypeEnvironment {
         self.attributes_with_comparison(object_type, before, &mut |left, right| Ok(left.cmp(right)))
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
     fn attributes_with_comparison<E>(
         &self,
         object_type: &EffectiveId,
@@ -3531,6 +3576,7 @@ impl TypeEnvironment {
             }))
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
     pub(crate) fn attributes_with_funding<E>(
         &self,
         object_type: &EffectiveId,
@@ -3546,6 +3592,7 @@ impl TypeEnvironment {
     /// are funded by the original caller. No identity is cloned.
     /// # Errors
     /// Returns the first caller or native storage failure unchanged.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub fn object_type_with_funding<E>(
         &self,
         key: &EffectiveId,
@@ -3559,6 +3606,7 @@ impl TypeEnvironment {
     /// Borrow the original composite descriptor through caller-funded comparisons.
     /// # Errors
     /// Returns the first caller or native storage failure unchanged.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub fn composite_with_funding<E>(
         &self,
         key: &NodeKey,
@@ -3575,6 +3623,7 @@ impl TypeEnvironment {
     /// Check original borrowed identities using the shared native conformance owner.
     /// # Errors
     /// Returns the first caller or native storage failure unchanged.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub fn conforms_with_funding_ref<E>(
         &self,
         sub: &EffectiveId,
@@ -3591,6 +3640,7 @@ impl TypeEnvironment {
     /// Compare retained type witnesses through the original union-handle join.
     /// # Errors
     /// Returns the first caller or native storage failure unchanged.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub fn same_type_with_funding<E>(
         &self,
         left: &ValueType,
@@ -3619,6 +3669,7 @@ impl TypeEnvironment {
             .find(|attribute| attribute.field().name() == name)
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
     fn attribute_view_with_comparison<E>(
         &self,
         index: usize,
@@ -3683,7 +3734,13 @@ impl TypeEnvironment {
     /// This preserves the native union-final-key lookup followed by the
     /// composite registry lookup. Callers must charge through this path rather
     /// than estimate or reproduce either lookup.
-    #[implements("FR-113-AC-9", "FR-113-AC-11", "FR-113-AC-12", "FR-113-AC-13", "FR-113-AC-15")]
+    #[implements(
+        "FR-113-AC-9",
+        "FR-113-AC-11",
+        "FR-113-AC-12",
+        "FR-113-AC-13",
+        "FR-113-AC-15"
+    )]
     pub fn composite_with_work<Error>(
         &self,
         key: NodeKey,
@@ -3703,6 +3760,7 @@ impl TypeEnvironment {
         self.composite_with_comparison(key, before_comparison, &mut |a, b| Ok(a.cmp(b)))
     }
 
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     fn composite_with_comparison<E>(
         &self,
         key: &NodeKey,
@@ -3756,7 +3814,13 @@ impl TypeEnvironment {
     /// Check conformance while charging the caller before each identity or
     /// ancestry-position comparison. The caller's error is returned unchanged
     /// and stops the query before that comparison.
-    #[implements("FR-113-AC-10", "FR-113-AC-11", "FR-113-AC-12", "FR-113-AC-13", "FR-113-AC-15")]
+    #[implements(
+        "FR-113-AC-10",
+        "FR-113-AC-11",
+        "FR-113-AC-12",
+        "FR-113-AC-13",
+        "FR-113-AC-15"
+    )]
     pub fn conforms_with_work<Error>(
         &self,
         sub: EffectiveId,
@@ -3786,6 +3850,7 @@ impl TypeEnvironment {
         }
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn conforms_ref_with_work<Error>(
         &self,
         sub: &EffectiveId,
@@ -3797,6 +3862,7 @@ impl TypeEnvironment {
         })
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
     fn conforms_ref_with_comparison<E>(
         &self,
         sub: &EffectiveId,
@@ -3820,6 +3886,7 @@ impl TypeEnvironment {
         self.composite_conforms_ref(&sub, &sup)
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn composite_conforms_ref(&self, sub: &NodeKey, sup: &NodeKey) -> bool {
         match self.composite_conforms_ref_with_work(sub, sup, &mut || {
             Ok::<_, core::convert::Infallible>(())
@@ -3829,6 +3896,7 @@ impl TypeEnvironment {
         }
     }
 
+    #[implements("FR-106-AC-17")]
     fn composite_conforms_ref_with_work<E>(
         &self,
         sub: &NodeKey,
@@ -3840,6 +3908,7 @@ impl TypeEnvironment {
         })
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
     fn composite_conforms_ref_with_comparison<E>(
         &self,
         sub: &NodeKey,
@@ -4008,6 +4077,7 @@ impl TypeEnvironment {
     /// Compare resolved types using the explicit sealed union handle/key join.
     /// Option, collection and map nesting is iterative; Record/Tuple identity
     /// is unchanged.
+    #[implements("FR-106-AC-17")]
     pub fn same_type(&self, left: &ValueType, right: &ValueType) -> bool {
         match self.same_type_with_work(left, right, &mut || Ok::<_, core::convert::Infallible>(()))
         {
@@ -4016,6 +4086,7 @@ impl TypeEnvironment {
         }
     }
 
+    #[implements("FR-106-AC-17")]
     fn same_type_with_work<E>(
         &self,
         left: &ValueType,
@@ -4031,6 +4102,7 @@ impl TypeEnvironment {
         )
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
     fn same_type_with_comparison<E>(
         &self,
         left: &ValueType,
@@ -4081,6 +4153,7 @@ impl TypeEnvironment {
         }
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
     fn same_composite_with_comparison<E>(
         &self,
         left: &NodeKey,
@@ -4218,6 +4291,7 @@ impl TypeEnvironment {
     /// admitting variable identity comparisons through their actual owner.
     /// # Errors
     /// Returns the first original caller or native storage failure unchanged.
+    #[implements("FR-113-AC-18", "FR-137-AC-5", "FR-137-AC-6")]
     pub fn runtime_type_is_representable_with_funding<E>(
         &self,
         value_type: &ValueType,
@@ -4244,6 +4318,7 @@ impl TypeEnvironment {
         .map_err(FundingFailure::into_admission)
     }
 
+    #[implements("FR-113-AC-18", "FR-137-AC-5", "FR-137-AC-6")]
     fn runtime_type_is_representable_with<E>(
         value_type: &ValueType,
         before_work: &mut impl FnMut() -> Result<(), E>,
@@ -4317,6 +4392,7 @@ impl TypeEnvironment {
         self.union_member_ref(&declaration, &variant)
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn union_member_ref(
         &self,
         declaration: &NodeKey,
@@ -4330,6 +4406,7 @@ impl TypeEnvironment {
         }
     }
 
+    #[implements("FR-106-AC-17")]
     fn union_member_ref_with_work<E>(
         &self,
         declaration: &NodeKey,
@@ -4345,6 +4422,7 @@ impl TypeEnvironment {
         )
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
     fn union_member_ref_with_comparison<E>(
         &self,
         declaration: &NodeKey,
@@ -4553,6 +4631,7 @@ impl TypeEnvironment {
     /// # Errors
     /// Returns the first caller or native storage failure; a semantic mismatch
     /// is `Ok(false)` and never a manufactured resource refusal.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub fn admits_with_funding<E>(
         &self,
         expected: &ValueType,
@@ -4563,6 +4642,7 @@ impl TypeEnvironment {
             .map_err(FundingFailure::into_admission)
     }
 
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     fn admits_native<E>(
         &self,
         expected: &ValueType,
@@ -4576,6 +4656,7 @@ impl TypeEnvironment {
         }
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn admits_for_closure<E>(
         &self,
         expected: &ValueType,
@@ -4598,6 +4679,7 @@ impl TypeEnvironment {
                 true
             }
 
+            #[implements("FR-106-AC-17")]
             fn check_reservation(
                 &self,
                 request: StorageRequest,
@@ -6273,6 +6355,7 @@ impl Ancestry {
         self.ancestors.get(*position as usize).map(Vec::as_slice)
     }
 
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     fn of_with_comparison<E>(
         &self,
         key: &EffectiveId,
@@ -6305,6 +6388,7 @@ impl Ancestry {
         })
     }
 
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     fn is_ancestor_with_comparison<E>(
         &self,
         key: &EffectiveId,
@@ -6980,6 +7064,7 @@ impl CheckedEquality {
     /// ordered/case data through the `enum_members` index captured at
     /// checking before calling [`crate::enumeration::compare_enum`],
     /// which needs none of the other schedules' declaration or unit data.
+    #[implements("FR-137-AC-1", "FR-137-AC-6")]
     pub fn evaluate(
         &self,
         types: &TypeEnvironment,
@@ -6997,6 +7082,7 @@ impl CheckedEquality {
     /// # Errors
     /// Caller denial/cancellation and native capacity/allocation errors are
     /// distinct from the original semantic Outcome and invariant refusals.
+    #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub fn evaluate_with_funding<E>(
         &self,
         types: &TypeEnvironment,
@@ -7010,6 +7096,7 @@ impl CheckedEquality {
             .map_err(FundingFailure::into_value)
     }
 
+    #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     fn run_native<E>(
         &self,
         types: &TypeEnvironment,
@@ -7764,6 +7851,7 @@ mod native_type_tests {
 /// checked the equality: a composite operand is admitted by conformance
 /// under it, so another environment (including `TypeEnvironment::default()`)
 /// refuses a conforming child with `EqualityOperandSourceNotAdmitted`.
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
 pub fn operand_value(
     types: &TypeEnvironment,
     operand: &EqualityOperand,
@@ -7777,6 +7865,7 @@ pub fn operand_value(
     .map(Cow::into_owned)
 }
 
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn bounded_read_native<'a, E>(
     value_type: &'a ValueType,
     funding: &NativeFunding<'_, E>,
@@ -7791,6 +7880,7 @@ fn bounded_read_native<'a, E>(
     }
 }
 
+#[implements("FR-137-AC-1", "FR-137-AC-5", "FR-137-AC-6")]
 fn integral_rational_native<E>(
     value: &Rational,
     funding: &NativeFunding<'_, E>,
@@ -7801,6 +7891,7 @@ fn integral_rational_native<E>(
     Ok(value.denominator().to_u64() == Some(1))
 }
 
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn operand_value_native<'a, E>(
     types: &TypeEnvironment,
     operand: &EqualityOperand,
@@ -7941,6 +8032,7 @@ fn operand_value_native<'a, E>(
 
 /// `Int[..]` or `Rational[..;d,1]` integer `n` into `Decimal[c1,c2;s1,s2]`,
 /// retained as `(n × 10^s1, s1)`.
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn integer_to_decimal_native<E>(
     value: &Integer,
     target: &DecimalType,
@@ -8033,6 +8125,7 @@ fn integer_to_decimal_native<E>(
     .map_err(FundedStop::Funding)
 }
 
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn decimal_to_rational_native<E>(
     value: &Decimal,
     meter: &mut Meter,

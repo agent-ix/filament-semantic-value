@@ -13,6 +13,7 @@
 
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use ix_trace_rs::implements;
 
 use filament_exact::{
     Cancel, DecimalMembershipFailure, NumericMembershipFailure, NumericTypeEqualityFailure,
@@ -58,6 +59,7 @@ struct NumericChecks<'f, Error> {
     cause: fn(&ValueType, &Value) -> InvalidMembershipCause,
 }
 
+#[implements("FR-106-AC-17", "FR-137-AC-5")]
 fn metadata_compare<Cause, Error: From<SuppliedAdmissionError<Cause>>, K: NativeKey + ?Sized>(
     left: &K,
     right: &K,
@@ -72,6 +74,7 @@ fn metadata_compare<Cause, Error: From<SuppliedAdmissionError<Cause>>, K: Native
         })
 }
 
+#[implements("FR-106-AC-17", "FR-137-AC-5")]
 fn metadata_equal<Cause, Error: From<SuppliedAdmissionError<Cause>>>(
     left: &filament_exact::UnionMember,
     right: &filament_exact::UnionMember,
@@ -118,6 +121,7 @@ impl<'a, R: ReservationPolicy> Frontier<'_, 'a, R> {
     /// Reserve room for one node's whole batch of children, before the batch's
     /// first scheduling event. `first` is the child that would be scheduled
     /// first, which names the locus of a failure.
+    #[implements("FR-109-AC-5", "FR-106-AC-17", "FR-137-AC-4", "FR-137-AC-5")]
     fn reserve<Cause, Error: From<SuppliedAdmissionError<Cause>>>(
         &mut self,
         additional: usize,
@@ -256,6 +260,7 @@ fn leaf_cause(expected: &ValueType, value: &Value) -> InvalidMembershipCause {
 /// A carried quantity value must already be a member of the carrier grid;
 /// the carrier's rounding mode applies when producing values, not when
 /// admitting a retained `Value::Quantity`.
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
 fn carried_quantity_admits(
     carried: &filament_exact::CarriedQuantityType,
     quantity: &filament_exact::Quantity,
@@ -265,6 +270,7 @@ fn carried_quantity_admits(
     })
 }
 
+#[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
 fn carried_quantity_admits_native<E>(
     carried: &filament_exact::CarriedQuantityType,
     quantity: &filament_exact::Quantity,
@@ -865,6 +871,7 @@ impl TypeEnvironment {
 
     /// Internal walk retaining both event requests and post-helper response
     /// boundaries for the caller-owned cancellation handle.
+    #[implements("FR-106-AC-17")]
     pub(super) fn admits_walk_observed<
         'a,
         Cause: From<InvalidMembershipCause>,
@@ -894,6 +901,7 @@ impl TypeEnvironment {
         )
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     pub(super) fn admits_walk_with_closure_funding<'a, E>(
         &'a self,
         expected: &'a ValueType,
@@ -1008,6 +1016,7 @@ impl TypeEnvironment {
         Ok(())
     }
 
+    #[implements("FR-106-AC-17")]
     fn admit_occurrence<
         'a,
         Cause: From<InvalidMembershipCause>,

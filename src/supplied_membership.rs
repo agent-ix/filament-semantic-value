@@ -5,6 +5,7 @@
 //! records only events it explicitly requests; it does not inspect values or
 //! debit the evaluator's meter.
 
+use ix_trace_rs::implements;
 
 #[cfg(test)]
 use alloc::collections::TryReserveError;
@@ -286,6 +287,7 @@ impl MembershipPathArena {
 
     /// Retain a child while preserving both allocation and capacity
     /// classifications from the shared reservation policy.
+    #[implements("FR-106-AC-17")]
     pub(crate) fn append_child_with_reservations<Cause>(
         &mut self,
         parent: PathToken,
@@ -309,6 +311,7 @@ impl MembershipPathArena {
         .map_err(PathAppendError::Admission)
     }
 
+    #[implements("FR-106-AC-17")]
     fn append_child_owned<Cause>(
         &mut self,
         parent: PathToken,

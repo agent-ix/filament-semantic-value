@@ -5,6 +5,7 @@ use super::{ObjectClosureCause, ObjectClosureRefusal};
 use crate::declaration::{StorageFailure, StorageRequest};
 use crate::native_funding::{FundingFailure, NativeFunding};
 use filament_exact::ObjectReference;
+use ix_trace_rs::implements;
 
 /// The shared mechanical-work/native-block request from the value-operation owner.
 pub use filament_exact::ValueFundingRequest as ObjectClosureRequest;
@@ -33,6 +34,7 @@ pub enum ObjectClosureFundingRefusal<E: core::error::Error> {
 }
 
 impl<E: core::error::Error> From<FundingFailure<E>> for ObjectClosureFundingRefusal<E> {
+    #[implements("FR-106-AC-17")]
     fn from(failure: FundingFailure<E>) -> Self {
         match failure {
             FundingFailure::Caller(error) => Self::Caller(error),
@@ -47,12 +49,14 @@ impl<E: core::error::Error> From<FundingFailure<E>> for ObjectClosureFundingRefu
 }
 
 impl<E> NativeFunding<'_, E> {
+    #[implements("FR-106-AC-17")]
     fn reference(&self, reference: &ObjectReference) -> Result<ObjectReference, FundingFailure<E>> {
         reference
             .try_clone_with_funding(&mut |request| self.request(request))
             .map_err(Self::native_failure)
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn refusal(
         &self,
         owner: &ObjectReference,
@@ -65,6 +69,7 @@ impl<E> NativeFunding<'_, E> {
         })
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn dangling(
         &self,
         owner: &ObjectReference,

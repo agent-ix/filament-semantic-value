@@ -30,6 +30,7 @@ use filament_exact::{
     CheckedInvariantCause, InexactTarget, Outcome, QuantityCarrier, Refusal, Undefined,
 };
 use filament_exact::{ComparisonOperator, IllTyped, IllTypedCause};
+use ix_trace_rs::implements;
 use quire_canonical::Limits;
 
 /// The unit of a quantity: an admitted declared unit or a compound unit
@@ -48,12 +49,14 @@ pub enum QuantityUnit {
 }
 
 impl Clone for QuantityUnit {
+    #[implements("FR-137-AC-6")]
     fn clone(&self) -> Self {
         crate::native_funding::permitting(|funding| self.copy_native(funding))
     }
 }
 
 impl PartialEq for QuantityUnit {
+    #[implements("FR-137-AC-6")]
     fn eq(&self, other: &Self) -> bool {
         crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
     }
@@ -61,6 +64,7 @@ impl PartialEq for QuantityUnit {
 impl Eq for QuantityUnit {}
 
 impl QuantityUnit {
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn copy_native<E>(
         &self,
         funding: &crate::native_funding::NativeFunding<'_, E>,
@@ -74,6 +78,7 @@ impl QuantityUnit {
         }
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub(crate) fn same_with_funding<E>(
         &self,
         other: &Self,
@@ -96,6 +101,7 @@ impl QuantityUnit {
     ///
     /// A compound unit's bounded structural encoding refuses as
     /// [`CompoundUnit::id`] does.
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub fn id(&self) -> Result<UnitId, IdentityRefusal> {
         identity_permitting(|funding| self.id_native(IDENTITY_LIMITS, funding))
     }
@@ -104,6 +110,7 @@ impl QuantityUnit {
     /// and native admission. The inner result preserves identity refusals.
     /// # Errors
     /// Returns the original caller denial or native capacity/allocation error.
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub fn id_with_funding<E>(
         &self,
         limits: Limits,
@@ -113,6 +120,7 @@ impl QuantityUnit {
             .map_err(FundingFailure::into_value)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     fn id_native<E>(
         &self,
         limits: Limits,
@@ -143,10 +151,12 @@ impl QuantityUnit {
     /// declared units need one dimension node or an explicitly admitted
     /// conversion class. Equal maps alone (torque and energy) are not enough;
     /// a compound side compares normalized base-dimension maps.
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub fn converts_to(&self, target: &Self) -> bool {
         crate::native_funding::permitting(|funding| self.converts_to_native(target, funding))
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     fn converts_to_native<E>(
         &self,
         target: &Self,
@@ -181,6 +191,7 @@ impl QuantityUnit {
     /// A declared operand's canonical-root value in the compound of its
     /// base-class roots (FR-134 behavior 3): uncharged, one without a
     /// derived class root.
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     fn in_compound_native<E>(
         &self,
         value: Rational,
@@ -196,6 +207,7 @@ impl QuantityUnit {
     }
 
     /// The compound unit of this unit's canonical root.
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     fn canonical_compound_native<E>(
         &self,
         funding: &crate::native_funding::NativeFunding<'_, E>,
@@ -223,6 +235,7 @@ impl IdentifiedUnit {
     /// # Errors
     ///
     /// As [`QuantityUnit::id`].
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub fn new(unit: QuantityUnit) -> Result<Self, IdentityRefusal> {
         identity_permitting(|funding| Self::new_native(unit, IDENTITY_LIMITS, funding))
     }
@@ -232,6 +245,7 @@ impl IdentifiedUnit {
     /// # Errors
     /// The inner result preserves identity refusals; the outer error retains
     /// the first original caller or native storage failure.
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub fn new_with_funding<E>(
         unit: QuantityUnit,
         limits: Limits,
@@ -241,6 +255,7 @@ impl IdentifiedUnit {
             .map_err(FundingFailure::into_value)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     fn new_native<E>(
         unit: QuantityUnit,
         limits: Limits,
@@ -278,6 +293,7 @@ pub struct UnitTable {
 }
 
 impl fmt::Debug for UnitTable {
+    #[implements("FR-137-AC-6")]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("UnitTable")
@@ -290,6 +306,7 @@ impl fmt::Debug for UnitTable {
 impl UnitTable {
     /// Every admitted unit of `graph`, by its declared-arm id, with every
     /// admitted dimension's and unit's nominal preimage.
+    #[implements("FR-137-AC-6")]
     pub fn declared(graph: &UnitGraph) -> Self {
         let mut table = Self {
             units: graph
@@ -315,12 +332,14 @@ impl UnitTable {
     }
 
     /// Record `unit` under `id`, the id another table already holds it by.
+    #[implements("FR-137-AC-6")]
     pub(crate) fn insert_held(&mut self, id: UnitId, unit: QuantityUnit) {
         crate::native_funding::permitting(|funding| {
             self.insert_held_with_funding(id, unit, funding)
         })
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn insert_held_with_funding<E>(
         &mut self,
         id: UnitId,
@@ -340,6 +359,7 @@ impl UnitTable {
         Ok(())
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn insert_materialized<E, X>(
         &mut self,
         id: &UnitId,
@@ -366,6 +386,7 @@ impl UnitTable {
 
     /// Move every unit of `other` into this table under the id it already
     /// has, keeping this table's entry where both hold an id.
+    #[implements("FR-137-AC-6")]
     pub fn append(&mut self, other: Self) {
         for (id, unit) in other.units {
             self.units.insert_if_absent(id, unit);
@@ -376,10 +397,12 @@ impl UnitTable {
     }
 
     /// Record a unit whose id is already computed and return the id.
+    #[implements("FR-137-AC-6")]
     fn insert_identified(&mut self, unit: IdentifiedUnit) -> UnitId {
         crate::native_funding::permitting(|funding| self.insert_identified_native(unit, funding))
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     fn insert_identified_native<E>(
         &mut self,
         identified: IdentifiedUnit,
@@ -399,6 +422,7 @@ impl UnitTable {
     /// Borrow an original table entry through caller-funded native comparisons.
     /// # Errors
     /// Returns the first caller or native storage error, without copying the id.
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub fn get_with_funding<E>(
         &self,
         id: &UnitId,
@@ -408,6 +432,7 @@ impl UnitTable {
             .map_err(crate::native_funding::FundingFailure::into_value)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     fn get_native<E>(
         &self,
         id: &UnitId,
@@ -419,6 +444,7 @@ impl UnitTable {
     /// Resolve a borrowed quantity through the existing table's native lookup.
     /// # Errors
     /// Returns the first caller or native storage error, with no intermediate id.
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub fn resolve_with_funding<'q, E>(
         &'q self,
         quantity: &'q Quantity,
@@ -454,6 +480,7 @@ impl IntoIterator for UnitTable {
         fn((UnitId, QuantityUnit)) -> QuantityUnit,
     >;
 
+    #[implements("FR-137-AC-6")]
     fn into_iter(self) -> Self::IntoIter {
         self.units.into_iter().map(|(_, unit)| unit)
     }
@@ -487,6 +514,7 @@ impl<'a> UnitScope<'a> {
     /// lookup owner, in the ordinary package-then-formed order.
     /// # Errors
     /// Returns the original caller or native storage failure.
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub fn get_with_funding<E>(
         &self,
         id: &UnitId,
@@ -496,6 +524,7 @@ impl<'a> UnitScope<'a> {
             .map_err(crate::native_funding::FundingFailure::into_value)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub(crate) fn get_native<E>(
         &self,
         id: &UnitId,
@@ -511,6 +540,7 @@ impl<'a> UnitScope<'a> {
     /// quantity's original id.
     /// # Errors
     /// Returns the first caller or native storage failure.
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub fn resolve_with_funding<'q, E>(
         &'q self,
         quantity: &'q Quantity,
@@ -520,6 +550,7 @@ impl<'a> UnitScope<'a> {
             .map_err(crate::native_funding::FundingFailure::into_value)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub(crate) fn resolve_native<'q, E>(
         &'q self,
         quantity: &'q Quantity,
@@ -530,6 +561,7 @@ impl<'a> UnitScope<'a> {
     }
 
     /// Record a unit this stage formed and return its id.
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub fn form(&mut self, unit: IdentifiedUnit) -> UnitId {
         crate::native_funding::permitting(|funding| self.form_native(unit, funding))
     }
@@ -540,6 +572,7 @@ impl<'a> UnitScope<'a> {
     /// # Errors
     /// Returns the original caller or native storage error. No failed request
     /// publishes a table mutation; an existing package or formed entry wins.
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub fn form_with_funding<E>(
         &mut self,
         unit: IdentifiedUnit,
@@ -549,6 +582,7 @@ impl<'a> UnitScope<'a> {
             .map_err(crate::native_funding::FundingFailure::into_value)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     fn form_native<E>(
         &mut self,
         unit: IdentifiedUnit,
@@ -700,6 +734,7 @@ impl Conversion {
     /// integer, which is a number in the target representation, not a
     /// quantity of the unit. [`HandoffRefusal::Identity`] when the target
     /// compound unit has no id, as [`QuantityUnit::id`].
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub fn identified_quantity(&self) -> Result<(Quantity, IdentifiedUnit), HandoffRefusal> {
         crate::native_funding::permitting(|funding| {
             self.identified_quantity_native(IDENTITY_LIMITS, funding, true)
@@ -711,6 +746,7 @@ impl Conversion {
     /// # Errors
     /// `NotExact` remains the first ordinary refusal. The outer error retains
     /// original caller denial/cancellation and native storage failure.
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub fn identified_quantity_with_funding<E>(
         &self,
         limits: Limits,
@@ -723,6 +759,7 @@ impl Conversion {
             .map_err(FundingFailure::into_value)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     fn identified_quantity_native<E>(
         &self,
         limits: Limits,
@@ -781,6 +818,7 @@ pub enum HandoffRefusal {
 /// [`QuantityRefusal::IllTyped`] for an ill-typed operation, and
 /// [`QuantityRefusal::Identity`] when the result's compound unit has no id
 /// under the identity byte limit.
+#[implements("FR-137-AC-2", "FR-137-AC-6")]
 pub fn evaluate_quantity(
     operation: QuantityOperation<'_>,
     meter: &mut Meter,
@@ -795,6 +833,7 @@ pub fn evaluate_quantity(
 /// # Errors
 ///
 /// As [`evaluate_quantity`].
+#[implements("FR-137-AC-2", "FR-137-AC-6")]
 pub fn evaluate_quantity_unit(
     operation: QuantityOperation<'_>,
     meter: &mut Meter,
@@ -809,6 +848,7 @@ pub fn evaluate_quantity_unit(
 /// # Errors
 /// Type/identity refusals remain inside the original result. The outer error
 /// preserves caller denial/cancellation and native capacity/allocation failure.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 pub fn evaluate_quantity_unit_with_funding<E>(
     operation: QuantityOperation<'_>,
     limits: Limits,
@@ -822,6 +862,7 @@ pub fn evaluate_quantity_unit_with_funding<E>(
 /// As the funded unit-returning evaluator, discarding only its completed unit.
 /// # Errors
 /// Preserves the same caller/native error and ordinary quantity refusal layers.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 pub fn evaluate_quantity_with_funding<E>(
     operation: QuantityOperation<'_>,
     limits: Limits,
@@ -832,6 +873,7 @@ pub fn evaluate_quantity_with_funding<E>(
         .map(|result| result.map(|(outcome, _)| outcome))
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn evaluate_quantity_unit_native<E>(
     operation: QuantityOperation<'_>,
     limits: Limits,
@@ -879,6 +921,7 @@ pub enum QuantityRefusal {
 
 /// Explicitly convert `source` into `unit` with the `target` representation.
 /// Incompatible dimensions are ill-typed and consume nothing.
+#[implements("FR-137-AC-2", "FR-137-AC-6")]
 pub fn convert_quantity(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
@@ -894,6 +937,7 @@ pub fn convert_quantity(
 /// # Errors
 /// The outer error preserves the original caller/native failure. Ill-typing,
 /// semantic refusal, undefined values and scalar limits retain their layer.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 pub fn convert_quantity_with_funding<E>(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
@@ -905,6 +949,7 @@ pub fn convert_quantity_with_funding<E>(
         .map_err(FundingFailure::into_value)
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 pub(crate) fn convert_quantity_native<E>(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
@@ -923,6 +968,7 @@ pub(crate) fn convert_quantity_native<E>(
         .map(|result| Ok(outcome_from_stop(result)))
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn prepare_target_native<'a, E>(
     target: &'a QuantityTarget,
     funding: &NativeFunding<'_, E>,
@@ -952,6 +998,7 @@ fn prepare_target_native<'a, E>(
     Ok(Ok(target))
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn integer_target_native<'a, E>(
     domain: &'a IntegerInterval,
     rounding: RoundingMode,
@@ -978,6 +1025,7 @@ fn integer_target_native<'a, E>(
 /// root, so affine units and negative composed scales compare by root value.
 /// Operands of different dimensions or units are ill-typed and consume
 /// nothing.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-6")]
 pub fn compare_quantity(
     operator: ComparisonOperator,
     left: UnitQuantity<'_>,
@@ -994,6 +1042,7 @@ pub fn compare_quantity(
 /// # Errors
 /// The outer error retains the first caller/native failure. Eligibility,
 /// scalar resource exhaustion and semantic outcomes keep their original layer.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
 pub fn compare_quantity_with_funding<E>(
     operator: ComparisonOperator,
     left: UnitQuantity<'_>,
@@ -1011,6 +1060,7 @@ pub fn compare_quantity_with_funding<E>(
     .map_err(crate::native_funding::FundingFailure::into_value)
 }
 
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
 pub(crate) fn compare_quantity_native<E>(
     operator: ComparisonOperator,
     left: UnitQuantity<'_>,
@@ -1039,6 +1089,7 @@ fn refused(refusal: Refusal) -> Stop {
 
 /// One `unit.identity-read` per operand, each sized over the operands read so
 /// far.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
 fn read_identities_native<'a, E>(
     operands: impl IntoIterator<Item = UnitQuantity<'a>>,
     meter: &mut Meter,
@@ -1062,6 +1113,7 @@ fn read_identities_native<'a, E>(
     }
 }
 
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
 pub(crate) fn rational_event_with_funding<E>(
     operation: RationalArithmetic<'_>,
     meter: &mut Meter,
@@ -1113,6 +1165,7 @@ enum Direction {
 
 /// Charge one `unit.edge` per traversed edge, numbered across every root path
 /// of the operation; every edge is charged before any rational event.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
 fn charge_edges_native<E>(
     count: usize,
     meter: &mut Meter,
@@ -1132,6 +1185,7 @@ fn charge_edges_native<E>(
 }
 
 /// Forward edges from a unit to its canonical root.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-6")]
 fn to_root(
     unit: &QuantityUnit,
 ) -> impl ExactSizeIterator<Item = (&UnitEdge, Direction)> + DoubleEndedIterator {
@@ -1141,6 +1195,7 @@ fn to_root(
 /// `unit.target-domain` with no size amount for an unbounded exact rational
 /// result, whose size its last rational event or identity read already
 /// charged.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn charge_rational_target_native<E>(
     meter: &mut Meter,
     funding: &NativeFunding<'_, E>,
@@ -1150,6 +1205,7 @@ fn charge_rational_target_native<E>(
 
 /// `unit.result-retain` of one result: `occ(result) = 1`. Integer conversion
 /// has already paid for its retained scalar at `unit.target-domain`.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
 fn charge_retain_native<E>(
     meter: &mut Meter,
     work_units: u64,
@@ -1168,6 +1224,7 @@ fn charge_retain_native<E>(
 /// The type-time refusals of an operation, in cause order: incompatible
 /// dimensions, affine-unit arithmetic, distinct units; otherwise its result
 /// unit.
+#[implements("FR-137-AC-2", "FR-137-AC-5")]
 fn type_check_native<E>(
     operation: QuantityOperation<'_>,
     funding: &crate::native_funding::NativeFunding<'_, E>,
@@ -1217,6 +1274,7 @@ pub enum UnitOperation {
 /// cause order: incompatible dimensions, affine-unit arithmetic, distinct
 /// units. Addition and subtraction keep the identical unit; multiplication
 /// and division form the canonical compound unit.
+#[implements("FR-137-AC-2", "FR-137-AC-6")]
 pub fn result_unit(
     operation: UnitOperation,
     left: &QuantityUnit,
@@ -1230,6 +1288,7 @@ pub fn result_unit(
 /// # Errors
 /// The outer error retains original caller/native storage failures. The
 /// inner error preserves the original type-time cause order with no Meter.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
 pub fn result_unit_with_funding<E>(
     operation: UnitOperation,
     left: &QuantityUnit,
@@ -1245,6 +1304,7 @@ pub fn result_unit_with_funding<E>(
     .map_err(crate::native_funding::FundingFailure::into_value)
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
 fn result_unit_native<E>(
     operation: UnitOperation,
     left: &QuantityUnit,
@@ -1295,10 +1355,12 @@ fn result_unit_native<E>(
 
 /// Whether quantities in `left` and `right` may be compared: equal dimensions,
 /// then the identical unit.
+#[implements("FR-137-AC-2", "FR-137-AC-6")]
 pub fn check_comparable(left: &QuantityUnit, right: &QuantityUnit) -> Result<(), IllTyped> {
     crate::native_funding::permitting(|funding| check_comparable_native(left, right, funding))
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-5")]
 fn check_comparable_native<E>(
     left: &QuantityUnit,
     right: &QuantityUnit,
@@ -1336,6 +1398,7 @@ fn check_undefined(operation: QuantityOperation<'_>) -> Result<(), Stop> {
 }
 
 /// Evaluate a type-checked operation whose result unit has id `unit`.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn evaluate_native<E>(
     operation: QuantityOperation<'_>,
     unit: UnitId,
@@ -1424,6 +1487,7 @@ fn evaluate_native<E>(
 }
 
 /// The two rational events of each edge, in traversal order.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
 fn events_native<'a, E>(
     value: &Rational,
     edges: impl IntoIterator<Item = (&'a UnitEdge, Direction)>,
@@ -1470,6 +1534,7 @@ fn events_native<'a, E>(
 /// Charge the powered result's exact size before computing it. `0^0` is one;
 /// `None` is a zero base under a negative exponent, which `check_undefined`
 /// has already refused.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn power_native<E>(
     base: &Rational,
     exponent: &Integer,
@@ -1516,6 +1581,7 @@ enum Target<'a> {
 }
 
 /// `source → root → target` in full, with no shortcut and no operation event.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-6")]
 #[cfg(test)]
 fn convert(
     source: UnitQuantity<'_>,
@@ -1528,6 +1594,7 @@ fn convert(
     })
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn convert_native<E>(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
@@ -1664,6 +1731,7 @@ fn convert_native<E>(
     })
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn integer_domain_refusal<E>(
     domain: &IntegerInterval,
     funding: &NativeFunding<'_, E>,
@@ -1690,6 +1758,7 @@ enum Retained<'a> {
 /// Place `exact` at the decimal target's scale and charge
 /// `unit.target-domain` with the analytically sized retained coefficient
 /// before materializing it. Strict `exact` refuses before the charge.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn place_native<E>(
     exact: &Rational,
     decimal: &DecimalType,
@@ -1751,6 +1820,7 @@ fn place_native<E>(
     }
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn placement_refusal_native<E>(
     refusal: Refusal,
     retained: Retained<'_>,
@@ -1780,6 +1850,7 @@ fn placement_refusal_native<E>(
 
 /// The top-level equality and ordering schedule: both root paths, left then
 /// right, with no operation event and no `unit.target-domain`.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-6")]
 fn compare<E>(
     left: UnitQuantity<'_>,
     right: UnitQuantity<'_>,

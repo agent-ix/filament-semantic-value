@@ -15,6 +15,7 @@ use filament_exact::{
     IdentityCopyError, NodeKey, ObjectReference, UnitId, Value, ValueFundingRequest, ValueType,
     VariantId,
 };
+use ix_trace_rs::implements;
 use triomphe::Arc;
 
 pub(crate) enum FundingFailure<E> {
@@ -23,6 +24,7 @@ pub(crate) enum FundingFailure<E> {
 }
 
 impl<E> FundingFailure<E> {
+    #[implements("FR-137-AC-5")]
     pub(crate) fn into_value(self) -> filament_exact::ValueFundingError<E> {
         match self {
             Self::Caller(cause) => filament_exact::ValueFundingError::Policy(cause),
@@ -39,6 +41,7 @@ impl<E> FundingFailure<E> {
         }
     }
 
+    #[implements("FR-137-AC-5")]
     pub(crate) fn into_admission(self) -> crate::declaration::AdmissionWorkError<E> {
         match self {
             Self::Caller(error) => crate::declaration::AdmissionWorkError::Caller(error),
@@ -54,21 +57,25 @@ pub(crate) enum FundedStop<E> {
     Semantic(crate::stop::Stop),
 }
 impl<E> From<FundingFailure<E>> for FundedStop<E> {
+    #[implements("FR-137-AC-5")]
     fn from(error: FundingFailure<E>) -> Self {
         Self::Funding(error)
     }
 }
 impl<E> From<crate::stop::Stop> for FundedStop<E> {
+    #[implements("FR-137-AC-5")]
     fn from(error: crate::stop::Stop) -> Self {
         Self::Semantic(error)
     }
 }
 impl<E> From<filament_exact::Incomplete> for FundedStop<E> {
+    #[implements("FR-137-AC-5")]
     fn from(error: filament_exact::Incomplete) -> Self {
         Self::Semantic(error.into())
     }
 }
 impl<E> FundedStop<E> {
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub(crate) fn split<T>(
         result: Result<T, Self>,
     ) -> Result<Result<T, crate::stop::Stop>, FundingFailure<E>> {
@@ -80,6 +87,7 @@ impl<E> FundedStop<E> {
     }
 }
 
+#[implements("FR-137-AC-6")]
 pub(crate) fn semantic_permitting<T>(
     operation: impl FnOnce(
         &NativeFunding<'_, core::convert::Infallible>,
@@ -89,6 +97,7 @@ pub(crate) fn semantic_permitting<T>(
 }
 
 impl<E> From<StorageFailure> for FundingFailure<E> {
+    #[implements("FR-106-AC-17")]
     fn from(failure: StorageFailure) -> Self {
         Self::Storage(failure)
     }
@@ -106,6 +115,7 @@ enum StorageRoute {
 }
 
 impl<'a, E> NativeFunding<'a, E> {
+    #[implements("FR-106-AC-17")]
     pub(crate) fn new(before: &'a mut dyn FnMut(ValueFundingRequest) -> Result<(), E>) -> Self {
         Self {
             before: RefCell::new(before),
@@ -113,30 +123,36 @@ impl<'a, E> NativeFunding<'a, E> {
         }
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn legacy(before: &'a mut impl FnMut(ValueFundingRequest) -> Result<(), E>) -> Self {
         let mut funding = Self::new(before);
         funding.storage_route = StorageRoute::Attribute;
         funding
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn attribute_storage_refusals(&self) -> bool {
         matches!(self.storage_route, StorageRoute::Attribute)
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn work(&self, amount: usize) -> Result<(), FundingFailure<E>> {
         self.request(ValueFundingRequest::Work {
             units: length_amount(amount),
         })
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn allocation(&self, bytes: usize) -> Result<(), FundingFailure<E>> {
         self.request(ValueFundingRequest::Reserve { bytes })
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn initialize(&self, initialized_bytes: usize) -> Result<(), FundingFailure<E>> {
         self.request(ValueFundingRequest::InitializePayload { initialized_bytes })
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn vector<T>(&self, count: usize) -> Result<Vec<T>, FundingFailure<E>> {
         let mut values = Vec::new();
         if count != 0 {
@@ -151,12 +167,14 @@ impl<'a, E> NativeFunding<'a, E> {
         Ok(values)
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn prepare_push<T>(&self, values: &mut Vec<T>) -> Result<(), FundingFailure<E>> {
         self.work(1)?;
         self.initialize(core::mem::size_of::<T>())?;
         self.reserve(values, 1)
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
     pub(crate) fn compare<K: NativeKey + ?Sized>(
         &self,
         left: &K,
@@ -165,6 +183,7 @@ impl<'a, E> NativeFunding<'a, E> {
         left.compare_native(right, self)
     }
 
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
     pub(crate) fn get<'v, K: NativeKey, V>(
         &self,
         index: &'v OrderedIndex<K, V>,
@@ -176,10 +195,12 @@ impl<'a, E> NativeFunding<'a, E> {
         })
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn request(&self, request: ValueFundingRequest) -> Result<(), FundingFailure<E>> {
         (self.before.borrow_mut())(request).map_err(FundingFailure::Caller)
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn native_failure(error: IdentityCopyError<FundingFailure<E>>) -> FundingFailure<E> {
         match error {
             IdentityCopyError::Policy(error) => error,
@@ -192,6 +213,7 @@ impl<'a, E> NativeFunding<'a, E> {
         }
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub(crate) fn same_index<K: NativeKey, V>(
         &self,
         left: &OrderedIndex<K, V>,
@@ -206,6 +228,7 @@ impl<'a, E> NativeFunding<'a, E> {
         )
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub(crate) fn same_rational(
         &self,
         left: &filament_exact::Rational,
@@ -215,6 +238,7 @@ impl<'a, E> NativeFunding<'a, E> {
             .map_err(Self::native_failure)
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn numeric<T>(
         &self,
         operation: impl FnOnce(
@@ -240,6 +264,7 @@ impl<'a, E> NativeFunding<'a, E> {
         })
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn decimal_text(
         &self,
         value: &filament_exact::Integer,
@@ -267,6 +292,7 @@ impl<'a, E> NativeFunding<'a, E> {
         }
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn canonical<T>(
         &self,
         operation: impl FnOnce(
@@ -284,6 +310,7 @@ impl<'a, E> NativeFunding<'a, E> {
         Ok(result)
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn constant_integer(
         &self,
         value: i128,
@@ -299,6 +326,7 @@ impl<'a, E> NativeFunding<'a, E> {
         Ok(filament_exact::Integer::from(value))
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn constant_rational(
         &self,
         value: i64,
@@ -307,6 +335,7 @@ impl<'a, E> NativeFunding<'a, E> {
         self.integer_rational(value)
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn integer_rational(
         &self,
         value: filament_exact::Integer,
@@ -321,6 +350,7 @@ impl<'a, E> NativeFunding<'a, E> {
         Ok(filament_exact::Rational::from_integer(value))
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn integer(
         &self,
         value: &filament_exact::Integer,
@@ -352,6 +382,7 @@ impl<'a, E> NativeFunding<'a, E> {
         })
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn rational(
         &self,
         value: &filament_exact::Rational,
@@ -359,10 +390,12 @@ impl<'a, E> NativeFunding<'a, E> {
         self.numeric(|budget| value.try_clone_with_budget(budget))
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn unit_id(&self, value: &UnitId) -> Result<UnitId, FundingFailure<E>> {
         self.numeric(|budget| value.try_clone_with_budget(budget))
     }
 
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub(crate) fn charge(
         &self,
         meter: &mut filament_exact::Meter,
@@ -374,6 +407,7 @@ impl<'a, E> NativeFunding<'a, E> {
         Ok(())
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn compare_keys(
         &self,
         left: &Value,
@@ -383,6 +417,7 @@ impl<'a, E> NativeFunding<'a, E> {
             .map_err(Self::native_failure)
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn admits(
         &self,
         expected: &ValueType,
@@ -393,6 +428,7 @@ impl<'a, E> NativeFunding<'a, E> {
             .map_err(Self::native_failure)
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn same_type(
         &self,
         left: &ValueType,
@@ -402,6 +438,7 @@ impl<'a, E> NativeFunding<'a, E> {
             .map_err(Self::native_failure)
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn reserve<T>(
         &self,
         values: &mut Vec<T>,
@@ -435,12 +472,14 @@ impl<'a, E> NativeFunding<'a, E> {
         Ok(())
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn push<T>(&self, values: &mut Vec<T>, value: T) -> Result<(), FundingFailure<E>> {
         self.prepare_push(values)?;
         values.push(value);
         Ok(())
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn shared<T>(&self, value: T) -> Result<Arc<T>, FundingFailure<E>> {
         let bytes = Layout::new::<AtomicUsize>()
             .extend(Layout::new::<T>())
@@ -457,6 +496,7 @@ impl<'a, E> NativeFunding<'a, E> {
         })
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn boxed<T>(&self, value: T) -> Result<Box<T>, FundingFailure<E>> {
         let bytes = core::mem::size_of::<T>();
         self.work(1)?;
@@ -468,17 +508,20 @@ impl<'a, E> NativeFunding<'a, E> {
         })
     }
 
+    #[implements("FR-137-AC-6")]
     pub(crate) fn node(&self, key: &NodeKey) -> Result<NodeKey, FundingFailure<E>> {
         self.work(1)?;
         Ok(key.clone())
     }
 
+    #[implements("FR-137-AC-6")]
     pub(crate) fn variant(&self, key: &VariantId) -> Result<VariantId, FundingFailure<E>> {
         let owner = self.node(key.owner())?;
         let case = self.text(key.case())?;
         Ok(VariantId::new(owner, case).expect("an admitted variant name is nonempty"))
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn text(&self, text: &str) -> Result<String, FundingFailure<E>> {
         let mut copy = String::new();
         if !text.is_empty() {
@@ -494,11 +537,13 @@ impl<'a, E> NativeFunding<'a, E> {
         Ok(copy)
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn effective(&self, key: &EffectiveId) -> Result<EffectiveId, FundingFailure<E>> {
         key.try_clone_with_funding(&mut |request| self.request(request))
             .map_err(Self::native_failure)
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn index<K: NativeKey, V>(
         &self,
         entries: Vec<(K, V)>,
@@ -516,6 +561,7 @@ impl<'a, E> NativeFunding<'a, E> {
         Ok(result)
     }
 
+    #[implements("FR-106-AC-17")]
     pub(crate) fn insert<K: NativeKey, V>(
         &self,
         index: &mut OrderedIndex<K, V>,
@@ -541,9 +587,11 @@ struct CanonicalReservation<'f, 'a, E> {
     failure: Option<FundingFailure<E>>,
 }
 impl<E> quire_canonical::Reservation for CanonicalReservation<'_, '_, E> {
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     fn reserve(&mut self, bytes: usize) -> Result<(), quire_canonical::ReservationDenied> {
         self.request(quire_canonical::ReservationRequest::Capacity { bytes })
     }
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     fn request(
         &mut self,
         request: quire_canonical::ReservationRequest,
@@ -573,6 +621,7 @@ pub(crate) struct NumericReservation<'f, 'a, E> {
     failure: Option<FundingFailure<E>>,
 }
 impl<E> NumericReservation<'_, '_, E> {
+    #[implements("FR-137-AC-5")]
     fn admit(
         &mut self,
         request: ValueFundingRequest,
@@ -587,12 +636,15 @@ impl<E> NumericReservation<'_, '_, E> {
     }
 }
 impl<E> filament_exact::Reservation for NumericReservation<'_, '_, E> {
+    #[implements("FR-137-AC-5")]
     fn reserve(&mut self, bytes: usize) -> Result<(), filament_exact::ReservationDenied> {
         self.admit(ValueFundingRequest::Reserve { bytes })
     }
+    #[implements("FR-137-AC-5")]
     fn mechanical_work(&mut self, units: u64) -> Result<(), filament_exact::ReservationDenied> {
         self.admit(ValueFundingRequest::Work { units })
     }
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     fn initialize_integer(
         &mut self,
         previous_limbs32: usize,
@@ -603,6 +655,7 @@ impl<E> filament_exact::Reservation for NumericReservation<'_, '_, E> {
             initialized_limbs32,
         })
     }
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     fn initialize_payload(
         &mut self,
         initialized_bytes: usize,
@@ -611,6 +664,7 @@ impl<E> filament_exact::Reservation for NumericReservation<'_, '_, E> {
     }
 }
 impl<E> filament_exact::IntegerDecimalBudget for NumericReservation<'_, '_, E> {
+    #[implements("FR-137-AC-5")]
     fn work(&mut self, units: u64) -> Result<(), filament_exact::ReservationDenied> {
         self.admit(ValueFundingRequest::Work { units })
     }
@@ -627,6 +681,7 @@ pub(crate) trait NativeKey: Ord {
 }
 
 impl NativeKey for NodeKey {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -637,6 +692,7 @@ impl NativeKey for NodeKey {
     }
 }
 impl NativeKey for EffectiveId {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -647,6 +703,7 @@ impl NativeKey for EffectiveId {
     }
 }
 impl NativeKey for VariantId {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -657,6 +714,7 @@ impl NativeKey for VariantId {
     }
 }
 impl NativeKey for ObjectReference {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -667,6 +725,7 @@ impl NativeKey for ObjectReference {
     }
 }
 impl NativeKey for UnitId {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -678,6 +737,7 @@ impl NativeKey for UnitId {
 }
 
 impl NativeKey for str {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -690,6 +750,7 @@ impl NativeKey for str {
     }
 }
 impl NativeKey for String {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -699,6 +760,7 @@ impl NativeKey for String {
     }
 }
 impl<K: NativeKey + ?Sized> NativeKey for &K {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -708,6 +770,7 @@ impl<K: NativeKey + ?Sized> NativeKey for &K {
     }
 }
 impl NativeKey for usize {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -718,6 +781,7 @@ impl NativeKey for usize {
     }
 }
 impl<A: NativeKey, B: NativeKey> NativeKey for (A, B) {
+    #[implements("FR-137-AC-5", "FR-137-AC-6")]
     fn compare_native<E>(
         &self,
         other: &Self,
@@ -734,6 +798,7 @@ impl<A: NativeKey, B: NativeKey> NativeKey for (A, B) {
 
 /// Existing infallible entry points share the controlled native owner while
 /// retaining their global allocation-failure behavior.
+#[implements("FR-137-AC-6")]
 pub(crate) fn permitting<T>(
     operation: impl FnOnce(
         &NativeFunding<'_, core::convert::Infallible>,

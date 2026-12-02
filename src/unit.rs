@@ -35,6 +35,7 @@ use filament_exact::{
     Integer, IntegerCopyError, IntegerDecimalError, NodeKey, NodeKeyView, PathSegmentView,
     Rational, UnitId,
 };
+use ix_trace_rs::implements;
 
 use crate::declaration::OrderedIndex;
 use crate::native_funding::{permitting, FundingFailure, NativeFunding};
@@ -63,12 +64,14 @@ fn refuse(cause: SemanticGraphCause) -> InvalidSemanticGraph {
 pub struct Dimension(OrderedIndex<NodeKey, Integer>);
 
 impl Clone for Dimension {
+    #[implements("FR-137-AC-6")]
     fn clone(&self) -> Self {
         permitting(|funding| self.copy_native(funding))
     }
 }
 
 impl PartialEq for Dimension {
+    #[implements("FR-137-AC-6")]
     fn eq(&self, other: &Self) -> bool {
         crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
     }
@@ -76,6 +79,7 @@ impl PartialEq for Dimension {
 impl Eq for Dimension {}
 
 impl fmt::Debug for Dimension {
+    #[implements("FR-137-AC-6")]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_tuple("Dimension")
@@ -85,12 +89,14 @@ impl fmt::Debug for Dimension {
 }
 
 impl Dimension {
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub(crate) fn from_admitted(terms: Vec<(NodeKey, Integer)>) -> Self {
         crate::native_funding::permitting(|funding| {
             Self::from_admitted_with_funding(terms, funding, &mut |_| {})
         })
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn from_admitted_with_funding<E>(
         terms: Vec<(NodeKey, Integer)>,
         funding: &crate::native_funding::NativeFunding<'_, E>,
@@ -99,6 +105,7 @@ impl Dimension {
         funding.index(terms, before_term).map(Self)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub(crate) fn same_with_funding<E>(
         &self,
         other: &Self,
@@ -111,6 +118,7 @@ impl Dimension {
         })
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn copy_native<E>(
         &self,
         funding: &NativeFunding<'_, E>,
@@ -134,10 +142,12 @@ impl Dimension {
     }
 
     /// Add exponents.
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub fn multiply(&self, other: &Self) -> Self {
         permitting(|funding| self.multiply_native(other, funding))
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn multiply_native<E>(
         &self,
         other: &Self,
@@ -147,10 +157,12 @@ impl Dimension {
     }
 
     /// Subtract exponents.
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub fn divide(&self, other: &Self) -> Self {
         permitting(|funding| self.divide_native(other, funding))
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn divide_native<E>(
         &self,
         other: &Self,
@@ -160,10 +172,12 @@ impl Dimension {
     }
 
     /// Multiply every exponent by `exponent`.
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub fn power(&self, exponent: &Integer) -> Self {
         permitting(|funding| self.power_native(exponent, funding))
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn power_native<E>(
         &self,
         exponent: &Integer,
@@ -173,6 +187,7 @@ impl Dimension {
     }
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
 fn copy_terms<E>(
     source: &OrderedIndex<NodeKey, Integer>,
     funding: &NativeFunding<'_, E>,
@@ -207,6 +222,7 @@ enum ExponentOperation {
 }
 
 /// Combine the original two exponent maps key by key and drop zero exponents.
+#[implements("FR-137-AC-2", "FR-137-AC-6")]
 fn combine<E>(
     left: &OrderedIndex<NodeKey, Integer>,
     right: &OrderedIndex<NodeKey, Integer>,
@@ -242,6 +258,7 @@ fn combine<E>(
     Ok(result)
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-6")]
 fn scale_exponents<E>(
     terms: &OrderedIndex<NodeKey, Integer>,
     exponent: &Integer,
@@ -279,12 +296,14 @@ pub struct UnitEdge {
 }
 
 impl Clone for UnitEdge {
+    #[implements("FR-137-AC-6")]
     fn clone(&self) -> Self {
         permitting(|funding| self.copy_native(funding))
     }
 }
 
 impl PartialEq for UnitEdge {
+    #[implements("FR-137-AC-6")]
     fn eq(&self, other: &Self) -> bool {
         crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
     }
@@ -309,6 +328,7 @@ impl AffineArithmetic for UnmeteredAffine {
 }
 
 impl UnitEdge {
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     fn copy_native<E>(&self, funding: &NativeFunding<'_, E>) -> Result<Self, FundingFailure<E>> {
         Ok(Self {
             scale: funding.rational(&self.scale)?,
@@ -316,6 +336,7 @@ impl UnitEdge {
         })
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub(crate) fn same_with_funding<E>(
         &self,
         other: &Self,
@@ -333,6 +354,7 @@ impl UnitEdge {
         crate::native_funding::permitting(Self::identity_with_funding)
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn identity_with_funding<E>(
         funding: &crate::native_funding::NativeFunding<'_, E>,
     ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
@@ -400,12 +422,14 @@ pub struct Unit {
 }
 
 impl Clone for Unit {
+    #[implements("FR-137-AC-6")]
     fn clone(&self) -> Self {
         permitting(|funding| self.copy_native(funding))
     }
 }
 
 impl PartialEq for Unit {
+    #[implements("FR-137-AC-6")]
     fn eq(&self, other: &Self) -> bool {
         crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
     }
@@ -413,6 +437,7 @@ impl PartialEq for Unit {
 impl Eq for Unit {}
 
 impl Unit {
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn copy_native<E>(
         &self,
         funding: &NativeFunding<'_, E>,
@@ -430,6 +455,7 @@ impl Unit {
         })
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     fn copy_path<E>(
         &self,
         funding: &NativeFunding<'_, E>,
@@ -445,6 +471,7 @@ impl Unit {
         Ok(path)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub(crate) fn dimension_node_ref(&self) -> &NodeKey {
         &self.dimension_node
     }
@@ -465,6 +492,7 @@ impl Unit {
         })
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub(crate) fn same_with_funding<E>(
         &self,
         other: &Self,
@@ -502,6 +530,7 @@ impl Unit {
             && funding.same_rational(&self.coherence, &other.coherence)?)
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn from_admitted_by<E>(
         funding: &crate::native_funding::NativeFunding<'_, E>,
         build: impl FnOnce() -> Result<
@@ -846,6 +875,7 @@ impl UnitGraph {
     /// Construct a compound unit from schema-valid `(unit node id,
     /// exponent)` terms: every term must name an admitted canonical root
     /// unit with a nonzero exponent, strictly ascending by id.
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     pub fn compound_unit(
         &self,
         terms: &[(NodeKey, Integer)],
@@ -886,6 +916,7 @@ pub struct NotAUnitKey {
 /// A base dimension maps to itself; a derived dimension maps to its base
 /// terms, each resolved by lookup among the admitted dimension keys. An empty
 /// derived map is dimensionless and remains distinct from a base dimension.
+#[implements("FR-137-AC-6")]
 fn dimension_maps(
     dimensions: &BTreeMap<NodeKey, DimensionNode>,
 ) -> Result<BTreeMap<NodeKey, Dimension>, InvalidSemanticGraph> {
@@ -1084,6 +1115,13 @@ fn reserve_identity<T, E>(
 /// limit. [`IdentityRefusal::Allocation`] reports failed term-vector, encoder
 /// stack, structural-node-copy, integer-copy and decimal-text reservations
 /// with the requested bytes.
+#[implements(
+    "FR-129-AC-1",
+    "FR-129-AC-2",
+    "FR-129-AC-3",
+    "FR-137-AC-2",
+    "FR-137-AC-6"
+)]
 pub fn compound_unit_id<'a>(
     terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
     limits: Limits,
@@ -1096,6 +1134,13 @@ pub fn compound_unit_id<'a>(
     )
 }
 
+#[implements(
+    "FR-129-AC-1",
+    "FR-129-AC-2",
+    "FR-129-AC-3",
+    "FR-137-AC-2",
+    "FR-137-AC-6"
+)]
 fn compound_unit_id_with<'a>(
     terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
     limits: Limits,
@@ -1122,6 +1167,8 @@ fn compound_unit_id_with<'a>(
 /// The inner result preserves the ordinary canonical-byte and identity
 /// refusals. The outer error preserves the first caller denial or native
 /// allocation/capacity failure. `limits` is the caller's original bound.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[implements("FR-129-AC-1", "FR-129-AC-2", "FR-129-AC-3")]
 pub fn compound_unit_id_with_funding<'a, E>(
     terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
     limits: Limits,
@@ -1140,15 +1187,18 @@ pub(crate) enum IdentityFailure<E> {
     Identity(IdentityRefusal),
 }
 impl<E> From<FundingFailure<E>> for IdentityFailure<E> {
+    #[implements("FR-137-AC-5")]
     fn from(error: FundingFailure<E>) -> Self {
         Self::Funding(error)
     }
 }
 impl<E> From<IdentityRefusal> for IdentityFailure<E> {
+    #[implements("FR-137-AC-5")]
     fn from(error: IdentityRefusal) -> Self {
         Self::Identity(error)
     }
 }
+#[implements("FR-137-AC-2", "FR-137-AC-6")]
 pub(crate) fn identity_permitting<T>(
     operation: impl FnOnce(
         &NativeFunding<'_, core::convert::Infallible>,
@@ -1170,6 +1220,7 @@ pub(crate) fn identity_permitting<T>(
     }
 }
 
+#[implements("FR-137-AC-5", "FR-137-AC-6")]
 pub(crate) fn identity_result<T, E>(
     result: Result<T, IdentityFailure<E>>,
 ) -> Result<Result<T, IdentityRefusal>, FundingFailure<E>> {
@@ -1180,6 +1231,8 @@ pub(crate) fn identity_result<T, E>(
     }
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[implements("FR-129-AC-1", "FR-129-AC-2", "FR-129-AC-3")]
 pub(crate) fn compound_unit_id_native<'a, E>(
     terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
     limits: Limits,
@@ -1206,6 +1259,8 @@ pub(crate) fn compound_unit_id_native<'a, E>(
     result
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[implements("FR-129-AC-1", "FR-129-AC-2", "FR-129-AC-3")]
 fn compound_unit_id_core<'a, E>(
     terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
     limits: Limits,
@@ -1266,12 +1321,14 @@ struct CountingSink {
     bytes: u64,
 }
 
+#[implements("FR-129-AC-3")]
 fn integer_copy_refusal(error: IntegerCopyError) -> IdentityRefusal {
     match error {
         IntegerCopyError::Allocation { requested } => IdentityRefusal::Allocation { requested },
     }
 }
 
+#[implements("FR-129-AC-3")]
 fn integer_decimal_encoder_error(error: IntegerDecimalError) -> Error {
     match error {
         IntegerDecimalError::Allocation { requested } => Error::Allocation { requested },
@@ -1318,6 +1375,8 @@ impl<'a> StructuralTerms<'a> {
         }
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+    #[implements("FR-129-AC-2")]
     fn prefix_before_decimal<S: Sink + ?Sized>(
         &self,
         term_index: usize,
@@ -1351,6 +1410,8 @@ impl<'a> StructuralTerms<'a> {
 }
 
 impl Encode for StructuralTerms<'_> {
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+    #[implements("FR-129-AC-1", "FR-129-AC-2")]
     fn encode_into<S: Sink + ?Sized>(&self, writer: &mut Writer<'_, S>) -> Result<(), Error> {
         writer.begin_object()?;
         writer.name("terms")?;
@@ -1413,6 +1474,7 @@ enum NodeEvent<'a> {
 
 /// Emit a nested structural node id through an explicit stack. A path may
 /// contain node ids, so recursive serialization would use input-sized stack.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn encode_node_id<S: Sink + ?Sized>(
     writer: &mut Writer<'_, S>,
     node: &NodeKey,
@@ -1460,6 +1522,7 @@ fn encode_node_id<S: Sink + ?Sized>(
     Ok(())
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn push_node_event<'a, S: Sink + ?Sized>(
     writer: &mut Writer<'_, S>,
     events: &mut Vec<NodeEvent<'a>>,
@@ -1484,12 +1547,14 @@ pub struct CompoundUnit {
 }
 
 impl Clone for CompoundUnit {
+    #[implements("FR-137-AC-6")]
     fn clone(&self) -> Self {
         permitting(|funding| self.copy_native(funding))
     }
 }
 
 impl fmt::Debug for CompoundUnit {
+    #[implements("FR-137-AC-6")]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CompoundUnit")
@@ -1500,6 +1565,7 @@ impl fmt::Debug for CompoundUnit {
 }
 
 impl PartialEq for CompoundUnit {
+    #[implements("FR-137-AC-6")]
     fn eq(&self, other: &Self) -> bool {
         crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
     }
@@ -1514,6 +1580,7 @@ impl Hash for CompoundUnit {
 }
 
 impl CompoundUnit {
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn copy_native<E>(
         &self,
         funding: &NativeFunding<'_, E>,
@@ -1524,6 +1591,7 @@ impl CompoundUnit {
         ))
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
     pub(crate) fn same_with_funding<E>(
         &self,
         other: &Self,
@@ -1545,6 +1613,7 @@ impl CompoundUnit {
         })
     }
 
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn from_admitted_with_funding<E>(
         terms: Vec<(NodeKey, Integer)>,
         dimension: Dimension,
@@ -1554,11 +1623,13 @@ impl CompoundUnit {
         Ok(Self::new(funding.index(terms, before_term)?, dimension))
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-6")]
     fn new(terms: OrderedIndex<NodeKey, Integer>, dimension: Dimension) -> Self {
         Self { terms, dimension }
     }
 
     /// The single-term compound unit `root^1` of a declared unit's root.
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn of_root_native<E>(
         unit: &Unit,
         funding: &NativeFunding<'_, E>,
@@ -1590,10 +1661,18 @@ impl CompoundUnit {
     /// # Errors
     ///
     /// As [`compound_unit_id`].
+    #[implements(
+        "FR-129-AC-1",
+        "FR-129-AC-2",
+        "FR-129-AC-3",
+        "FR-137-AC-2",
+        "FR-137-AC-6"
+    )]
     pub fn id(&self) -> Result<UnitId, IdentityRefusal> {
         compound_unit_id(self.terms.iter(), IDENTITY_LIMITS)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn id_native<E>(
         &self,
         limits: Limits,
@@ -1603,6 +1682,7 @@ impl CompoundUnit {
         compound_unit_id_native(self.terms.iter(), limits, funding)
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn multiply_native<E>(
         &self,
         other: &Self,
@@ -1614,6 +1694,7 @@ impl CompoundUnit {
         ))
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn divide_native<E>(
         &self,
         other: &Self,
@@ -1630,6 +1711,7 @@ impl CompoundUnit {
         ))
     }
 
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn power_native<E>(
         &self,
         exponent: &Integer,
