@@ -148,6 +148,18 @@ conformance.
     original declaration and fund conformance using borrowed identities. The
     query invokes the caller before the first comparison and propagates its
     typed denial unchanged without cloning either key.
+25. `TypeEnvironment::runtime_type_is_representable` SHALL determine whether
+    `runtime_type` can resolve a type without constructing a replacement type,
+    wrapper, descriptor or declaration key. It SHALL walk option, collection
+    and map wrappers by reference and use the same declaration and sealed-union
+    resolution policy as `runtime_type`. For every admitted input,
+    `runtime_type_is_representable(type)` SHALL equal
+    `runtime_type(type).is_some()`. It SHALL request caller-owned work
+    immediately before each native key comparison and caller-owned storage
+    immediately before any scratch allocation required by the native lookup;
+    typed caller denial, cancellation and physical allocation failure SHALL
+    remain distinct and SHALL stop further work. It SHALL NOT turn a denied
+    lookup into absence or estimate work or storage.
 
 ## Acceptance Criteria
 
@@ -170,6 +182,8 @@ conformance.
 | FR-113-AC-15 | Caller-funded query work is separate from the environment's admission `work_units` ceiling. | Test (TC-912) |
 | FR-113-AC-16 | `bounded_with_work` requests permission immediately before each charge that passes native cancellation and work-limit checks, returns a typed caller denial unchanged without charging that event, and preserves the existing typed environment limit without invoking the callback when the native ceiling is reached first. | Test (TC-912) |
 | FR-113-AC-17 | A caller obtains the original declaration identity by reference, finds that declaration through `object_type_ref`, and calls `conforms_with_work_ref` without cloning either key before the callback. A callback denial is propagated unchanged before the first comparison. | Test (TC-912) |
+
+| FR-113-AC-18 | For primitive, nested Option/collection/map, record, tuple, sealed-union, unsealed-union and missing-declaration types, the caller-funded representability query returns exactly whether `runtime_type` returns `Some`, without materializing resolved output. Each work/storage denial occurs at the exact requested boundary, returns the original denial or cancellation, and prevents subsequent comparisons or allocations; physical allocation failure remains distinguishable. | Test (TC-912) |
 
 ## Dependencies
 
