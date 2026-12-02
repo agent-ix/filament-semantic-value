@@ -28,7 +28,6 @@ pub trait IncompleteCoded: core::fmt::Debug + Send + Sync + 'static {
     /// The zero-based occurrence index when this cause identifies an
     /// unavailable sequence occurrence. The source-owned value path remains
     /// with the evaluator; callers append this index to that path.
-    #[must_use]
     fn occurrence_index(&self) -> Option<usize> {
         None
     }
