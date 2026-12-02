@@ -505,6 +505,37 @@ impl<'a> UnitScope<'a> {
         }
     }
 
+    /// Seed this scope from genuinely borrowed, already identified units.
+    /// Each row is copied by its native owner before the ordinary formation
+    /// algorithm runs. The scope is returned only after every row succeeds;
+    /// a refused seed cannot publish a partially seeded scope.
+    ///
+    /// # Errors
+    /// Returns the first original caller error, capacity overflow or native
+    /// allocator refusal. Borrowed rows and the package table remain unchanged.
+    pub fn seed_with_funding<'u, E>(
+        mut self,
+        units: impl IntoIterator<Item = &'u IdentifiedUnit>,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Self, filament_exact::ValueFundingError<E>> {
+        let funding = NativeFunding::new(before);
+        let result = (|| {
+            funding.work(1)?;
+            let mut units = units.into_iter();
+            loop {
+                funding.work(1)?;
+                let Some(unit) = units.next() else { break };
+                let copied = IdentifiedUnit {
+                    id: funding.unit_id(&unit.id)?,
+                    unit: unit.unit.copy_native(&funding)?,
+                };
+                self.form_native(copied, &funding)?;
+            }
+            Ok(self)
+        })();
+        result.map_err(FundingFailure::into_value)
+    }
+
     /// The unit with this id: the package's, then a stage-formed one.
     pub fn get(&self, id: UnitId) -> Option<&QuantityUnit> {
         self.package.get(id.clone()).or_else(|| self.formed.get(id))
