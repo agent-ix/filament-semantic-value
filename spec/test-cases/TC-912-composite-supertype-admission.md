@@ -33,6 +33,10 @@ identity, and refuses invalid or over-limit ancestry.
    caller-funded APIs. Record callback order and stop once with a typed budget
    denial and once with a typed cancellation; also complete each query with
    sufficient caller work.
+5. Admit a union declaration through `TypeEnvironment::bounded_with_work`.
+   Record each exact charge passed to the permission callback, deny one charge
+   with a typed caller error, and repeat with sufficient permission but a zero
+   native work ceiling.
 
 ## Expected Results
 
@@ -49,3 +53,7 @@ identity, and refuses invalid or over-limit ancestry.
    Sufficient work returns the same declaration or conformance result as the
    existing convenience methods, preserving union final-key resolution and
    native lookup order.
+5. Owning admission requests caller permission immediately before each native
+   work charge that passes the native cancellation and limit checks. The typed
+   caller denial is unchanged; when the native ceiling is reached first, the
+   original `EnvironmentLimit` remains and the callback is not invoked.

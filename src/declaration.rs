@@ -166,6 +166,85 @@ mod storage_reservation_tests {
         assert_eq!(admitted.composites().count(), 1);
     }
 
+    /// Trace: FR-113-AC-16
+    #[trace("TC-912", "FR-113-AC-16")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the fixture supplies a checked declaration key without minting one in production"
+    )]
+    #[test]
+    fn owning_admission_requests_work_before_native_charge_and_preserves_denials() {
+        #[derive(Debug, Eq, PartialEq)]
+        struct CallerDenied(&'static str);
+
+        let declaration = || {
+            CompositeDeclaration::new(
+                union_key(1),
+                "Tree",
+                CompositeShape::Union(vec![UnionMemberDeclaration::resolved(
+                    Identifier::new("End").unwrap(),
+                    vec![],
+                )]),
+            )
+        };
+        let mut calls = Vec::new();
+        let admitted = TypeEnvironment::bounded_with_work(
+            [declaration()],
+            [],
+            TypeEnvironmentLimits::default(),
+            |units| {
+                calls.push(units);
+                Ok::<_, CallerDenied>(())
+            },
+        )
+        .expect("permitted admission completes");
+        assert!(!calls.is_empty());
+        assert_eq!(
+            u64::try_from(calls.iter().sum::<usize>()).expect("fixture charges fit u64"),
+            admitted.spent()
+        );
+
+        let mut denied_calls = 0;
+        let denied = TypeEnvironment::bounded_with_work(
+            [declaration()],
+            [],
+            TypeEnvironmentLimits::default(),
+            |_| {
+                denied_calls += 1;
+                if denied_calls == 1 {
+                    Ok(())
+                } else {
+                    Err(CallerDenied("stop"))
+                }
+            },
+        );
+        assert_eq!(
+            denied,
+            Err(AdmissionWorkError::Caller(CallerDenied("stop")))
+        );
+        assert_eq!(denied_calls, 2);
+
+        let mut native_limit_calls = 0;
+        let native_limit = TypeEnvironment::bounded_with_work(
+            [declaration()],
+            [],
+            TypeEnvironmentLimits {
+                work_units: 0,
+                ..TypeEnvironmentLimits::default()
+            },
+            |_| {
+                native_limit_calls += 1;
+                Ok::<_, CallerDenied>(())
+            },
+        );
+        assert!(matches!(
+            native_limit,
+            Err(AdmissionWorkError::Environment(EnvironmentFailure::Limit(limit)))
+                if limit.kind() == EnvironmentLimitKind::WorkUnits
+        ));
+        assert_eq!(native_limit_calls, 0);
+    }
+
     /// Trace: FR-108-AC-2
     #[trace("TC-907", "FR-108-AC-2", "TC-929", "FR-132-AC-3")]
     #[test]
@@ -1284,10 +1363,10 @@ struct EffectiveStorage {
 /// Model-assembly admission awaiting the caller's completed conformance verdict.
 /// Dropping this value abandons admission. Only [`Self::complete`] can produce
 /// a public environment; its declaration and attribute storage stays private.
-pub struct PendingTypeEnvironment {
+pub struct PendingTypeEnvironment<'a> {
     environment: TypeEnvironment,
     storage: EffectiveStorage,
-    budget: WorkBudget,
+    budget: WorkBudget<'a>,
     needs_widening_check: bool,
 }
 
@@ -1341,7 +1420,7 @@ pub enum PendingFieldFailure {
     Storage(EnvironmentFailure),
 }
 
-impl PendingTypeEnvironment {
+impl PendingTypeEnvironment<'_> {
     /// Work units spent by structural admission and restricted pending reads.
     pub fn spent(&self) -> u64 {
         self.budget.spent
@@ -1690,25 +1769,42 @@ impl Default for TypeEnvironmentLimits {
 }
 
 /// The admission work meter: charges fail once `limit` units are spent.
-struct WorkBudget {
+struct WorkBudget<'a> {
     spent: u64,
     limit: u64,
     cancel: Option<filament_exact::Cancel>,
+    before_work: Option<&'a mut dyn FnMut(usize) -> bool>,
 }
 
-impl WorkBudget {
-    fn new(limit: u64, cancel: Option<&filament_exact::Cancel>) -> Self {
-        Self {
+impl WorkBudget<'_> {
+    fn new<'a>(limit: u64, cancel: Option<&filament_exact::Cancel>) -> WorkBudget<'a> {
+        WorkBudget {
             spent: 0,
             limit,
             cancel: cancel.cloned(),
+            before_work: None,
+        }
+    }
+
+    fn with_before_work<'a>(
+        limit: u64,
+        cancel: Option<&filament_exact::Cancel>,
+        before_work: &'a mut dyn FnMut(usize) -> bool,
+    ) -> WorkBudget<'a> {
+        WorkBudget {
+            spent: 0,
+            limit,
+            cancel: cancel.cloned(),
+            before_work: Some(before_work),
         }
     }
 
     /// Charge `units`, or the [`EnvironmentLimitKind::WorkUnits`] limit (FSL FR-082)
     /// once the budget would be passed, naming the cumulative total the
     /// refused charge would have reached.
+    #[implements("FR-113-AC-16")]
     fn charge(&mut self, units: usize) -> Result<(), EnvironmentLimit> {
+        let requested = units;
         let units = u64::try_from(units).unwrap_or(u64::MAX);
         // A cancelled handle (FSL FR-276) denies the charge as an exhausted
         // budget does; the caller that owns the handle reports the
@@ -1719,6 +1815,17 @@ impl WorkBudget {
             .is_some_and(filament_exact::Cancel::poll);
         match self.spent.checked_add(units) {
             Some(spent) if spent <= self.limit && !cancelled => {
+                if self
+                    .before_work
+                    .as_mut()
+                    .is_some_and(|before_work| !before_work(requested))
+                {
+                    return Err(EnvironmentLimit::new(
+                        EnvironmentLimitKind::WorkUnits,
+                        self.limit,
+                        u128::from(spent),
+                    ));
+                }
                 self.spent = spent;
                 Ok(())
             }
@@ -1971,6 +2078,18 @@ pub enum EnvironmentFailure {
     Allocation(StorageRequest),
     /// Reservation size arithmetic or representation overflowed.
     Capacity(StorageRequest),
+}
+
+/// Failure while admitting an owning environment with caller-funded work.
+///
+/// A caller denial retains its original typed error; native admission limits,
+/// refusals and storage failures remain [`EnvironmentFailure`] values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdmissionWorkError<E> {
+    /// The caller denied the requested work.
+    Caller(E),
+    /// Native type-environment admission failed.
+    Environment(EnvironmentFailure),
 }
 
 impl EnvironmentFailure {
@@ -2524,6 +2643,46 @@ impl TypeEnvironment {
         Self::bounded_with_reservations(composites, object_types, limits, None, &GlobalReservations)
     }
 
+    /// Admit an owning environment while requesting caller permission before
+    /// each actual native work charge. A caller denial returns its typed error
+    /// unchanged and leaves the native work budget unchanged.
+    #[implements("FR-113-AC-16")]
+    pub fn bounded_with_work<E>(
+        composites: impl IntoIterator<Item = CompositeDeclaration>,
+        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
+        limits: TypeEnvironmentLimits,
+        mut before_work: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Self, AdmissionWorkError<E>> {
+        let mut caller_error = None;
+        let mut permit = |units| match before_work(units) {
+            Ok(()) => true,
+            Err(error) => {
+                caller_error = Some(error);
+                false
+            }
+        };
+        let result = Self::prepare(
+            composites,
+            object_types,
+            limits,
+            None,
+            Some(&mut permit),
+            &GlobalReservations,
+            true,
+        )
+        .and_then(PendingTypeEnvironment::complete);
+        match result {
+            Ok(environment) => Ok(environment),
+            Err(_) if caller_error.is_some() => {
+                let Some(error) = caller_error else {
+                    unreachable!("caller error was checked above")
+                };
+                Err(AdmissionWorkError::Caller(error))
+            }
+            Err(error) => Err(AdmissionWorkError::Environment(error)),
+        }
+    }
+
     /// [`Self::bounded`] with a control at each actual registry reservation.
     ///
     /// The callback receives the native request only when a collection must
@@ -2569,12 +2728,13 @@ impl TypeEnvironment {
         object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
         limits: TypeEnvironmentLimits,
         cancel: &filament_exact::Cancel,
-    ) -> Admission<PendingTypeEnvironment> {
+    ) -> Admission<PendingTypeEnvironment<'static>> {
         Self::prepare(
             composites,
             object_types,
             limits,
             Some(cancel),
+            None,
             &GlobalReservations,
             false,
         )
@@ -2587,20 +2747,26 @@ impl TypeEnvironment {
         cancel: Option<&filament_exact::Cancel>,
         reserve: &R,
     ) -> Admission<Self> {
-        Self::prepare(composites, object_types, limits, cancel, reserve, true)?
+        Self::prepare(composites, object_types, limits, cancel, None, reserve, true)?
             .complete_with_reservations(reserve)
     }
 
-    fn prepare<R: ReservationPolicy>(
+    fn prepare<'a, R: ReservationPolicy>(
         composites: impl IntoIterator<Item = CompositeDeclaration>,
         object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
         limits: TypeEnvironmentLimits,
         cancel: Option<&filament_exact::Cancel>,
+        before_work: Option<&'a mut dyn FnMut(usize) -> bool>,
         reserve: &R,
         check_widening: bool,
-    ) -> Admission<PendingTypeEnvironment> {
+    ) -> Admission<PendingTypeEnvironment<'a>> {
         let mut environment = Self::default();
-        let mut budget = WorkBudget::new(limits.work_units, cancel);
+        let mut budget: WorkBudget<'a> = match before_work {
+            Some(before_work) => {
+                WorkBudget::with_before_work(limits.work_units, cancel, before_work)
+            }
+            None => WorkBudget::new(limits.work_units, cancel),
+        };
         reserve.phase(StoragePhase::Registry);
         for declaration in composites {
             let refuse = |cause| -> Admission<EnvironmentFailure> {
