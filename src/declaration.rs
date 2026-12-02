@@ -1287,7 +1287,7 @@ pub(crate) fn fill_slots_with_funding<F: AsRef<FieldDeclaration>, E>(
             }
             (FieldValue::Absent | FieldValue::Null, _) => {}
         }
-        slots.push(slot);
+        funding.push(&mut slots, slot)?;
     }
     Ok(slots)
 }
@@ -2742,8 +2742,12 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         &self,
         before_visit: &mut impl FnMut() -> Result<(), E>,
         copy: &mut impl FnMut(&K, &V) -> Result<(K, V), E>,
-        reserve: impl FnOnce(&mut Vec<(K, V)>, usize) -> Result<(), E>,
+        storage: (
+            impl FnOnce(&mut Vec<(K, V)>, usize) -> Result<(), E>,
+            &mut impl FnMut(usize) -> Result<(), E>,
+        ),
     ) -> Result<Self, E> {
+        let (reserve, before_initialize) = storage;
         before_visit()?;
         let mut entries = Vec::new();
         reserve(&mut entries, self.entries.len())?;
@@ -2753,7 +2757,9 @@ impl<K: Ord, V> OrderedIndex<K, V> {
             let Some((key, value)) = source.next() else {
                 break;
             };
-            entries.push(copy(key, value)?);
+            let entry = copy(key, value)?;
+            before_initialize(core::mem::size_of::<(K, V)>())?;
+            entries.push(entry);
         }
         Ok(Self { entries })
     }
@@ -2893,8 +2899,8 @@ impl<K: Ord, V> OrderedIndex<K, V> {
             }
         };
         if append {
-            before_initialize(core::mem::size_of::<(K, V)>())?;
             let entry = build(candidate)?;
+            before_initialize(core::mem::size_of::<(K, V)>())?;
             reserve(&mut self.entries)?;
             self.entries.push(entry);
             return Ok(None);
@@ -2918,8 +2924,8 @@ impl<K: Ord, V> OrderedIndex<K, V> {
             }
             Err(at) => at,
         };
-        before_initialize(core::mem::size_of::<(K, V)>())?;
         let entry = build(candidate)?;
+        before_initialize(core::mem::size_of::<(K, V)>())?;
         reserve(&mut self.entries)?;
         before_work(self.entries.len() - start)?;
         self.entries.insert(start, entry);

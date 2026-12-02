@@ -271,7 +271,8 @@ impl ObjectClosure {
                     let Some(attribute) = fields.next() else {
                         break;
                     };
-                    field_names.push(funding.text(attribute.field().name())?);
+                    let name = funding.text(attribute.field().name())?;
+                    funding.push(&mut field_names, name)?;
                 }
                 funding.insert(
                     &mut names,
@@ -483,7 +484,7 @@ impl ObjectClosure {
                     loop {
                         funding.work(1)?;
                         let Some(entry) = original.next() else { break };
-                        entries.push(entry);
+                        funding.push(&mut entries, entry)?;
                     }
                     sort_map_entries(&mut entries, funding)?;
                     funding.work(1)?;
@@ -551,7 +552,7 @@ fn sort_map_entries<E>(
     loop {
         funding.work(1)?;
         let Some(entry) = original.next() else { break };
-        scratch.push(*entry);
+        funding.push(&mut scratch, *entry)?;
     }
     let mut width = 1;
     while width < entries.len() {

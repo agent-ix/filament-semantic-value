@@ -541,20 +541,10 @@ impl EnumMemberIndex {
                     },
                 ))
             },
-            |entries, additional| {
-                let bytes = core::alloc::Layout::array::<(VariantId, EnumValue)>(additional)
-                    .map_err(|_| {
-                        crate::declaration::StorageFailure::Capacity(
-                            crate::declaration::StorageRequest::new(
-                                usize::MAX,
-                                crate::declaration::StorageUnit::Bytes,
-                            ),
-                        )
-                    })?
-                    .size();
-                funding.initialize(bytes)?;
-                funding.reserve(entries, additional)
-            },
+            (
+                |entries, additional| funding.reserve(entries, additional),
+                &mut |bytes| funding.initialize(bytes),
+            ),
         )?;
         detached.insert_candidate(
             candidate,

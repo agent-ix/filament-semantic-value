@@ -156,12 +156,11 @@ impl<'a, E> NativeFunding<'a, E> {
     pub(crate) fn vector<T>(&self, count: usize) -> Result<Vec<T>, FundingFailure<E>> {
         let mut values = Vec::new();
         if count != 0 {
-            let bytes = Layout::array::<T>(count)
-                .map_err(|_| {
-                    StorageFailure::Capacity(StorageRequest::new(usize::MAX, StorageUnit::Bytes))
-                })?
-                .size();
-            self.initialize(bytes)?;
+            Layout::array::<T>(count).map_err(|_| {
+                StorageFailure::Capacity(StorageRequest::new(usize::MAX, StorageUnit::Bytes))
+            })?;
+            // Capacity has no initialized slots. Each subsequent push admits
+            // its actual new slot after any fallible child construction.
             self.reserve(&mut values, count)?;
         }
         Ok(values)
@@ -170,6 +169,8 @@ impl<'a, E> NativeFunding<'a, E> {
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn prepare_push<T>(&self, values: &mut Vec<T>) -> Result<(), FundingFailure<E>> {
         self.work(1)?;
+        // The native request contract grants initialization before associated
+        // growth; a refused reserve retains that granted caller prefix.
         self.initialize(core::mem::size_of::<T>())?;
         self.reserve(values, 1)
     }
@@ -830,6 +831,186 @@ mod tests {
 
     #[derive(Debug, Eq, PartialEq)]
     struct Stop(usize);
+
+    #[trace("FR-137-AC-4", "FR-137-AC-5")]
+    #[test]
+    fn reserved_capacity_does_not_spend_the_written_prefix_initialization_budget() {
+        let mut consumed = 8;
+        let mut events = Vec::with_capacity(32);
+        let mut before = |request| {
+            events.push(request);
+            if let ValueFundingRequest::InitializePayload { initialized_bytes } = request {
+                if consumed + initialized_bytes > 24 {
+                    return Err(Stop(consumed));
+                }
+                consumed += initialized_bytes;
+            }
+            Ok(())
+        };
+        let funding = NativeFunding::new(&mut before);
+        let mut values = funding.vector::<u64>(4).ok().unwrap();
+        assert!(values.is_empty());
+        assert_eq!(values.capacity(), 4);
+        let mut result = None;
+        let measured = allocation_counter::measure(|| {
+            funding.push(&mut values, 11).ok().unwrap();
+            funding.push(&mut values, 22).ok().unwrap();
+            result = Some(funding.push(&mut values, 33));
+        });
+        assert!(matches!(
+            result,
+            Some(Err(FundingFailure::Caller(Stop(24))))
+        ));
+        assert_eq!(values, [11, 22]);
+        assert_eq!(values.capacity(), 4);
+        assert_eq!(
+            measured.count_total, 0,
+            "new slots use the reserved capacity"
+        );
+        assert_eq!(
+            consumed, 24,
+            "only two new slots extend the original prefix"
+        );
+        assert_eq!(events[0], ValueFundingRequest::Reserve { bytes: 32 });
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ValueFundingRequest::Reserve { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    ValueFundingRequest::InitializePayload {
+                        initialized_bytes: 8
+                    }
+                ))
+                .count(),
+            3,
+            "each attempted new slot has its own grant, including the refused third slot"
+        );
+    }
+
+    #[trace("FR-137-AC-4", "FR-137-AC-5")]
+    #[test]
+    fn capacity_refusal_and_push_growth_keep_distinct_native_admission_prefixes() {
+        let mut events = Vec::with_capacity(8);
+        let mut before = |request| {
+            events.push(request);
+            match request {
+                ValueFundingRequest::Reserve { .. } => Err(Stop(71)),
+                _ => Ok(()),
+            }
+        };
+        let funding = NativeFunding::new(&mut before);
+        let mut result = None;
+        let measured = allocation_counter::measure(|| {
+            result = Some(funding.vector::<u64>(4));
+        });
+        assert!(matches!(
+            result,
+            Some(Err(FundingFailure::Caller(Stop(71))))
+        ));
+        assert_eq!(measured.count_total, 0);
+        assert_eq!(events, [ValueFundingRequest::Reserve { bytes: 32 }]);
+
+        events.clear();
+        let mut before = |request| {
+            events.push(request);
+            match request {
+                ValueFundingRequest::Reserve { .. } => Err(Stop(72)),
+                _ => Ok(()),
+            }
+        };
+        let funding = NativeFunding::new(&mut before);
+        let mut values = Vec::<u64>::new();
+        assert!(matches!(
+            funding.push(&mut values, 9),
+            Err(FundingFailure::Caller(Stop(72)))
+        ));
+        assert!(values.is_empty());
+        assert_eq!(values.capacity(), 0);
+        assert_eq!(events, [ValueFundingRequest::Work { units: 1 }, ValueFundingRequest::InitializePayload { initialized_bytes: 8 }, ValueFundingRequest::Reserve { bytes: 8 }],
+            "the native push contract admits its one slot before associated allocation; a later denial does not refund that grant");
+    }
+
+    #[trace("FR-137-AC-4", "FR-137-AC-5")]
+    #[test]
+    fn native_index_copy_and_candidate_admit_parent_slots_after_child_success() {
+        let mut source = OrderedIndex::default();
+        source.insert(1_u64, 11_u64);
+        source.insert(2_u64, 22_u64);
+        source.insert(3_u64, 33_u64);
+        let mut copied = Vec::with_capacity(3);
+        let mut initialized = 0;
+        let result = source.try_copy_with(
+            &mut || Ok(()),
+            &mut |key, value| {
+                copied.push(*key);
+                if *key == 2 {
+                    Err(Stop(81))
+                } else {
+                    Ok((*key, *value))
+                }
+            },
+            (
+                |entries, count| {
+                    entries.reserve_exact(count);
+                    Ok(())
+                },
+                &mut |bytes| {
+                    initialized += bytes;
+                    Ok(())
+                },
+            ),
+        );
+        assert!(matches!(result, Err(Stop(81))));
+        assert_eq!(copied, [1, 2], "the third child is never visited");
+        assert_eq!(
+            initialized,
+            core::mem::size_of::<(u64, u64)>(),
+            "only the first copied parent slot was written"
+        );
+        assert_eq!(
+            source
+                .iter()
+                .map(|(key, value)| (*key, *value))
+                .collect::<Vec<_>>(),
+            [(1, 11), (2, 22), (3, 33)]
+        );
+
+        for candidate in [0_u64, 4] {
+            let mut initialized = 0;
+            let mut reserve = false;
+            let result = source.insert_candidate(
+                candidate,
+                &mut |_| Ok(()),
+                &mut |left, right| Ok(left.cmp(right)),
+                (
+                    |_| {
+                        reserve = true;
+                        Ok(())
+                    },
+                    &mut |bytes| {
+                        initialized += bytes;
+                        Ok(())
+                    },
+                ),
+                |_| Err(Stop(82)),
+                ExistingEntry::Keep,
+            );
+            assert!(matches!(result, Err(Stop(82))));
+            assert_eq!(
+                initialized, 0,
+                "a failed child cannot claim an append or middle insertion slot"
+            );
+            assert!(!reserve, "failed construction stops before parent growth");
+            assert_eq!(source.len(), 3);
+        }
+    }
 
     #[trace("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     #[test]

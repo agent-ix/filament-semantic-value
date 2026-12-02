@@ -195,23 +195,10 @@ fn copy_terms<E>(
     source.try_copy_with(
         &mut || funding.work(1),
         &mut |key, value| Ok((funding.node(key)?, funding.integer(value)?)),
-        |values, count| {
-            if count != 0 {
-                let bytes = core::alloc::Layout::array::<(NodeKey, Integer)>(count)
-                    .map_err(|_| {
-                        crate::declaration::StorageFailure::Capacity(
-                            crate::declaration::StorageRequest::new(
-                                usize::MAX,
-                                crate::declaration::StorageUnit::Bytes,
-                            ),
-                        )
-                    })?
-                    .size();
-                funding.initialize(bytes)?;
-                funding.reserve(values, count)?;
-            }
-            Ok(())
-        },
+        (
+            |values, count| funding.reserve(values, count),
+            &mut |bytes| funding.initialize(bytes),
+        ),
     )
 }
 
@@ -466,7 +453,8 @@ impl Unit {
         loop {
             funding.work(1)?;
             let Some(edge) = source.next() else { break };
-            path.push(edge.copy_native(funding)?);
+            let edge = edge.copy_native(funding)?;
+            funding.push(&mut path, edge)?;
         }
         Ok(path)
     }
@@ -1310,7 +1298,7 @@ fn compound_unit_id_core<'a, E>(
         funding.work(1)?;
         let unit = unit.clone();
         let exponent = copy_exponent(exponent)?;
-        owned.push((unit, exponent));
+        funding.push(&mut owned, (unit, exponent))?;
     }
     funding.work(1)?;
     Ok(UnitId::compound(owned))

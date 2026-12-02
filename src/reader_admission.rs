@@ -341,8 +341,10 @@ fn terms<E: core::error::Error>(
             .funding
             .node(key)
             .map_err(|failure| control.native(failure))?;
-        control.work()?;
-        values.push((key, exponent));
+        control
+            .funding
+            .push(&mut values, (key, exponent))
+            .map_err(|failure| control.native(failure))?;
     }
     Ok(values)
 }
@@ -484,8 +486,10 @@ fn unit<E: core::error::Error>(
                     },
                 )?;
                 control.at(locus);
-                control.work()?;
-                native_path.push(native);
+                control
+                    .funding
+                    .push(&mut native_path, native)
+                    .map_err(|failure| control.native(failure))?;
             }
             control.at(locus);
             let native = Unit::from_admitted_by(control.funding, || {
@@ -626,8 +630,10 @@ fn materialize<E: core::error::Error>(
             control.funding,
         )
         .map_err(|failure| control.native(failure))?;
-        control.work()?;
-        declarations.push(declaration);
+        control
+            .funding
+            .push(&mut declarations, declaration)
+            .map_err(|failure| control.native(failure))?;
     }
     control.at(EqualityMaterializationLocus::EnumIndex);
     let mut members = EnumMemberIndex::empty_with_funding(control.funding)

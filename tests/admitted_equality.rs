@@ -882,6 +882,121 @@ fn native_descriptor() -> EqualityDecisionDescriptor {
     original
 }
 
+fn declaration_prefix_descriptor() -> EqualityDecisionDescriptor {
+    let mut original = descriptor();
+    original.enum_declarations = (0..3)
+        .map(|row| EqualityEnumDeclarationDescriptor {
+            key: common::node(900 + row),
+            ordered: true,
+            members: vec!["one".into()],
+        })
+        .collect();
+    original
+}
+
+#[trace("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
+#[test]
+fn native_mint_late_child_denial_initializes_only_the_written_declaration_prefix() {
+    use filament_exact::ValueFundingRequest;
+    use filament_semantic_value::enumeration::EnumDeclaration;
+    use filament_semantic_value::reader_admission::{
+        mint_admitted_equality_decision_with_funding, EqualityMaterializationFundingError,
+    };
+    let mut initialized = 17;
+    let mut slots = Vec::with_capacity(8);
+    let mut scalar = meter(100);
+    let result = mint_admitted_equality_decision_with_funding(
+        ReaderSeal,
+        declaration_prefix_descriptor(),
+        &mut scalar,
+        &mut |locus, request| {
+            if let ValueFundingRequest::InitializePayload { initialized_bytes } = request {
+                initialized += initialized_bytes;
+                slots.push((locus, initialized_bytes));
+            }
+            if locus == (EqualityMaterializationLocus::EnumDeclaration { row: 1, case: None })
+                && matches!(request, ValueFundingRequest::Reserve { .. })
+            {
+                fsv_failing_allocator::arm(0);
+                Err(NativeCancelled(73))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(
+        fsv_failing_allocator::disarm(),
+        None,
+        "no allocation follows the declined child block"
+    );
+    assert_eq!(
+        result,
+        Err(EqualityMaterializationFundingError::Caller {
+            locus: EqualityMaterializationLocus::EnumDeclaration { row: 1, case: None },
+            cause: NativeCancelled(73),
+        })
+    );
+    assert_eq!(
+        slots,
+        [(
+            EqualityMaterializationLocus::EnumDeclaration { row: 0, case: None },
+            core::mem::size_of::<EnumDeclaration>()
+        )]
+    );
+    assert_eq!(
+        initialized,
+        17 + core::mem::size_of::<EnumDeclaration>(),
+        "unused reserved declaration capacity is not initialized ownership"
+    );
+    assert_eq!(
+        scalar.admission_count(),
+        4,
+        "both reached declarations retain their two original identity charges"
+    );
+}
+
+#[trace("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
+#[test]
+fn native_mint_failed_capacity_block_initializes_no_declaration_slots() {
+    use filament_exact::ValueFundingRequest;
+    use filament_semantic_value::enumeration::EnumDeclaration;
+    use filament_semantic_value::reader_admission::{
+        mint_admitted_equality_decision_with_funding, EqualityMaterializationFundingError,
+    };
+    let input = declaration_prefix_descriptor();
+    let mut initialized = 0;
+    let mut scalar = meter(100);
+    fsv_failing_allocator::arm(0);
+    let result = mint_admitted_equality_decision_with_funding(
+        ReaderSeal,
+        input,
+        &mut scalar,
+        &mut |_, request| {
+            if let ValueFundingRequest::InitializePayload { initialized_bytes } = request {
+                initialized += initialized_bytes;
+            }
+            Ok::<_, NativeCancelled>(())
+        },
+    );
+    let denied =
+        fsv_failing_allocator::disarm().expect("the real reserved declaration block was reached");
+    assert_eq!(denied, 3 * core::mem::size_of::<EnumDeclaration>());
+    assert_eq!(
+        initialized, 0,
+        "reserving or failing capacity cannot claim any declaration writes"
+    );
+    assert_eq!(scalar.admission_count(), 0);
+    assert_eq!(
+        result,
+        Err(EqualityMaterializationFundingError::Materialization(
+            EqualityMaterializationError::Allocation {
+                locus: EqualityMaterializationLocus::EnumDeclaration { row: 0, case: None },
+                requested: denied,
+            }
+        ))
+    );
+}
+
 #[trace("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 #[test]
 fn funded_mint_keeps_the_original_decision_meter_and_stops_before_every_declined_event() {
