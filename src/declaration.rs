@@ -52,26 +52,30 @@
 //! compensation, since `Population<T>[N]` is reachable there directly as a bare
 //! parameter type.
 
-use alloc::borrow::ToOwned;
+use crate::native_funding::{FundedStop, FundingFailure, NativeFunding};
+
+use alloc::borrow::{Cow, ToOwned};
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use filament_exact::{
-    compare_shifted, power_of_ten_bits, sbits, sdigits, Charge, ChargePoint, CheckedInvariantCause,
-    ComparisonOperator, Decimal, DecimalOperation, DecimalType, IllTyped, IllTypedCause, Integer,
-    LimitKind, Meter, Outcome, Presence, Quantity, Rational, Refusal, UnitId,
+    compare_shifted, Charge, ChargePoint, CheckedInvariantCause, ComparisonOperator, Decimal,
+    DecimalOperation, DecimalType, IllTyped, IllTypedCause, Integer, LimitKind, Meter, Outcome,
+    Presence, Quantity, Rational, Refusal, UnitId,
 };
 use filament_exact::{
     from_admitted_slots, retain_composite, Deferred, FieldValue, Value, ValueType,
 };
 
-use crate::enumeration::{compare_enum, EnumMemberIndex};
-use crate::quantity::{
-    compare_quantity, convert_quantity, ConvertedValue, QuantityTarget, UnitScope, UnitTable,
-};
+use crate::enumeration::EnumMemberIndex;
+#[cfg(test)]
+use crate::quantity::convert_quantity;
+use crate::quantity::{ConvertedValue, QuantityTarget, UnitScope, UnitTable};
 use crate::stop::{outcome_from_stop, outcome_into_stop, Stop};
 use core::alloc::Layout;
 use core::fmt;
@@ -80,9 +84,7 @@ use filament_exact::EffectiveId;
 use filament_exact::EnumShape;
 use filament_exact::IdentityCopyError;
 use filament_exact::NodeKey;
-use filament_exact::{
-    compare_text, evaluate_decimal, Identifier, UnionMember, UnionValue, VariantId,
-};
+use filament_exact::{Identifier, UnionMember, UnionValue, VariantId};
 use ix_trace_rs::implements;
 
 use crate::supplied_membership::{
@@ -1078,22 +1080,131 @@ fn refuse<T>(component: Component, cause: ConstructionCause) -> Result<T, Constr
 /// repeated name. This module's own `TypeEnvironment::evaluate_record` uses
 /// it to match supplied `FieldExpression`s to declared fields the same way
 /// [`fill_slots`] matches supplied `FieldValue`s.
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 fn match_names<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>, T>(
     declared: D,
     supplied: Vec<(&str, T)>,
-) -> Result<BTreeMap<&str, T>, ConstructionRefusal> {
-    let mut by_name = BTreeMap::new();
-    for (name, entry) in supplied {
-        let component = || Component::Field(name.to_owned());
-        if !declared
-            .clone()
-            .into_iter()
-            .any(|field| field.as_ref().name == name)
-        {
-            return refuse(component(), ConstructionCause::UndeclaredField);
+) -> Result<OrderedIndex<&str, T>, ConstructionRefusal> {
+    let mut permit = |_| Ok::<_, core::convert::Infallible>(());
+    let funding = NativeFunding::legacy(&mut permit);
+    let mut fields = Vec::new();
+    for field in declared {
+        funding
+            .push(&mut fields, field)
+            .map_err(slot_storage_refusal)?;
+    }
+    match_names_with_funding(&fields, supplied, &funding).map_err(legacy_slot_refusal)
+}
+
+pub(crate) enum SlotFundingRefusal<E> {
+    Funding(FundingFailure<E>),
+    Invalid(ConstructionRefusal),
+}
+
+impl<E> From<FundingFailure<E>> for SlotFundingRefusal<E> {
+    #[implements("FR-106-AC-17")]
+    fn from(failure: FundingFailure<E>) -> Self {
+        Self::Funding(failure)
+    }
+}
+
+impl<E> From<SuppliedAdmissionError<InvalidMembershipCause>> for SlotFundingRefusal<E> {
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
+    fn from(failure: SuppliedAdmissionError<InvalidMembershipCause>) -> Self {
+        match failure {
+            SuppliedAdmissionError::Invalid { .. } => Self::Invalid(ConstructionRefusal {
+                component: Component::Value,
+                cause: ConstructionCause::TypeMismatch,
+            }),
+            SuppliedAdmissionError::Allocation { request, .. } => {
+                Self::Funding(StorageFailure::Allocation(request).into())
+            }
+            SuppliedAdmissionError::Capacity { request, .. } => {
+                Self::Funding(StorageFailure::Capacity(request).into())
+            }
+            SuppliedAdmissionError::Limit { .. }
+            | SuppliedAdmissionError::Cancelled { .. }
+            | SuppliedAdmissionError::UnsupportedHelper { .. } => {
+                // The closure's callback returns its own typed funding error;
+                // it never constructs a supplied-admission budget stop.
+                unreachable!("closure membership has no supplied-admission budget")
+            }
         }
-        if by_name.insert(name, entry).is_some() {
-            return refuse(component(), ConstructionCause::DuplicateField);
+    }
+}
+
+#[implements("FR-106-AC-16")]
+fn slot_storage_refusal(failure: FundingFailure<core::convert::Infallible>) -> ConstructionRefusal {
+    match failure {
+        FundingFailure::Caller(never) => match never {},
+        FundingFailure::Storage(failure) => ConstructionRefusal {
+            component: Component::Value,
+            cause: failure.into(),
+        },
+    }
+}
+
+#[implements("FR-106-AC-16")]
+fn legacy_slot_refusal(
+    failure: SlotFundingRefusal<core::convert::Infallible>,
+) -> ConstructionRefusal {
+    match failure {
+        SlotFundingRefusal::Funding(failure) => slot_storage_refusal(failure),
+        SlotFundingRefusal::Invalid(refusal) => refusal,
+    }
+}
+
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
+fn field_refusal<E>(
+    field: &str,
+    cause: ConstructionCause,
+    funding: &NativeFunding<'_, E>,
+) -> Result<SlotFundingRefusal<E>, FundingFailure<E>> {
+    funding.work(1)?;
+    Ok(SlotFundingRefusal::Invalid(ConstructionRefusal {
+        component: Component::Field(funding.text(field)?),
+        cause,
+    }))
+}
+
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
+fn match_names_with_funding<'n, F: AsRef<FieldDeclaration>, T, E>(
+    declared: &[F],
+    supplied: Vec<(&'n str, T)>,
+    funding: &NativeFunding<'_, E>,
+) -> Result<OrderedIndex<&'n str, T>, SlotFundingRefusal<E>> {
+    let mut by_name = OrderedIndex::default();
+    funding.work(1)?;
+    let mut supplied = supplied.into_iter();
+    loop {
+        funding.work(1)?;
+        let Some((name, entry)) = supplied.next() else {
+            break;
+        };
+        let mut known = false;
+        funding.work(1)?;
+        let mut declared = declared.iter();
+        loop {
+            funding.work(1)?;
+            let Some(field) = declared.next() else { break };
+            if funding.compare(field.as_ref().name.as_str(), name)?.is_eq() {
+                known = true;
+                break;
+            }
+        }
+        if !known {
+            return Err(field_refusal(
+                name,
+                ConstructionCause::UndeclaredField,
+                funding,
+            )?);
+        }
+        if funding.insert(&mut by_name, name, entry)?.is_some() {
+            return Err(field_refusal(
+                name,
+                ConstructionCause::DuplicateField,
+                funding,
+            )?);
         }
     }
     Ok(by_name)
@@ -1104,38 +1215,81 @@ fn match_names<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>, T>
 /// ([`TypeEnvironment::attributes`]), so an inherited field has a slot. A
 /// present value must be admitted by its field's type under `types`'
 /// conformance ([`TypeEnvironment::admits`]).
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 pub fn fill_slots<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>>(
     types: &TypeEnvironment,
     declared: D,
     supplied: Vec<(&str, FieldValue)>,
 ) -> Result<Box<[FieldValue]>, ConstructionRefusal> {
-    let mut by_name = match_names(declared.clone(), supplied)?;
-    let mut slots = Vec::with_capacity(declared.clone().into_iter().count());
+    let mut permit = |_| Ok::<_, core::convert::Infallible>(());
+    let funding = NativeFunding::legacy(&mut permit);
+    let mut fields = Vec::new();
     for field in declared {
+        funding
+            .push(&mut fields, field)
+            .map_err(slot_storage_refusal)?;
+    }
+    fill_slots_with_funding(types, &fields, supplied, &funding)
+        .map(Vec::into_boxed_slice)
+        .map_err(legacy_slot_refusal)
+}
+
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
+pub(crate) fn fill_slots_with_funding<F: AsRef<FieldDeclaration>, E>(
+    types: &TypeEnvironment,
+    declared: &[F],
+    supplied: Vec<(&str, FieldValue)>,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Vec<FieldValue>, SlotFundingRefusal<E>> {
+    let mut by_name = match_names_with_funding(declared, supplied, funding)?;
+    let mut slots = funding.vector(declared.len())?;
+    funding.work(1)?;
+    let mut declared = declared.iter();
+    loop {
+        funding.work(1)?;
+        let Some(field) = declared.next() else { break };
         let field = field.as_ref();
-        let component = || Component::Field(field.name.clone());
         let slot = by_name
-            .remove(field.name.as_str())
+            .remove_with_comparison(
+                &field.name.as_str(),
+                &mut |amount| funding.work(amount),
+                &mut |left, right| funding.compare(left, right),
+            )?
             .unwrap_or(FieldValue::Absent);
         match (&slot, field.presence) {
             (FieldValue::Absent, Presence::Required) => {
-                return refuse(component(), ConstructionCause::MissingField)
+                return Err(field_refusal(
+                    &field.name,
+                    ConstructionCause::MissingField,
+                    funding,
+                )?)
             }
             (FieldValue::Null, Presence::Required) => {
-                return refuse(component(), ConstructionCause::NullForRequiredField)
+                return Err(field_refusal(
+                    &field.name,
+                    ConstructionCause::NullForRequiredField,
+                    funding,
+                )?)
             }
             (FieldValue::Present(value), _) => {
-                match types.admits_checked(&field.value_type, value) {
-                    Ok(true) => {}
-                    Ok(false) => return refuse(component(), ConstructionCause::TypeMismatch),
-                    Err(failure) => return refuse(component(), failure.into()),
+                match types.admits_for_closure(&field.value_type, value, funding) {
+                    Ok(()) => {}
+                    Err(SlotFundingRefusal::Invalid(refusal)) => {
+                        return Err(field_refusal(&field.name, refusal.cause, funding)?);
+                    }
+                    Err(SlotFundingRefusal::Funding(FundingFailure::Storage(failure)))
+                        if funding.attribute_storage_refusals() =>
+                    {
+                        return Err(field_refusal(&field.name, failure.into(), funding)?);
+                    }
+                    Err(failure) => return Err(failure),
                 }
             }
             (FieldValue::Absent | FieldValue::Null, _) => {}
         }
-        slots.push(slot);
+        funding.push(&mut slots, slot)?;
     }
-    Ok(slots.into_boxed_slice())
+    Ok(slots)
 }
 
 /// Build a composite value of `declaration` from already name-checked
@@ -1729,9 +1883,52 @@ pub struct AttributeIter<'a> {
 impl<'a> Iterator for AttributeIter<'a> {
     type Item = EffectiveAttribute<'a>;
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn next(&mut self) -> Option<Self::Item> {
-        self.slots
-            .find_map(|index| self.environment.attribute_view(*index))
+        match self.next_with_work(&mut || Ok::<_, core::convert::Infallible>(())) {
+            Ok(attribute) => attribute,
+            Err(never) => match never {},
+        }
+    }
+}
+
+impl<'a> AttributeIter<'a> {
+    #[implements("FR-106-AC-17")]
+    pub(crate) fn next_with_work<E>(
+        &mut self,
+        before: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<EffectiveAttribute<'a>>, E> {
+        self.next_with_comparison(before, &mut |left, right| Ok(left.cmp(right)))
+    }
+
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
+    fn next_with_comparison<E>(
+        &mut self,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&EffectiveId, &EffectiveId) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Option<EffectiveAttribute<'a>>, E> {
+        loop {
+            before()?;
+            let Some(index) = self.slots.next() else {
+                return Ok(None);
+            };
+            if let Some(attribute) = self
+                .environment
+                .attribute_view_with_comparison(*index, before, compare)?
+            {
+                return Ok(Some(attribute));
+            }
+        }
+    }
+
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
+    pub(crate) fn next_with_funding<E>(
+        &mut self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Option<EffectiveAttribute<'a>>, FundingFailure<E>> {
+        self.next_with_comparison(&mut || funding.work(1), &mut |left, right| {
+            funding.compare(left, right)
+        })
     }
 }
 
@@ -2126,6 +2323,20 @@ pub(crate) trait ReservationPolicy {
         }
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
+    fn check_reservation(
+        &self,
+        request: StorageRequest,
+        _bytes: usize,
+        _moved: usize,
+    ) -> Result<(), StorageFailure> {
+        self.check_request(request)
+    }
+
+    fn initialize(&self, _bytes: usize) -> Result<(), StorageFailure> {
+        Ok(())
+    }
+
     fn phase(&self, _phase: StoragePhase) {}
 }
 
@@ -2191,27 +2402,47 @@ impl From<StorageFailure> for EnvironmentFailure {
     }
 }
 
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
 pub(crate) fn reserve_elements<T, R: ReservationPolicy>(
     values: &mut Vec<T>,
     additional: usize,
     policy: &R,
 ) -> Result<(), StorageFailure> {
     let request = StorageRequest::new(additional, StorageUnit::AdditionalElements);
-    let required = values
-        .len()
-        .checked_add(additional)
-        .ok_or(StorageFailure::Capacity(request))?;
-    let layout = Layout::array::<T>(required).map_err(|_| StorageFailure::Capacity(request))?;
-    if layout.size() > isize::MAX as usize {
-        return Err(StorageFailure::Capacity(request));
-    }
-    if required <= values.capacity() {
+    let Some((additional, bytes)) =
+        native_growth::<T>(values.len(), values.capacity(), additional, request)?
+    else {
         return Ok(());
-    }
-    policy.check_request(request)?;
+    };
+    policy.check_reservation(request, bytes, values.len())?;
     values
         .try_reserve_exact(additional)
         .map_err(|_| StorageFailure::Allocation(request))
+}
+
+#[implements("FR-106-AC-17", "FR-137-AC-4", "FR-137-AC-6")]
+pub(crate) fn native_growth<T>(
+    length: usize,
+    capacity: usize,
+    additional: usize,
+    request: StorageRequest,
+) -> Result<Option<(usize, usize)>, StorageFailure> {
+    let required = length
+        .checked_add(additional)
+        .ok_or(StorageFailure::Capacity(request))?;
+    Layout::array::<T>(required).map_err(|_| StorageFailure::Capacity(request))?;
+    if required <= capacity {
+        return Ok(None);
+    }
+    let preferred = capacity.checked_mul(2).unwrap_or(required).max(required);
+    let target = match Layout::array::<T>(preferred) {
+        Ok(_) => preferred,
+        Err(_) => required,
+    };
+    let bytes = Layout::array::<T>(target)
+        .map_err(|_| StorageFailure::Capacity(request))?
+        .size();
+    Ok(Some((target - length, bytes)))
 }
 
 fn try_push<T, R: ReservationPolicy>(
@@ -2314,9 +2545,50 @@ fn try_clone_field_ref<R: ReservationPolicy>(value: &FieldRef, policy: &R) -> Ad
 
 /// Ordered index whose growth is reserved before it changes. It has the
 /// same ascending iteration and binary-search lookup as the old tree index.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct OrderedIndex<K, V> {
     entries: Vec<(K, V)>,
+}
+
+impl<K: PartialEq, V: PartialEq> PartialEq for OrderedIndex<K, V> {
+    #[implements("FR-137-AC-6")]
+    fn eq(&self, other: &Self) -> bool {
+        match self.same_with_comparison(
+            other,
+            &mut || Ok::<_, core::convert::Infallible>(()),
+            &mut |a, b| Ok(a == b),
+            &mut |a, b| Ok(a == b),
+        ) {
+            Ok(same) => same,
+            Err(never) => match never {},
+        }
+    }
+}
+impl<K: Eq, V: Eq> Eq for OrderedIndex<K, V> {}
+
+impl<K, V> OrderedIndex<K, V> {
+    #[implements("FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-6")]
+    pub(crate) fn same_with_comparison<E>(
+        &self,
+        other: &Self,
+        before: &mut impl FnMut() -> Result<(), E>,
+        same_key: &mut impl FnMut(&K, &K) -> Result<bool, E>,
+        same_value: &mut impl FnMut(&V, &V) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        before()?;
+        if self.entries.len() != other.entries.len() {
+            return Ok(false);
+        }
+        for index in 0..self.entries.len() {
+            before()?;
+            let ((left_key, left_value), (right_key, right_value)) =
+                (&self.entries[index], &other.entries[index]);
+            if !same_key(left_key, right_key)? || !same_value(left_value, right_value)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl<K, V> Default for OrderedIndex<K, V> {
@@ -2336,20 +2608,32 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         }
     }
 
-    fn get_with_work<Error>(
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
+    pub(crate) fn get_with_work<Error>(
         &self,
         key: &K,
         before_comparison: &mut impl FnMut() -> Result<(), Error>,
     ) -> Result<Option<&V>, Error> {
-        let Some(at) = binary_search_with_work(
-            self.entries.len(),
-            |index| self.entries[index].0.cmp(key),
-            before_comparison,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(self.entries.get(at).map(|(_, value)| value))
+        self.get_with_comparison(key, before_comparison, &mut |left, right| {
+            Ok(left.cmp(right))
+        })
+    }
+
+    #[implements("FR-106-AC-17")]
+    pub(crate) fn get_with_comparison<E>(
+        &self,
+        key: &K,
+        before_comparison: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Option<&V>, E> {
+        let at = ordered_position(self.entries.len(), |index| {
+            before_comparison()?;
+            compare(&self.entries[index].0, key)
+        })?;
+        Ok(at
+            .ok()
+            .and_then(|at| self.entries.get(at))
+            .map(|(_, value)| value))
     }
 
     fn get_mut(&mut self, key: &K) -> Option<&mut V> {
@@ -2364,11 +2648,41 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.get(key).is_some()
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn remove(&mut self, key: &K) -> Option<V> {
-        self.entries
-            .binary_search_by(|(item, _)| item.cmp(key))
-            .ok()
-            .map(|at| self.entries.remove(at).1)
+        match self.remove_with_work(key, &mut |_| Ok::<_, core::convert::Infallible>(())) {
+            Ok(value) => value,
+            Err(never) => match never {},
+        }
+    }
+
+    #[implements("FR-106-AC-17")]
+    pub(crate) fn remove_with_work<E>(
+        &mut self,
+        key: &K,
+        before_work: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Option<V>, E> {
+        self.remove_with_comparison(key, before_work, &mut |left, right| Ok(left.cmp(right)))
+    }
+
+    #[implements("FR-106-AC-17")]
+    pub(crate) fn remove_with_comparison<E>(
+        &mut self,
+        key: &K,
+        before_work: &mut impl FnMut(usize) -> Result<(), E>,
+        compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Option<V>, E> {
+        let at = ordered_position(self.entries.len(), |index| {
+            before_work(1)?;
+            compare(&self.entries[index].0, key)
+        })?;
+        match at {
+            Ok(at) => {
+                before_work(self.entries.len() - at)?;
+                Ok(Some(self.entries.remove(at).1))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
@@ -2379,12 +2693,90 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.entries.get(position).map(|(_, value)| value)
     }
 
-    fn keys(&self) -> impl Iterator<Item = &K> {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
         self.entries.iter().map(|(key, _)| key)
+    }
+
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
+    pub(crate) fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&K, &V)> + ExactSizeIterator + core::iter::FusedIterator + Clone
+    {
+        self.entries.iter().map(|(key, value)| (key, value))
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[implements("FR-137-AC-6")]
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.insert_ordinary(key, value, ExistingEntry::Replace)
+    }
+
+    #[implements("FR-137-AC-6")]
+    pub(crate) fn insert_if_absent(&mut self, key: K, value: V) {
+        self.insert_ordinary(key, value, ExistingEntry::Keep);
+    }
+
+    #[implements("FR-137-AC-6")]
+    fn insert_ordinary(&mut self, key: K, value: V, occupied: ExistingEntry) -> Option<V> {
+        crate::native_funding::permitting(|funding| {
+            self.insert_with_policy(
+                key,
+                value,
+                &mut |amount| funding.work(amount),
+                &mut |left, right| Ok(left.cmp(right)),
+                |entries| funding.reserve(entries, 1),
+                occupied,
+            )
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+    pub(crate) fn try_copy_with<E>(
+        &self,
+        before_visit: &mut impl FnMut() -> Result<(), E>,
+        copy: &mut impl FnMut(&K, &V) -> Result<(K, V), E>,
+        storage: (
+            impl FnOnce(&mut Vec<(K, V)>, usize) -> Result<(), E>,
+            &mut impl FnMut(usize) -> Result<(), E>,
+        ),
+    ) -> Result<Self, E> {
+        let (reserve, before_initialize) = storage;
+        before_visit()?;
+        let mut entries = Vec::new();
+        reserve(&mut entries, self.entries.len())?;
+        let mut source = self.entries.iter();
+        loop {
+            before_visit()?;
+            let Some((key, value)) = source.next() else {
+                break;
+            };
+            let entry = copy(key, value)?;
+            before_initialize(core::mem::size_of::<(K, V)>())?;
+            entries.push(entry);
+        }
+        Ok(Self { entries })
+    }
+
+    #[implements("FR-137-AC-6")]
+    pub(crate) fn debug_as_map(&self) -> impl fmt::Debug + '_
+    where
+        K: fmt::Debug,
+        V: fmt::Debug,
+    {
+        struct Map<'a, K, V>(&'a OrderedIndex<K, V>);
+        impl<K: Ord + fmt::Debug, V: fmt::Debug> fmt::Debug for Map<'_, K, V> {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.debug_map().entries(self.0.iter()).finish()
+            }
+        }
+        Map(self)
     }
 
     pub(crate) fn try_insert<R: ReservationPolicy>(
@@ -2396,53 +2788,232 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         self.insert_with(key, value, |entries| reserve_elements(entries, 1, reserve))
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn insert_with<E>(
         &mut self,
         key: K,
         value: V,
         reserve: impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
     ) -> Result<Option<V>, E> {
-        if self.entries.last().is_none_or(|(last, _)| last < &key) {
+        self.insert_with_work(key, value, &mut |_| Ok(()), reserve)
+    }
+
+    #[implements("FR-106-AC-17")]
+    pub(crate) fn insert_with_work<E>(
+        &mut self,
+        key: K,
+        value: V,
+        before_work: &mut impl FnMut(usize) -> Result<(), E>,
+        reserve: impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
+    ) -> Result<Option<V>, E> {
+        self.insert_with_comparison(
+            key,
+            value,
+            before_work,
+            &mut |left, right| Ok(left.cmp(right)),
+            reserve,
+        )
+    }
+
+    #[implements("FR-106-AC-17")]
+    pub(crate) fn insert_with_comparison<E>(
+        &mut self,
+        key: K,
+        value: V,
+        before_work: &mut impl FnMut(usize) -> Result<(), E>,
+        compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
+        reserve: impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
+    ) -> Result<Option<V>, E> {
+        self.insert_with_policy(
+            key,
+            value,
+            before_work,
+            compare,
+            reserve,
+            ExistingEntry::Replace,
+        )
+    }
+
+    #[implements("FR-137-AC-6")]
+    fn insert_with_policy<E>(
+        &mut self,
+        key: K,
+        value: V,
+        before_work: &mut impl FnMut(usize) -> Result<(), E>,
+        compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
+        reserve: impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
+        occupied: ExistingEntry,
+    ) -> Result<Option<V>, E> {
+        self.insert_controlled(
+            key,
+            value,
+            before_work,
+            compare,
+            (reserve, &mut |_| Ok(())),
+            occupied,
+        )
+    }
+
+    #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+    pub(crate) fn insert_controlled<E>(
+        &mut self,
+        key: K,
+        value: V,
+        before_work: &mut impl FnMut(usize) -> Result<(), E>,
+        compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
+        storage: (
+            impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
+            &mut impl FnMut(usize) -> Result<(), E>,
+        ),
+        occupied: ExistingEntry,
+    ) -> Result<Option<V>, E> {
+        self.insert_candidate(
+            (key, value),
+            before_work,
+            &mut |left, candidate| compare(left, &candidate.0),
+            storage,
+            |entry| Ok(entry),
+            occupied,
+        )
+    }
+
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
+    pub(crate) fn insert_candidate<C, E>(
+        &mut self,
+        candidate: C,
+        before_work: &mut impl FnMut(usize) -> Result<(), E>,
+        compare: &mut impl FnMut(&K, &C) -> Result<core::cmp::Ordering, E>,
+        storage: (
+            impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
+            &mut impl FnMut(usize) -> Result<(), E>,
+        ),
+        build: impl FnOnce(C) -> Result<(K, V), E>,
+        occupied: ExistingEntry,
+    ) -> Result<Option<V>, E> {
+        let (reserve, before_initialize) = storage;
+        let append = match self.entries.last() {
+            None => true,
+            Some((last, _)) => {
+                before_work(1)?;
+                compare(last, &candidate)?.is_lt()
+            }
+        };
+        if append {
+            let entry = build(candidate)?;
+            before_initialize(core::mem::size_of::<(K, V)>())?;
             reserve(&mut self.entries)?;
-            self.entries.push((key, value));
+            self.entries.push(entry);
             return Ok(None);
         }
-        match self.entries.binary_search_by(|(item, _)| item.cmp(&key)) {
-            Ok(at) => Ok(Some(core::mem::replace(&mut self.entries[at].1, value))),
-            Err(at) => {
-                reserve(&mut self.entries)?;
-                self.entries.insert(at, (key, value));
-                Ok(None)
+        let position = ordered_position(self.entries.len(), |index| {
+            before_work(1)?;
+            compare(&self.entries[index].0, &candidate)
+        })?;
+        let start = match position {
+            Ok(at) => {
+                if matches!(occupied, ExistingEntry::Replace) {
+                    before_work(1)?;
+                }
+                let (_, value) = build(candidate)?;
+                return Ok(match occupied {
+                    ExistingEntry::Replace => {
+                        Some(core::mem::replace(&mut self.entries[at].1, value))
+                    }
+                    ExistingEntry::Keep => None,
+                });
             }
-        }
+            Err(at) => at,
+        };
+        let entry = build(candidate)?;
+        before_initialize(core::mem::size_of::<(K, V)>())?;
+        reserve(&mut self.entries)?;
+        before_work(self.entries.len() - start)?;
+        self.entries.insert(start, entry);
+        Ok(None)
     }
 }
 
 /// Search the same ascending, unique keys used by `OrderedIndex`, requesting
 /// caller work immediately before each comparison.
+#[implements("FR-106-AC-17", "FR-113-AC-16", "FR-113-AC-17")]
 fn binary_search_with_work<Error>(
     len: usize,
     mut compare: impl FnMut(usize) -> core::cmp::Ordering,
     before_comparison: &mut impl FnMut() -> Result<(), Error>,
 ) -> Result<Option<usize>, Error> {
+    ordered_position(len, |index| {
+        before_comparison()?;
+        Ok(compare(index))
+    })
+    .map(Result::ok)
+}
+
+// Both lookup and insertion use this one native index search. The original
+// comparison owner can decline inside a variable-sized key before returning
+// its ordering, without a second lookup or an owned key wrapper.
+#[implements("FR-106-AC-17")]
+fn ordered_position<E>(
+    len: usize,
+    mut compare: impl FnMut(usize) -> Result<core::cmp::Ordering, E>,
+) -> Result<Result<usize, usize>, E> {
     let mut start = 0;
     let mut end = len;
     while start < end {
         let middle = start + (end - start) / 2;
-        before_comparison()?;
-        match compare(middle) {
+        match compare(middle)? {
             core::cmp::Ordering::Less => start = middle + 1,
             core::cmp::Ordering::Greater => end = middle,
-            core::cmp::Ordering::Equal => return Ok(Some(middle)),
+            core::cmp::Ordering::Equal => return Ok(Ok(middle)),
         }
     }
-    Ok(None)
+    Ok(Err(start))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExistingEntry {
+    Replace,
+    Keep,
+}
+
+impl<K: Ord, V> FromIterator<(K, V)> for OrderedIndex<K, V> {
+    #[implements("FR-137-AC-6")]
+    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+        let mut index = Self::default();
+        for (key, value) in iter {
+            index.insert(key, value);
+        }
+        index
+    }
+}
+
+impl<K: Ord, V, const N: usize> From<[(K, V); N]> for OrderedIndex<K, V> {
+    #[implements("FR-137-AC-6")]
+    fn from(entries: [(K, V); N]) -> Self {
+        entries.into_iter().collect()
+    }
+}
+
+impl<K, V> IntoIterator for OrderedIndex<K, V> {
+    type Item = (K, V);
+    type IntoIter = alloc::vec::IntoIter<(K, V)>;
+    #[implements("FR-137-AC-6")]
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<K: core::hash::Hash, V: core::hash::Hash> core::hash::Hash for OrderedIndex<K, V> {
+    #[implements("FR-137-AC-6")]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.entries.hash(state);
+    }
 }
 
 impl<'a, K: Ord, V> IntoIterator for &'a OrderedIndex<K, V> {
     type Item = (&'a K, &'a V);
     type IntoIter = core::iter::Map<core::slice::Iter<'a, (K, V)>, fn(&(K, V)) -> (&K, &V)>;
 
+    #[implements("FR-137-AC-6")]
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter().map(|(key, value)| (key, value))
     }
@@ -2759,8 +3330,16 @@ impl TypeEnvironment {
         cancel: Option<&filament_exact::Cancel>,
         reserve: &R,
     ) -> Admission<Self> {
-        Self::prepare(composites, object_types, limits, cancel, None, reserve, true)?
-            .complete_with_reservations(reserve)
+        Self::prepare(
+            composites,
+            object_types,
+            limits,
+            cancel,
+            None,
+            reserve,
+            true,
+        )?
+        .complete_with_reservations(reserve)
     }
 
     fn prepare<'a, R: ReservationPolicy>(
@@ -2968,11 +3547,121 @@ impl TypeEnvironment {
     /// appears once; a field a more derived attribute of the set stands for
     /// is left out, and that attribute keeps its own place. `None` for a key
     /// that is no admitted object type.
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     pub fn attributes(&self, object_type: EffectiveId) -> Option<AttributeSet<'_>> {
-        self.effective.get(&object_type).map(|slots| AttributeSet {
-            environment: self,
-            slots,
+        match self
+            .attributes_with_work(&object_type, &mut || Ok::<_, core::convert::Infallible>(()))
+        {
+            Ok(attributes) => attributes,
+            Err(never) => match never {},
+        }
+    }
+
+    #[implements("FR-106-AC-17")]
+    pub(crate) fn attributes_with_work<E>(
+        &self,
+        object_type: &EffectiveId,
+        before: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<AttributeSet<'_>>, E> {
+        self.attributes_with_comparison(object_type, before, &mut |left, right| Ok(left.cmp(right)))
+    }
+
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
+    fn attributes_with_comparison<E>(
+        &self,
+        object_type: &EffectiveId,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&EffectiveId, &EffectiveId) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Option<AttributeSet<'_>>, E> {
+        Ok(self
+            .effective
+            .get_with_comparison(object_type, before, compare)?
+            .map(|slots| AttributeSet {
+                environment: self,
+                slots,
+            }))
+    }
+
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
+    pub(crate) fn attributes_with_funding<E>(
+        &self,
+        object_type: &EffectiveId,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Option<AttributeSet<'_>>, FundingFailure<E>> {
+        funding.work(1)?;
+        self.attributes_with_comparison(object_type, &mut || funding.work(1), &mut |left, right| {
+            funding.compare(left, right)
         })
+    }
+
+    /// Borrow an admitted object's declaration after its native comparisons
+    /// are funded by the original caller. No identity is cloned.
+    /// # Errors
+    /// Returns the first caller or native storage failure unchanged.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    pub fn object_type_with_funding<E>(
+        &self,
+        key: &EffectiveId,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Option<&ObjectTypeDeclaration>, AdmissionWorkError<E>> {
+        NativeFunding::new(before)
+            .get(&self.object_types, key)
+            .map_err(FundingFailure::into_admission)
+    }
+
+    /// Borrow the original composite descriptor through caller-funded comparisons.
+    /// # Errors
+    /// Returns the first caller or native storage failure unchanged.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    pub fn composite_with_funding<E>(
+        &self,
+        key: &NodeKey,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Option<&CompositeDeclaration>, AdmissionWorkError<E>> {
+        let funding = NativeFunding::new(before);
+        funding.work(1).map_err(FundingFailure::into_admission)?;
+        self.composite_with_comparison(key, &mut || funding.work(1), &mut |a, b| {
+            funding.compare(a, b)
+        })
+        .map_err(FundingFailure::into_admission)
+    }
+
+    /// Check original borrowed identities using the shared native conformance owner.
+    /// # Errors
+    /// Returns the first caller or native storage failure unchanged.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    pub fn conforms_with_funding_ref<E>(
+        &self,
+        sub: &EffectiveId,
+        sup: &EffectiveId,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<bool, AdmissionWorkError<E>> {
+        let funding = NativeFunding::new(before);
+        self.conforms_ref_with_comparison(sub, sup, &mut || funding.work(1), &mut |a, b| {
+            funding.compare(a, b)
+        })
+        .map_err(FundingFailure::into_admission)
+    }
+
+    /// Compare retained type witnesses through the original union-handle join.
+    /// # Errors
+    /// Returns the first caller or native storage failure unchanged.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    pub fn same_type_with_funding<E>(
+        &self,
+        left: &ValueType,
+        right: &ValueType,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<bool, AdmissionWorkError<E>> {
+        let funding = NativeFunding::new(before);
+        self.same_type_with_comparison(
+            left,
+            right,
+            &mut || funding.work(1),
+            &mut |a, b| funding.compare(a, b),
+            &mut |a, b| funding.same_type(a, b),
+        )
+        .map_err(FundingFailure::into_admission)
     }
 
     /// The attribute `name` resolves to in the object type's effective set.
@@ -2986,18 +3675,30 @@ impl TypeEnvironment {
             .find(|attribute| attribute.field().name() == name)
     }
 
-    fn attribute_view(&self, index: usize) -> Option<EffectiveAttribute<'_>> {
-        let slot = self.attribute_slots.get(index)?;
-        let field = self
-            .object_types
-            .get(&slot.owner)?
-            .attributes
-            .get(slot.field_index)?;
-        Some(EffectiveAttribute {
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
+    fn attribute_view_with_comparison<E>(
+        &self,
+        index: usize,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&EffectiveId, &EffectiveId) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Option<EffectiveAttribute<'_>>, E> {
+        let Some(slot) = self.attribute_slots.get(index) else {
+            return Ok(None);
+        };
+        let Some(declaration) =
+            self.object_types
+                .get_with_comparison(&slot.owner, before, compare)?
+        else {
+            return Ok(None);
+        };
+        let Some(field) = declaration.attributes.get(slot.field_index) else {
+            return Ok(None);
+        };
+        Ok(Some(EffectiveAttribute {
             environment: self,
             slot,
             field,
-        })
+        }))
     }
 
     fn field_position(&self, target: &FieldRef) -> Option<usize> {
@@ -3062,11 +3763,21 @@ impl TypeEnvironment {
         key: &NodeKey,
         before_comparison: &mut impl FnMut() -> Result<(), Error>,
     ) -> Result<Option<&CompositeDeclaration>, Error> {
+        self.composite_with_comparison(key, before_comparison, &mut |a, b| Ok(a.cmp(b)))
+    }
+
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    fn composite_with_comparison<E>(
+        &self,
+        key: &NodeKey,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&NodeKey, &NodeKey) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Option<&CompositeDeclaration>, E> {
         let handle = self
             .union_handles
-            .get_with_work(key, before_comparison)?
+            .get_with_comparison(key, before, compare)?
             .unwrap_or(key);
-        self.composites.get_with_work(handle, before_comparison)
+        self.composites.get_with_comparison(handle, before, compare)
     }
 
     /// Every admitted record and tuple declaration in key order.
@@ -3145,18 +3856,32 @@ impl TypeEnvironment {
         }
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn conforms_ref_with_work<Error>(
         &self,
         sub: &EffectiveId,
         sup: &EffectiveId,
         before_comparison: &mut impl FnMut() -> Result<(), Error>,
     ) -> Result<bool, Error> {
-        before_comparison()?;
-        if sub == sup {
+        self.conforms_ref_with_comparison(sub, sup, before_comparison, &mut |left, right| {
+            Ok(left.cmp(right))
+        })
+    }
+
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    fn conforms_ref_with_comparison<E>(
+        &self,
+        sub: &EffectiveId,
+        sup: &EffectiveId,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&EffectiveId, &EffectiveId) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<bool, E> {
+        before()?;
+        if compare(sub, sup)?.is_eq() {
             return Ok(true);
         }
         self.ancestry
-            .is_ancestor_with_work(sub, sup, before_comparison)
+            .is_ancestor_with_comparison(sub, sup, before, compare)
     }
 
     /// Whether composite declaration `sub` conforms to `sup`: reflexive, or
@@ -3167,25 +3892,74 @@ impl TypeEnvironment {
         self.composite_conforms_ref(&sub, &sup)
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn composite_conforms_ref(&self, sub: &NodeKey, sup: &NodeKey) -> bool {
+        match self.composite_conforms_ref_with_work(sub, sup, &mut || {
+            Ok::<_, core::convert::Infallible>(())
+        }) {
+            Ok(conforms) => conforms,
+            Err(never) => match never {},
+        }
+    }
+
+    #[implements("FR-106-AC-17")]
+    fn composite_conforms_ref_with_work<E>(
+        &self,
+        sub: &NodeKey,
+        sup: &NodeKey,
+        before: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        self.composite_conforms_ref_with_comparison(sub, sup, before, &mut |left, right| {
+            Ok(left.cmp(right))
+        })
+    }
+
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    fn composite_conforms_ref_with_comparison<E>(
+        &self,
+        sub: &NodeKey,
+        sup: &NodeKey,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&NodeKey, &NodeKey) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<bool, E> {
         // A union takes no part in composite generalization: no Record or Tuple
         // carrier conforms to a union type, by either its handle or its final key.
-        let sub_handle = self.union_handles.get(sub).unwrap_or(sub);
-        let sup_handle = self.union_handles.get(sup).unwrap_or(sup);
+        let sub_handle = self
+            .union_handles
+            .get_with_comparison(sub, before, compare)?
+            .unwrap_or(sub);
+        let sup_handle = self
+            .union_handles
+            .get_with_comparison(sup, before, compare)?
+            .unwrap_or(sup);
         if matches!(
-            self.composites.get(sub_handle).map(|d| &d.shape),
+            self.composites
+                .get_with_comparison(sub_handle, before, compare)?
+                .map(|d| &d.shape),
             Some(CompositeShape::Union(_))
         ) || matches!(
-            self.composites.get(sup_handle).map(|d| &d.shape),
+            self.composites
+                .get_with_comparison(sup_handle, before, compare)?
+                .map(|d| &d.shape),
             Some(CompositeShape::Union(_))
         ) {
-            return false;
+            return Ok(false);
         }
-        sub == sup
-            || self
-                .composite_ancestry
-                .get(sub)
-                .is_some_and(|ancestors| ancestors.binary_search(sup).is_ok())
+        before()?;
+        if compare(sub, sup)?.is_eq() {
+            return Ok(true);
+        }
+        let Some(ancestors) = self
+            .composite_ancestry
+            .get_with_comparison(sub, before, compare)?
+        else {
+            return Ok(false);
+        };
+        Ok(ordered_position(ancestors.len(), |index| {
+            before()?;
+            compare(&ancestors[index], sup)
+        })?
+        .is_ok())
     }
 
     /// The settled canonical key explicitly attached to this internal union handle.
@@ -3309,9 +4083,43 @@ impl TypeEnvironment {
     /// Compare resolved types using the explicit sealed union handle/key join.
     /// Option, collection and map nesting is iterative; Record/Tuple identity
     /// is unchanged.
+    #[implements("FR-106-AC-17")]
     pub fn same_type(&self, left: &ValueType, right: &ValueType) -> bool {
+        match self.same_type_with_work(left, right, &mut || Ok::<_, core::convert::Infallible>(()))
+        {
+            Ok(equal) => equal,
+            Err(never) => match never {},
+        }
+    }
+
+    #[implements("FR-106-AC-17")]
+    fn same_type_with_work<E>(
+        &self,
+        left: &ValueType,
+        right: &ValueType,
+        before: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        self.same_type_with_comparison(
+            left,
+            right,
+            before,
+            &mut |a, b| Ok(a.cmp(b)),
+            &mut |a, b| Ok(a == b),
+        )
+    }
+
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    fn same_type_with_comparison<E>(
+        &self,
+        left: &ValueType,
+        right: &ValueType,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&NodeKey, &NodeKey) -> Result<core::cmp::Ordering, E>,
+        same_leaf: &mut impl FnMut(&ValueType, &ValueType) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         let (mut left, mut right) = (left, right);
         loop {
+            before()?;
             match (left, right) {
                 (ValueType::Option(a), ValueType::Option(b)) => {
                     left = a;
@@ -3319,29 +4127,56 @@ impl TypeEnvironment {
                 }
                 (ValueType::Collection(a), ValueType::Collection(b)) => {
                     if a.kind() != b.kind() || a.bound() != b.bound() {
-                        return false;
+                        return Ok(false);
                     }
                     left = a.element();
                     right = b.element();
                 }
                 (ValueType::Map(a), ValueType::Map(b)) => {
-                    if a.bound() != b.bound() || !self.same_type(a.key(), b.key()) {
-                        return false;
+                    if a.bound() != b.bound()
+                        || !self.same_type_with_comparison(
+                            a.key(),
+                            b.key(),
+                            before,
+                            compare,
+                            same_leaf,
+                        )?
+                    {
+                        return Ok(false);
                     }
                     left = a.values();
                     right = b.values();
                 }
                 (ValueType::Composite(a), ValueType::Composite(b)) => {
-                    return self.union_handles.get(a).unwrap_or(a)
-                        == self.union_handles.get(b).unwrap_or(b);
+                    return self.same_composite_with_comparison(a, b, before, compare);
                 }
                 // QExact FR-387 identity: unit and both bounds.
-                (ValueType::BoundedQuantity(a), ValueType::BoundedQuantity(b)) => {
-                    return a == b;
+                (ValueType::BoundedQuantity(_), ValueType::BoundedQuantity(_)) => {
+                    return same_leaf(left, right);
                 }
-                _ => return left == right,
+                _ => return same_leaf(left, right),
             }
         }
+    }
+
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    fn same_composite_with_comparison<E>(
+        &self,
+        left: &NodeKey,
+        right: &NodeKey,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&NodeKey, &NodeKey) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<bool, E> {
+        let left = self
+            .union_handles
+            .get_with_comparison(left, before, compare)?
+            .unwrap_or(left);
+        let right = self
+            .union_handles
+            .get_with_comparison(right, before, compare)?
+            .unwrap_or(right);
+        before()?;
+        Ok(compare(left, right)?.is_eq())
     }
 
     /// Resolve union handles in a runtime type through verified final-key joins,
@@ -3447,6 +4282,54 @@ impl TypeEnvironment {
         value_type: &ValueType,
         before_work: &mut impl FnMut() -> Result<(), Error>,
     ) -> Result<bool, Error> {
+        let before = core::cell::RefCell::new(before_work);
+        Self::runtime_type_is_representable_with(
+            value_type,
+            &mut || (*before.borrow_mut())(),
+            &mut |key| {
+                self.resolve_runtime_composite_with_work(key, &mut || (*before.borrow_mut())())
+                    .map(|resolved| resolved.is_some())
+            },
+        )
+    }
+
+    /// Query the same wrapper/union resolution without materializing a type,
+    /// admitting variable identity comparisons through their actual owner.
+    /// # Errors
+    /// Returns the first original caller or native storage failure unchanged.
+    #[implements("FR-113-AC-18", "FR-137-AC-5", "FR-137-AC-6")]
+    pub fn runtime_type_is_representable_with_funding<E>(
+        &self,
+        value_type: &ValueType,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<bool, AdmissionWorkError<E>> {
+        let funding = NativeFunding::new(before);
+        funding.work(1).map_err(FundingFailure::into_admission)?;
+        Self::runtime_type_is_representable_with(value_type, &mut || funding.work(1), &mut |key| {
+            let Some(declaration) = self.composite_with_comparison(
+                key,
+                &mut || funding.work(1),
+                &mut |left, right| funding.compare(left, right),
+            )?
+            else {
+                return Ok(false);
+            };
+            match declaration.shape() {
+                CompositeShape::Union(_) => funding
+                    .get(&self.union_keys, declaration.key_ref())
+                    .map(|key| key.is_some()),
+                CompositeShape::Record(_) | CompositeShape::Tuple(_) => Ok(true),
+            }
+        })
+        .map_err(FundingFailure::into_admission)
+    }
+
+    #[implements("FR-113-AC-18", "FR-137-AC-5", "FR-137-AC-6")]
+    fn runtime_type_is_representable_with<E>(
+        value_type: &ValueType,
+        before_work: &mut impl FnMut() -> Result<(), E>,
+        resolve_composite: &mut impl FnMut(&NodeKey) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         let mut link = value_type;
         loop {
             match link {
@@ -3463,9 +4346,7 @@ impl TypeEnvironment {
                     link = map.values();
                 }
                 ValueType::Composite(key) => {
-                    return self
-                        .resolve_runtime_composite_with_work(key, before_work)
-                        .map(|resolved| resolved.is_some());
+                    return resolve_composite(key);
                 }
                 ValueType::Boolean
                 | ValueType::Integer
@@ -3517,25 +4398,80 @@ impl TypeEnvironment {
         self.union_member_ref(&declaration, &variant)
     }
 
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
     fn union_member_ref(
         &self,
         declaration: &NodeKey,
         variant: &VariantId,
     ) -> Option<(usize, &UnionMemberDeclaration)> {
-        let handle = self.union_handles.get(declaration).unwrap_or(declaration);
-        self.union_keys.get(handle)?;
-        let position = self
-            .union_members
-            .entries
-            .binary_search_by(|((key, member), _)| {
-                key.cmp(handle).then_with(|| member.cmp(variant))
-            })
-            .ok()?;
-        let position = self.union_members.entries.get(position)?.1;
-        let CompositeShape::Union(members) = &self.composites.get(handle)?.shape else {
-            return None;
+        match self.union_member_ref_with_work(declaration, variant, &mut || {
+            Ok::<_, core::convert::Infallible>(())
+        }) {
+            Ok(member) => member,
+            Err(never) => match never {},
+        }
+    }
+
+    #[implements("FR-106-AC-17")]
+    fn union_member_ref_with_work<E>(
+        &self,
+        declaration: &NodeKey,
+        variant: &VariantId,
+        before: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<(usize, &UnionMemberDeclaration)>, E> {
+        self.union_member_ref_with_comparison(
+            declaration,
+            variant,
+            before,
+            &mut |left, right| Ok(left.cmp(right)),
+            &mut |left, right| Ok(left.cmp(right)),
+        )
+    }
+
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    fn union_member_ref_with_comparison<E>(
+        &self,
+        declaration: &NodeKey,
+        variant: &VariantId,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare_node: &mut impl FnMut(&NodeKey, &NodeKey) -> Result<core::cmp::Ordering, E>,
+        compare_variant: &mut impl FnMut(&VariantId, &VariantId) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Option<(usize, &UnionMemberDeclaration)>, E> {
+        let handle = self
+            .union_handles
+            .get_with_comparison(declaration, before, compare_node)?
+            .unwrap_or(declaration);
+        if self
+            .union_keys
+            .get_with_comparison(handle, before, compare_node)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let position = ordered_position(self.union_members.entries.len(), |index| {
+            before()?;
+            let ((key, member), _) = &self.union_members.entries[index];
+            let order = compare_node(key, handle)?;
+            if order.is_eq() {
+                compare_variant(member, variant)
+            } else {
+                Ok(order)
+            }
+        })?;
+        let Ok(position) = position else {
+            return Ok(None);
         };
-        Some((position, members.get(position)?))
+        let position = self.union_members.entries[position].1;
+        let Some(declaration) =
+            self.composites
+                .get_with_comparison(handle, before, compare_node)?
+        else {
+            return Ok(None);
+        };
+        let CompositeShape::Union(members) = &declaration.shape else {
+            return Ok(None);
+        };
+        Ok(members.get(position).map(|member| (position, member)))
     }
 
     /// Resolve an authored member name to its topology, before or after sealing.
@@ -3662,6 +4598,7 @@ impl TypeEnvironment {
                     budget.check_cancel(event, locus, cancel)?;
                     Err(SuppliedAdmissionError::UnsupportedHelper { family, locus })
                 }
+                membership::MembershipBoundary::NativeWork(_) => Ok(()),
             },
             reservation,
         )
@@ -3693,6 +4630,104 @@ impl TypeEnvironment {
         value: &Value,
     ) -> Result<bool, StorageFailure> {
         self.admits_checked_with(value_type, value, &GlobalReservations)
+    }
+
+    /// Check membership through the same native owner used by closure and
+    /// ordinary declaration admission, retaining original conformance policy.
+    /// # Errors
+    /// Returns the first caller or native storage failure; a semantic mismatch
+    /// is `Ok(false)` and never a manufactured resource refusal.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    pub fn admits_with_funding<E>(
+        &self,
+        expected: &ValueType,
+        value: &Value,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<bool, AdmissionWorkError<E>> {
+        self.admits_native(expected, value, &NativeFunding::new(before))
+            .map_err(FundingFailure::into_admission)
+    }
+
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    fn admits_native<E>(
+        &self,
+        expected: &ValueType,
+        value: &Value,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<bool, FundingFailure<E>> {
+        match self.admits_for_closure(expected, value, funding) {
+            Ok(()) => Ok(true),
+            Err(SlotFundingRefusal::Invalid(_)) => Ok(false),
+            Err(SlotFundingRefusal::Funding(error)) => Err(error),
+        }
+    }
+
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
+    fn admits_for_closure<E>(
+        &self,
+        expected: &ValueType,
+        value: &Value,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<(), SlotFundingRefusal<E>> {
+        struct Reservations<'f, 'a, E> {
+            funding: &'f NativeFunding<'a, E>,
+            refusal: core::cell::RefCell<Option<FundingFailure<E>>>,
+        }
+        impl<E> ReservationPolicy for Reservations<'_, '_, E> {
+            fn initialize(&self, bytes: usize) -> Result<(), StorageFailure> {
+                self.funding.initialize(bytes).map_err(|error| {
+                    *self.refusal.borrow_mut() = Some(error);
+                    StorageFailure::Allocation(StorageRequest::new(bytes, StorageUnit::Bytes))
+                })
+            }
+
+            fn permit(&self, _: StorageRequest) -> bool {
+                true
+            }
+
+            #[implements("FR-106-AC-17")]
+            fn check_reservation(
+                &self,
+                request: StorageRequest,
+                bytes: usize,
+                moved: usize,
+            ) -> Result<(), StorageFailure> {
+                let admitted = self
+                    .funding
+                    .work(moved)
+                    .and_then(|()| self.funding.allocation(bytes));
+                match admitted {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        *self.refusal.borrow_mut() = Some(error);
+                        Err(StorageFailure::Allocation(request))
+                    }
+                }
+            }
+        }
+        let reservation = Reservations {
+            funding,
+            refusal: core::cell::RefCell::new(None),
+        };
+        funding.work(1)?;
+        let mut arena = MembershipPathArena::scoped();
+        let at = MembershipLocus {
+            path: arena.root(0),
+            part: MembershipPart::Value,
+        };
+        let result = self.admits_walk_with_closure_funding(
+            expected,
+            value,
+            &mut arena,
+            at,
+            funding,
+            &reservation,
+        );
+        let refusal = reservation.refusal.into_inner();
+        match refusal {
+            Some(error) => Err(SlotFundingRefusal::Funding(error)),
+            None => result,
+        }
     }
 
     fn admits_checked_with(
@@ -5229,7 +6264,7 @@ impl TypeEnvironment {
         let mut supplied = match_names(declared, fields)?;
         let mut plan = Vec::with_capacity(declared.len());
         for field in declared {
-            let expression = supplied.remove(field.name());
+            let expression = supplied.remove(&field.name());
             let component = || Component::Field(field.name().to_owned());
             match (&expression, field.presence()) {
                 (None, Presence::Required) => {
@@ -5326,12 +6361,14 @@ impl Ancestry {
         self.ancestors.get(*position as usize).map(Vec::as_slice)
     }
 
-    fn of_with_work<Error>(
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    fn of_with_comparison<E>(
         &self,
         key: &EffectiveId,
-        before_comparison: &mut impl FnMut() -> Result<(), Error>,
-    ) -> Result<Option<&[u32]>, Error> {
-        let Some(position) = self.positions.get_with_work(key, before_comparison)? else {
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&EffectiveId, &EffectiveId) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Option<&[u32]>, E> {
+        let Some(position) = self.positions.get_with_comparison(key, before, compare)? else {
             return Ok(None);
         };
         Ok(self.ancestors.get(*position as usize).map(Vec::as_slice))
@@ -5352,15 +6389,28 @@ impl Ancestry {
         ancestor: &EffectiveId,
         before_comparison: &mut impl FnMut() -> Result<(), Error>,
     ) -> Result<bool, Error> {
-        // Keep the same eager lookup order as `is_ancestor`: read the subtype's
-        // closure, then resolve the requested ancestor position, then search it.
-        let ancestors = self.of_with_work(key, before_comparison)?;
-        let position = self.positions.get_with_work(ancestor, before_comparison)?;
+        self.is_ancestor_with_comparison(key, ancestor, before_comparison, &mut |left, right| {
+            Ok(left.cmp(right))
+        })
+    }
+
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    fn is_ancestor_with_comparison<E>(
+        &self,
+        key: &EffectiveId,
+        ancestor: &EffectiveId,
+        before: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&EffectiveId, &EffectiveId) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<bool, E> {
+        let ancestors = self.of_with_comparison(key, before, compare)?;
+        let position = self
+            .positions
+            .get_with_comparison(ancestor, before, compare)?;
         match (ancestors, position) {
             (Some(ancestors), Some(position)) => Ok(binary_search_with_work(
                 ancestors.len(),
                 |index| ancestors[index].cmp(position),
-                before_comparison,
+                before,
             )?
             .is_some()),
             _ => Ok(false),
@@ -6018,8 +7068,9 @@ impl CheckedEquality {
     /// kernel `Value::Enum` carries only its `VariantId`
     /// and rank, so this resolves each side back to its full declaration/
     /// ordered/case data through the `enum_members` index captured at
-    /// checking before calling [`compare_enum`],
+    /// checking before calling [`crate::enumeration::compare_enum`],
     /// which needs none of the other schedules' declaration or unit data.
+    #[implements("FR-137-AC-1", "FR-137-AC-6")]
     pub fn evaluate(
         &self,
         types: &TypeEnvironment,
@@ -6027,62 +7078,103 @@ impl CheckedEquality {
         right: &Value,
         meter: &mut Meter,
     ) -> Outcome<bool> {
-        outcome_from_stop(self.run(types, left, right, meter))
+        outcome_from_stop(crate::native_funding::semantic_permitting(|funding| {
+            self.run_native(types, left, right, meter, funding)
+        }))
     }
 
-    fn run(
+    /// Evaluate the selected schedule through the original native owners,
+    /// retaining the supplied semantic Meter and caller admission prefix.
+    /// # Errors
+    /// Caller denial/cancellation and native capacity/allocation errors are
+    /// distinct from the original semantic Outcome and invariant refusals.
+    #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+    pub fn evaluate_with_funding<E>(
         &self,
         types: &TypeEnvironment,
         left: &Value,
         right: &Value,
         meter: &mut Meter,
-    ) -> Result<bool, Stop> {
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Outcome<bool>, filament_exact::ValueFundingError<E>> {
+        FundedStop::split(self.run_native(types, left, right, meter, &NativeFunding::new(before)))
+            .map(outcome_from_stop)
+            .map_err(FundingFailure::into_value)
+    }
+
+    #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+    fn run_native<E>(
+        &self,
+        types: &TypeEnvironment,
+        left: &Value,
+        right: &Value,
+        meter: &mut Meter,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<bool, FundedStop<E>> {
+        funding.work(1)?;
         let units = UnitScope::new(&self.units);
-        let left = operand_value(types, &self.left, left, &units, meter)?;
-        let right = operand_value(types, &self.right, right, &units, meter)?;
+        let left = operand_value_native(types, &self.left, left, &units, meter, funding)?;
+        let right = operand_value_native(types, &self.right, right, &units, meter, funding)?;
+        funding.work(1)?;
         let operator = self.operator.comparison();
-        let scheduled = match (self.schedule, &left, &right) {
-            (EqualitySchedule::Float, Value::Float(l), Value::Float(r)) => {
-                let numeric = outcome_into_stop(
-                    filament_exact::compare_ieee(
-                        filament_exact::IeeeComparison::NumericEqual,
-                        *l,
-                        *r,
-                        meter,
-                    )
-                    .map_err(|error| {
-                        invariant(CheckedInvariantCause::ScheduledComparisonRefused {
-                            cause: error.cause,
-                        })
-                    })?,
-                )?;
-                return Ok(numeric == (self.operator == EqualityOperator::Equal));
+        let scheduled = match (self.schedule, left.as_ref(), right.as_ref()) {
+            (EqualitySchedule::Float, Value::Float(left), Value::Float(right)) => {
+                let numeric = filament_exact::compare_ieee_with_funding(
+                    filament_exact::IeeeComparison::NumericEqual,
+                    *left,
+                    *right,
+                    meter,
+                    &mut |request| funding.request(request),
+                )
+                .map_err(NativeFunding::native_failure)?
+                .map_err(|error| {
+                    invariant(CheckedInvariantCause::ScheduledComparisonRefused {
+                        cause: error.cause,
+                    })
+                })?;
+                return Ok(
+                    outcome_into_stop(numeric)? == (self.operator == EqualityOperator::Equal)
+                );
             }
-            (EqualitySchedule::Text, Value::Text(l), Value::Text(r)) => {
-                compare_text(operator, l, r, meter)
+            (EqualitySchedule::Text, Value::Text(left), Value::Text(right)) => {
+                filament_exact::compare_text_with_funding(
+                    operator,
+                    left,
+                    right,
+                    meter,
+                    &mut |request| funding.request(request),
+                )
+                .map_err(NativeFunding::native_failure)?
             }
-            (EqualitySchedule::Enum, Value::Enum(l), Value::Enum(r)) => {
-                let (Some(l), Some(r)) = (
-                    self.enum_members.resolve(l.variant().clone()),
-                    self.enum_members.resolve(r.variant().clone()),
+            (EqualitySchedule::Enum, Value::Enum(left), Value::Enum(right)) => {
+                let (Some(left), Some(right)) = (
+                    self.enum_members.resolve_native(left.variant(), funding)?,
+                    self.enum_members.resolve_native(right.variant(), funding)?,
                 ) else {
-                    return Err(invariant(
-                        CheckedInvariantCause::EqualityEnumVariantUnresolved,
-                    ));
+                    return Err(
+                        invariant(CheckedInvariantCause::EqualityEnumVariantUnresolved).into(),
+                    );
                 };
-                compare_enum(operator, l, r, meter)
+                crate::enumeration::compare_enum_native(operator, left, right, meter, funding)?
             }
-            (EqualitySchedule::Quantity, Value::Quantity(l), Value::Quantity(r)) => {
-                let (Some(l), Some(r)) = (units.resolve(l), units.resolve(r)) else {
-                    return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved));
+            (EqualitySchedule::Quantity, Value::Quantity(left), Value::Quantity(right)) => {
+                let (Some(left), Some(right)) = (
+                    units.resolve_native(left, funding)?,
+                    units.resolve_native(right, funding)?,
+                ) else {
+                    return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved).into());
                 };
-                compare_quantity(operator, l, r, meter)
+                crate::quantity::compare_quantity_native(operator, left, right, meter, funding)?
             }
             (EqualitySchedule::Plan, _, _) => {
-                let equal = outcome_into_stop(filament_exact::planned_equality_with_plan(
-                    &left, &right, meter,
-                ))?
-                .equal();
+                let outcome = filament_exact::planned_equality_with_plan_with_funding(
+                    &left,
+                    &right,
+                    meter,
+                    &mut |request| funding.request(request),
+                )
+                .map_err(NativeFunding::native_failure)?;
+                let equal = outcome_into_stop(outcome)?.equal();
                 return Ok(equal == (self.operator == EqualityOperator::Equal));
             }
             (
@@ -6092,11 +7184,12 @@ impl CheckedEquality {
                 | EqualitySchedule::Quantity,
                 _,
                 _,
-            ) => return Err(invariant(CheckedInvariantCause::EqualityScheduleMismatch)),
+            ) => return Err(invariant(CheckedInvariantCause::EqualityScheduleMismatch).into()),
         };
-        outcome_into_stop(scheduled.map_err(|error| {
+        let outcome = scheduled.map_err(|error| {
             invariant(CheckedInvariantCause::ScheduledComparisonRefused { cause: error.cause })
-        })?)
+        })?;
+        outcome_into_stop(outcome).map_err(FundedStop::Semantic)
     }
 }
 
@@ -6764,6 +7857,7 @@ mod native_type_tests {
 /// checked the equality: a composite operand is admitted by conformance
 /// under it, so another environment (including `TypeEnvironment::default()`)
 /// refuses a conforming child with `EqualityOperandSourceNotAdmitted`.
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
 pub fn operand_value(
     types: &TypeEnvironment,
     operand: &EqualityOperand,
@@ -6771,199 +7865,357 @@ pub fn operand_value(
     units: &UnitScope<'_>,
     meter: &mut Meter,
 ) -> Result<Value, Stop> {
-    // A `Reference<T>` operand's value carries its object's most specific
-    // type, which is `T` or a type conforming to it (`lookup<T>` returns
-    // the object as found): `ValueType::admits`'s exact type match would
-    // refuse a real upcast, so a reference operand is checked by kind only.
-    // The checker already proved the static types related.
-    // The checker guarantees the value's type conforms to `T`; the plan then
-    // compares only the identity triple, so the kind check is sufficient.
-    // QSpec FR-154: a top-level bounded quantity is read as `Quantity<u>`.
-    let source_read = bounded_read(&operand.source);
-    let source = source_read.as_ref().unwrap_or(&operand.source);
+    crate::native_funding::semantic_permitting(|funding| {
+        operand_value_native(types, operand, value, units, meter, funding)
+    })
+    .map(Cow::into_owned)
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn bounded_read_native<'a, E>(
+    value_type: &'a ValueType,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Cow<'a, ValueType>, FundingFailure<E>> {
+    funding.work(1)?;
+    match value_type {
+        ValueType::BoundedQuantity(bounded) => funding
+            .unit_id(bounded.unit())
+            .map(ValueType::Quantity)
+            .map(Cow::Owned),
+        _ => Ok(Cow::Borrowed(value_type)),
+    }
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-5", "FR-137-AC-6")]
+fn integral_rational_native<E>(
+    value: &Rational,
+    funding: &NativeFunding<'_, E>,
+) -> Result<bool, FundingFailure<E>> {
+    // to_u64 reads only the native tag: every LargeDigits integer is outside
+    // i128 and cannot fit. No descendant/limb walk or temporary one is made.
+    funding.work(1)?;
+    Ok(value.denominator().to_u64() == Some(1))
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn operand_value_native<'a, E>(
+    types: &TypeEnvironment,
+    operand: &EqualityOperand,
+    value: &'a Value,
+    units: &UnitScope<'_>,
+    meter: &mut Meter,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Cow<'a, Value>, FundedStop<E>> {
+    let source_read = bounded_read_native(&operand.source, funding)?;
+    let source = source_read.as_ref();
     let target_read = operand
         .target
         .as_ref()
-        .map(|target| bounded_read(target).unwrap_or_else(|| target.clone()));
-    let admitted = match (source, value) {
-        (ValueType::Reference(_), value) => matches!(value, Value::Reference(_)),
-        (source, value) => types.admits_or_abort(source, value),
+        .map(|target| bounded_read_native(target, funding))
+        .transpose()?;
+    funding.work(1)?;
+    // Preserve the original Reference kind-only policy; the checked static
+    // relation, rather than exact retained object type, admits this read.
+    let admitted = match source {
+        ValueType::Reference(_) => matches!(value, Value::Reference(_)),
+        source => types.admits_native(source, value, funding)?,
     };
     if !admitted {
-        return Err(invariant(
-            CheckedInvariantCause::EqualityOperandSourceNotAdmitted,
-        ));
+        return Err(invariant(CheckedInvariantCause::EqualityOperandSourceNotAdmitted).into());
     }
-    let Some(target) = &target_read else {
-        return Ok(value.clone());
+    let Some(target) = target_read.as_ref().map(Cow::as_ref) else {
+        return Ok(Cow::Borrowed(value));
     };
-    let converted = match (source, target, value) {
-        (
-            ValueType::CarriedQuantity(source),
-            ValueType::CarriedQuantity(target),
-            Value::Quantity(_),
-        ) if source == target => value.clone(),
-        (source, target, value) if source == target => value.clone(),
-        (_, ValueType::Integer | ValueType::Int(_), Value::Integer(_)) => value.clone(),
-        (_, ValueType::Rational(_), Value::Integer(integer)) => {
-            Value::Rational(Rational::from_integer(integer.clone()))
-        }
-        (_, ValueType::Rational(_), Value::Rational(_)) => value.clone(),
-        (_, ValueType::Integer | ValueType::Int(_), Value::Rational(rational))
-            if rational.is_integer() =>
-        {
-            Value::Integer(rational.numerator().clone())
-        }
-        (_, ValueType::Decimal(to), Value::Integer(integer)) => {
-            integer_to_decimal(integer, to, meter)?
-        }
-        (_, ValueType::Decimal(to), Value::Rational(rational)) if rational.is_integer() => {
-            integer_to_decimal(rational.numerator(), to, meter)?
-        }
-        (_, ValueType::Rational(_), Value::Decimal(decimal)) => {
-            decimal_to_rational(decimal, meter)?
-        }
-        (_, ValueType::Decimal(to), Value::Decimal(decimal)) => {
-            let result = outcome_into_stop(evaluate_decimal(
-                DecimalOperation::Round(decimal),
-                to,
-                meter,
-            ))?;
-            Value::Decimal(result.value().clone())
-        }
-        (_, ValueType::Integer | ValueType::Int(_), Value::Decimal(decimal)) => {
-            let rational = decimal.normalized().to_rational();
-            if !rational.is_integer() {
-                return Err(invariant(
-                    CheckedInvariantCause::EqualityOperandNonIntegralDecimal,
-                ));
+    let same_type = source
+        .same_with_funding(target, &mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)?;
+    let converted = if same_type {
+        Cow::Borrowed(value)
+    } else {
+        match (target, value) {
+            (ValueType::Integer | ValueType::Int(_), Value::Integer(_))
+            | (ValueType::Rational(_), Value::Rational(_)) => Cow::Borrowed(value),
+            (ValueType::Rational(_), Value::Integer(integer)) => {
+                let integer = funding.integer(integer)?;
+                Cow::Owned(Value::Rational(funding.integer_rational(integer)?))
             }
-            Value::Integer(rational.numerator().clone())
-        }
-        (_, ValueType::Quantity(unit), Value::Quantity(quantity)) => {
-            let (Some(source), Some(target)) = (units.resolve(quantity), units.get(unit.clone()))
-            else {
-                return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved));
-            };
-            let conversion = outcome_into_stop(
-                convert_quantity(source, target, &QuantityTarget::Exact, meter).map_err(
-                    |error| {
-                        invariant(CheckedInvariantCause::EqualityQuantityConversionRejected {
-                            cause: error.cause,
-                        })
-                    },
-                )?,
-            )?;
-            match conversion.value() {
-                ConvertedValue::Exact(exact) => {
-                    Value::Quantity(Quantity::new(exact.clone(), unit.clone()))
+            (ValueType::Integer | ValueType::Int(_), Value::Rational(rational))
+                if integral_rational_native(rational, funding)? =>
+            {
+                Cow::Owned(Value::Integer(funding.integer(rational.numerator())?))
+            }
+            (ValueType::Decimal(target), Value::Integer(integer)) => {
+                Cow::Owned(integer_to_decimal_native(integer, target, meter, funding)?)
+            }
+            (ValueType::Decimal(target), Value::Rational(rational))
+                if integral_rational_native(rational, funding)? =>
+            {
+                Cow::Owned(integer_to_decimal_native(
+                    rational.numerator(),
+                    target,
+                    meter,
+                    funding,
+                )?)
+            }
+            (ValueType::Rational(_), Value::Decimal(decimal)) => {
+                Cow::Owned(decimal_to_rational_native(decimal, meter, funding)?)
+            }
+            (ValueType::Decimal(target), Value::Decimal(decimal)) => {
+                let outcome = filament_exact::evaluate_decimal_with_funding(
+                    DecimalOperation::Round(decimal),
+                    target,
+                    meter,
+                    &mut |request| funding.request(request),
+                )
+                .map_err(NativeFunding::native_failure)?;
+                let result = outcome_into_stop(outcome)?;
+                Cow::Owned(Value::Decimal(
+                    funding.numeric(|budget| result.value().try_clone_with_budget(budget))?,
+                ))
+            }
+            (ValueType::Integer | ValueType::Int(_), Value::Decimal(decimal)) => {
+                funding.work(1)?;
+                let normalized = decimal.normalized();
+                if normalized.scale() != 0 {
+                    return Err(invariant(
+                        CheckedInvariantCause::EqualityOperandNonIntegralDecimal,
+                    )
+                    .into());
                 }
-                ConvertedValue::Decimal(_) | ConvertedValue::Integer { .. } => {
+                Cow::Owned(Value::Integer(funding.integer(normalized.coefficient())?))
+            }
+            (ValueType::Quantity(id), Value::Quantity(quantity)) => {
+                let (Some(source), Some(target)) = (
+                    units.resolve_native(quantity, funding)?,
+                    units.get_native(id, funding)?,
+                ) else {
+                    return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved).into());
+                };
+                let outcome = crate::quantity::convert_quantity_native(
+                    source,
+                    target,
+                    &QuantityTarget::Exact,
+                    meter,
+                    funding,
+                )?
+                .map_err(|error| {
+                    invariant(CheckedInvariantCause::EqualityQuantityConversionRejected {
+                        cause: error.cause,
+                    })
+                })?;
+                let conversion = outcome_into_stop(outcome)?;
+                let ConvertedValue::Exact(exact) = conversion.value() else {
                     return Err(invariant(
                         CheckedInvariantCause::EqualityQuantityNonExactPlacement,
-                    ))
-                }
+                    )
+                    .into());
+                };
+                Cow::Owned(Value::Quantity(Quantity::new(
+                    funding.rational(exact)?,
+                    funding.unit_id(id)?,
+                )))
+            }
+            _ => {
+                return Err(
+                    invariant(CheckedInvariantCause::EqualityConversionShapeMismatch).into(),
+                )
             }
         }
-        _ => {
-            return Err(invariant(
-                CheckedInvariantCause::EqualityConversionShapeMismatch,
-            ))
-        }
     };
-    let target_admitted = if matches!(target, ValueType::CarriedQuantity(_)) {
-        // Carried quantities deliberately have no kernel-only `admits` rule:
-        // their unit and carrier grid are checked by the declaration
-        // environment, just as for a source value above.
-        types.admits_or_abort(target, &converted)
+    let admitted = if matches!(target, ValueType::CarriedQuantity(_)) {
+        types.admits_native(target, &converted, funding)?
     } else {
-        target.admits(&converted)
+        target
+            .admits_with_funding(&converted, &mut |request| funding.request(request))
+            .map_err(NativeFunding::native_failure)?
     };
-    if target_admitted {
+    if admitted {
         Ok(converted)
     } else {
-        Err(invariant(
-            CheckedInvariantCause::EqualityOperandTargetNotAdmitted,
-        ))
+        Err(invariant(CheckedInvariantCause::EqualityOperandTargetNotAdmitted).into())
     }
 }
 
 /// `Int[..]` or `Rational[..;d,1]` integer `n` into `Decimal[c1,c2;s1,s2]`,
 /// retained as `(n × 10^s1, s1)`.
-fn integer_to_decimal(
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn integer_to_decimal_native<E>(
     value: &Integer,
     target: &DecimalType,
     meter: &mut Meter,
-) -> Result<Value, Stop> {
+    funding: &NativeFunding<'_, E>,
+) -> Result<Value, FundedStop<E>> {
     let scale = u64::from(target.min_scale());
-    meter.charge(
-        Charge::new(ChargePoint::DecimalOperands)
-            .size(LimitKind::IntegerBits, value.magnitude_bits())
-            .size(LimitKind::DecimalDigits, value.decimal_digits())
-            .size(LimitKind::ValueOccurrences, 1),
-    )?;
-    let (bits, digits) = (sbits(value, scale), sdigits(value, scale));
-    meter.charge(
-        Charge::new(ChargePoint::DecimalScaleExpansion)
-            .size(LimitKind::ScaleExpansion, scale)
-            .exact_size(LimitKind::IntegerBits, bits.clone())
-            .exact_size(LimitKind::DecimalDigits, digits.clone()),
-    )?;
-    meter.charge(
-        Charge::new(ChargePoint::DecimalArithmetic)
-            .exact_size(LimitKind::IntegerBits, bits.clone())
-            .exact_size(LimitKind::DecimalDigits, digits.clone()),
-    )?;
-    // Retention upscales `n` at scale 0 by `k = s1`, sized before
-    // `n × 10^s1` is materialized.
-    meter.charge(
-        Charge::new(ChargePoint::DecimalResultRetain)
-            .size(LimitKind::ScaleExpansion, scale)
-            .exact_size(LimitKind::IntegerBits, bits)
-            .exact_size(LimitKind::DecimalDigits, digits)
-            .size(LimitKind::ValueOccurrences, 1)
-            .results(1),
-    )?;
-    let coefficient = value.mul(&Integer::power_of_ten(scale));
-    Ok(Value::Decimal(Decimal::new(
-        coefficient,
-        target.min_scale(),
-    )))
+    let digits =
+        filament_exact::sdigits_with_funding(value, 0, &mut |request| funding.request(request))
+            .map_err(NativeFunding::native_failure)?;
+    let charge = Charge::new(ChargePoint::DecimalOperands)
+        .size(LimitKind::IntegerBits, value.magnitude_bits());
+    let charge = charge
+        .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    let charge = charge
+        .size_with_funding(LimitKind::ValueOccurrences, 1, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    funding.charge(meter, charge)?;
+    let bits =
+        filament_exact::sbits_with_funding(value, scale, &mut |request| funding.request(request))
+            .map_err(NativeFunding::native_failure)?;
+    let digits =
+        filament_exact::sdigits_with_funding(value, scale, &mut |request| funding.request(request))
+            .map_err(NativeFunding::native_failure)?;
+    let charge =
+        Charge::new(ChargePoint::DecimalScaleExpansion).size(LimitKind::ScaleExpansion, scale);
+    let charge = charge
+        .exact_size_with_funding(
+            LimitKind::IntegerBits,
+            funding.integer(&bits)?,
+            &mut |request| funding.request(request),
+        )
+        .map_err(NativeFunding::native_failure)?;
+    let charge = charge
+        .exact_size_with_funding(
+            LimitKind::DecimalDigits,
+            funding.integer(&digits)?,
+            &mut |request| funding.request(request),
+        )
+        .map_err(NativeFunding::native_failure)?;
+    funding.charge(meter, charge)?;
+    let charge = Charge::new(ChargePoint::DecimalArithmetic)
+        .exact_size_with_funding(
+            LimitKind::IntegerBits,
+            funding.integer(&bits)?,
+            &mut |request| funding.request(request),
+        )
+        .map_err(NativeFunding::native_failure)?;
+    let charge = charge
+        .exact_size_with_funding(
+            LimitKind::DecimalDigits,
+            funding.integer(&digits)?,
+            &mut |request| funding.request(request),
+        )
+        .map_err(NativeFunding::native_failure)?;
+    funding.charge(meter, charge)?;
+    let charge =
+        Charge::new(ChargePoint::DecimalResultRetain).size(LimitKind::ScaleExpansion, scale);
+    let charge = charge
+        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    let charge = charge
+        .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    let charge = charge
+        .size_with_funding(LimitKind::ValueOccurrences, 1, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?
+        .results(1);
+    funding.charge(meter, charge)?;
+    let ten = funding.constant_integer(10)?;
+    let exponent = funding.constant_integer(i128::from(scale))?;
+    let power = funding.numeric(|reservation| ten.pow_reserved(&exponent, reservation))?;
+    let coefficient = funding.numeric(|reservation| value.mul_reserved(&power, reservation))?;
+    Decimal::new_with_funding(coefficient, target.min_scale(), &mut |request| {
+        funding.request(request)
+    })
+    .map(Value::Decimal)
+    .map_err(NativeFunding::native_failure)
+    .map_err(FundedStop::Funding)
 }
 
-/// A `Decimal` `(c, s)` into an exact rational.
-fn decimal_to_rational(value: &Decimal, meter: &mut Meter) -> Result<Value, Stop> {
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn decimal_to_rational_native<E>(
+    value: &Decimal,
+    meter: &mut Meter,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Value, FundedStop<E>> {
+    funding.work(1)?;
     let representation = value.representation();
     let coefficient = representation.coefficient();
     let scale = u64::from(representation.scale());
-    meter.charge(
-        Charge::new(ChargePoint::DecimalOperands)
-            .size(LimitKind::IntegerBits, coefficient.magnitude_bits())
-            .size(LimitKind::DecimalDigits, coefficient.decimal_digits())
-            .size(LimitKind::ValueOccurrences, 1),
-    )?;
-    meter.charge(
-        Charge::new(ChargePoint::DecimalScaleExpansion)
-            .size(LimitKind::ScaleExpansion, scale)
-            .exact_size(LimitKind::IntegerBits, power_of_ten_bits(scale)),
-    )?;
-    meter.charge(
-        Charge::new(ChargePoint::DecimalArithmetic)
-            .exact_size(
-                LimitKind::IntegerBits,
-                Integer::from(coefficient.magnitude_bits()).max(power_of_ten_bits(scale)),
-            )
-            .exact_size(
-                LimitKind::DecimalDigits,
-                Integer::from(coefficient.decimal_digits())
-                    .max(Integer::from(scale).add(&Integer::one())),
-            ),
-    )?;
-    let rational = representation.to_rational();
-    let maxparts = rational.max_part_bits();
-    meter.charge(
+    let digits = filament_exact::sdigits_with_funding(coefficient, 0, &mut |request| {
+        funding.request(request)
+    })
+    .map_err(NativeFunding::native_failure)?;
+    let charge = Charge::new(ChargePoint::DecimalOperands)
+        .size(LimitKind::IntegerBits, coefficient.magnitude_bits());
+    let charge = charge
+        .exact_size_with_funding(
+            LimitKind::DecimalDigits,
+            funding.integer(&digits)?,
+            &mut |request| funding.request(request),
+        )
+        .map_err(NativeFunding::native_failure)?;
+    let charge = charge
+        .size_with_funding(LimitKind::ValueOccurrences, 1, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    funding.charge(meter, charge)?;
+    let power_bits = filament_exact::power_of_ten_bits_with_funding(scale, &mut |request| {
+        funding.request(request)
+    })
+    .map_err(NativeFunding::native_failure)?;
+    let charge = Charge::new(ChargePoint::DecimalScaleExpansion)
+        .size(LimitKind::ScaleExpansion, scale)
+        .exact_size_with_funding(LimitKind::IntegerBits, power_bits, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    funding.charge(meter, charge)?;
+    let bits = funding.constant_integer(i128::from(coefficient.magnitude_bits()))?;
+    let power_bits = filament_exact::power_of_ten_bits_with_funding(scale, &mut |request| {
+        funding.request(request)
+    })
+    .map_err(NativeFunding::native_failure)?;
+    let bits = if bits
+        .compare_with_funding(&power_bits, &mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)?
+        .is_lt()
+    {
+        power_bits
+    } else {
+        bits
+    };
+    let scale_integer = funding.constant_integer(i128::from(scale))?;
+    let one = funding.constant_integer(1)?;
+    let scale_digits =
+        funding.numeric(|reservation| scale_integer.add_reserved(&one, reservation))?;
+    let digits = if digits
+        .compare_with_funding(&scale_digits, &mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)?
+        .is_lt()
+    {
+        scale_digits
+    } else {
+        digits
+    };
+    let charge = Charge::new(ChargePoint::DecimalArithmetic)
+        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    let charge = charge
+        .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
+            funding.request(request)
+        })
+        .map_err(NativeFunding::native_failure)?;
+    funding.charge(meter, charge)?;
+    let rational = representation
+        .to_rational_with_funding(&mut |request| funding.request(request))
+        .map_err(NativeFunding::native_failure)?;
+    funding.charge(
+        meter,
         Charge::new(ChargePoint::DecimalResultRetain)
-            .size(LimitKind::IntegerBits, maxparts)
+            .size(LimitKind::IntegerBits, rational.max_part_bits())
             .size(LimitKind::ValueOccurrences, 1)
             .results(1),
     )?;
@@ -9360,7 +10612,13 @@ mod caller_work_query_tests {
 
     /// Caller denial and cancellation stop the native union-handle and
     /// composite-index lookups before the refused comparison.
-    #[trace("FR-113-AC-9", "FR-113-AC-11", "FR-113-AC-12", "FR-113-AC-13", "TC-912")]
+    #[trace(
+        "FR-113-AC-9",
+        "FR-113-AC-11",
+        "FR-113-AC-12",
+        "FR-113-AC-13",
+        "TC-912"
+    )]
     #[test]
     fn composite_lookup_charges_each_native_comparison_and_returns_caller_errors() {
         let handle = crate::test_identity::node(1);
@@ -9582,10 +10840,8 @@ mod caller_work_query_tests {
             .seal_union_verified(
                 union_handle.clone(),
                 union_final.clone(),
-                vec![
-                    UnionMember::from_admitted(union_final.clone(), "Only")
-                        .expect("fixture binding"),
-                ],
+                vec![UnionMember::from_admitted(union_final.clone(), "Only")
+                    .expect("fixture binding")],
             )
             .expect("fixture union seals");
 
@@ -9636,14 +10892,12 @@ mod caller_work_query_tests {
             deep_wrapper = ValueType::option(deep_wrapper);
         }
         let mut deep_wrapper_work = 0;
-        assert!(
-            environment
-                .runtime_type_is_representable_with_work(&deep_wrapper, &mut || {
-                    deep_wrapper_work += 1;
-                    Ok::<(), CallerStop>(())
-                })
-                .expect("caller permits deep wrapper query")
-        );
+        assert!(environment
+            .runtime_type_is_representable_with_work(&deep_wrapper, &mut || {
+                deep_wrapper_work += 1;
+                Ok::<(), CallerStop>(())
+            })
+            .expect("caller permits deep wrapper query"));
         assert!(deep_wrapper_work >= 64);
 
         let nested = ValueType::option(ValueType::Composite(union_handle));
@@ -9709,6 +10963,248 @@ mod index_scaling_tests {
             self.1.set(self.1.get() + 1);
             self.0.cmp(&other.0)
         }
+    }
+
+    #[trace("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+    #[test]
+    fn native_index_initialization_is_admitted_before_append_middle_or_replacement_mutation() {
+        for (key, occupied, expected_bytes, needs_initialization) in [
+            (
+                5_u32,
+                super::ExistingEntry::Replace,
+                core::mem::size_of::<(u32, u64)>(),
+                true,
+            ),
+            (
+                3,
+                super::ExistingEntry::Replace,
+                core::mem::size_of::<(u32, u64)>(),
+                true,
+            ),
+            (2, super::ExistingEntry::Keep, 0, false),
+        ] {
+            let mut index: OrderedIndex<_, _> = [(2, 20_u64), (4, 40)].into();
+            let original = index.clone();
+            let mut growths = 0;
+            let mut initials = 0;
+            let allocations = allocation_counter::measure(|| {
+                let result = index.insert_controlled(
+                    key,
+                    99,
+                    &mut |_| Ok::<_, &'static str>(()),
+                    &mut |left, right| Ok(left.cmp(right)),
+                    (
+                        |_| {
+                            growths += 1;
+                            Ok(())
+                        },
+                        &mut |bytes| {
+                            initials += 1;
+                            assert_eq!(bytes, expected_bytes);
+                            Err("original initialization denial")
+                        },
+                    ),
+                    occupied,
+                );
+                if needs_initialization {
+                    assert_eq!(result, Err("original initialization denial"));
+                } else {
+                    assert_eq!(result, Ok(None));
+                }
+            });
+            assert_eq!(allocations.count_total, 0);
+            assert_eq!(
+                growths, 0,
+                "no reserve belongs to a denied initialization or retained existing row"
+            );
+            assert_eq!(initials, usize::from(needs_initialization));
+            assert_eq!(
+                index, original,
+                "native backing remains unchanged at the declined action"
+            );
+        }
+        let mut index: OrderedIndex<_, _> = [(2_u32, 20_u64), (4, 40)].into();
+        let mut work = 0;
+        assert_eq!(
+            index.insert_controlled(
+                2,
+                99,
+                &mut |_| {
+                    work += 1;
+                    Ok::<_, &str>(())
+                },
+                &mut |left, right| Ok(left.cmp(right)),
+                (
+                    |_| panic!("a moved replacement grows no storage"),
+                    &mut |_| panic!("a moved replacement initializes no new logical length")
+                ),
+                super::ExistingEntry::Replace,
+            ),
+            Ok(Some(20))
+        );
+        assert_eq!(index.get(&2), Some(&99));
+        for denied_at in 0..work {
+            let mut index: OrderedIndex<_, _> = [(2_u32, 20_u64), (4, 40)].into();
+            let original = index.clone();
+            let mut visited = 0;
+            let result = index.insert_controlled(
+                2,
+                99,
+                &mut |_| {
+                    let at = visited;
+                    visited += 1;
+                    if at == denied_at {
+                        Err("original replacement action denial")
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut |left, right| Ok(left.cmp(right)),
+                (|_| panic!("a replacement grows no storage"), &mut |_| {
+                    panic!("a replacement rebills no moved payload")
+                }),
+                super::ExistingEntry::Replace,
+            );
+            assert_eq!(result, Err("original replacement action denial"));
+            assert_eq!(index, original);
+            assert_eq!(visited, denied_at + 1);
+        }
+    }
+
+    #[trace("FR-106-AC-17")]
+    #[test]
+    fn lookup_insert_and_remove_preserve_the_first_error_from_the_comparison_owner() {
+        #[derive(Debug, Eq, PartialEq)]
+        struct OriginalStop(usize);
+        let native_comparisons = Cell::new(0);
+        for route in 0..3 {
+            let mut control = OrderedIndex::default();
+            for key in (0..16).step_by(2) {
+                control
+                    .try_insert(Counted(key, &native_comparisons), key, &GlobalReservations)
+                    .unwrap();
+            }
+            let comparisons = Cell::new(0);
+            let mut compare = |left: &Counted<'_>, right: &Counted<'_>| {
+                comparisons.set(comparisons.get() + 1);
+                Ok::<_, OriginalStop>(left.cmp(right))
+            };
+            let key = Counted(3, &native_comparisons);
+            match route {
+                0 => assert_eq!(
+                    control.get_with_comparison(&key, &mut || Ok(()), &mut compare),
+                    Ok(None)
+                ),
+                1 => assert_eq!(
+                    control.remove_with_comparison(&key, &mut |_| Ok(()), &mut compare),
+                    Ok(None)
+                ),
+                2 => assert_eq!(
+                    control.insert_with_comparison(
+                        key,
+                        3,
+                        &mut |_| Ok(()),
+                        &mut compare,
+                        |entries| {
+                            entries.try_reserve_exact(1).unwrap();
+                            Ok(())
+                        }
+                    ),
+                    Ok(None)
+                ),
+                _ => unreachable!(),
+            }
+            let actual_comparisons = comparisons.get();
+            assert!(actual_comparisons > 0);
+            for stop in 0..actual_comparisons {
+                let mut index = OrderedIndex::default();
+                for key in (0..16).step_by(2) {
+                    index
+                        .try_insert(Counted(key, &native_comparisons), key, &GlobalReservations)
+                        .unwrap();
+                }
+                native_comparisons.set(0);
+                let original_prefix = Cell::new(17);
+                let calls = Cell::new(0);
+                let mut compare = |left: &Counted<'_>, right: &Counted<'_>| {
+                    calls.set(calls.get() + 1);
+                    if original_prefix.get() == 17 + stop {
+                        return Err(OriginalStop(original_prefix.get()));
+                    }
+                    original_prefix.set(original_prefix.get() + 1);
+                    Ok(left.cmp(right))
+                };
+                let measured = allocation_counter::measure(|| {
+                    let key = Counted(3, &native_comparisons);
+                    match route {
+                        0 => assert_eq!(
+                            index.get_with_comparison(&key, &mut || Ok(()), &mut compare),
+                            Err(OriginalStop(17 + stop))
+                        ),
+                        1 => assert_eq!(
+                            index.remove_with_comparison(&key, &mut |_| Ok(()), &mut compare),
+                            Err(OriginalStop(17 + stop))
+                        ),
+                        2 => assert_eq!(
+                            index.insert_with_comparison(
+                                key,
+                                3,
+                                &mut |_| Ok(()),
+                                &mut compare,
+                                |_| {
+                                    panic!("a declined comparison cannot reach storage acquisition")
+                                }
+                            ),
+                            Err(OriginalStop(17 + stop))
+                        ),
+                        _ => unreachable!(),
+                    }
+                });
+                assert_eq!(measured.count_total, 0);
+                assert_eq!(original_prefix.get(), 17 + stop);
+                assert_eq!(
+                    native_comparisons.get(),
+                    stop,
+                    "the declined or later key comparison never executes"
+                );
+                assert_eq!(calls.get(), stop + 1);
+                assert_eq!(index.len(), 8);
+                assert!(index
+                    .iter()
+                    .map(|(key, value)| (key.0, *value))
+                    .eq((0..16).step_by(2).map(|n| (n, n))));
+            }
+        }
+    }
+
+    #[trace("FR-137-AC-2", "FR-137-AC-6")]
+    #[test]
+    fn ordinary_and_reserved_indexes_share_the_same_native_growth() {
+        let mut ordinary = OrderedIndex::default();
+        let ordinary_allocations = allocation_counter::measure(|| {
+            for key in 0..4096 {
+                ordinary.insert(key, key);
+            }
+        });
+        let mut reserved = OrderedIndex::default();
+        let reserved_allocations = allocation_counter::measure(|| {
+            for key in 0..4096 {
+                reserved.try_insert(key, key, &GlobalReservations).unwrap();
+            }
+        });
+        assert_eq!(
+            ordinary_allocations.count_total,
+            reserved_allocations.count_total
+        );
+        assert_eq!(
+            ordinary_allocations.bytes_total,
+            reserved_allocations.bytes_total
+        );
+        assert!(ordinary.iter().eq(reserved.iter()));
+        assert!(
+            ordinary_allocations.count_total < 64,
+            "ascending native growth must amortize allocation across rows"
+        );
     }
 
     #[trace("FR-108-AC-1")]

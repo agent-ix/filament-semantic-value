@@ -5,6 +5,7 @@
 use super::{Dimension, NominalUnitForm, UnitEdge, UnitGraph, UnmeteredAffine};
 use alloc::collections::{BTreeMap, BTreeSet};
 use filament_exact::{Integer, NodeKey, Rational};
+use ix_trace_rs::implements;
 
 /// The first malformed membership row, without a projected graph.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -315,6 +316,7 @@ impl UnitGraph {
     }
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-6")]
 fn normalize(dimension: &Dimension, base_classes: &BTreeMap<NodeKey, NodeKey>) -> Dimension {
     let mut normalized = BTreeMap::new();
     for (base, exponent) in &dimension.0 {
@@ -323,5 +325,5 @@ fn normalize(dimension: &Dimension, base_classes: &BTreeMap<NodeKey, NodeKey>) -
         *prior = prior.add(exponent);
     }
     normalized.retain(|_, exponent| !exponent.is_zero());
-    Dimension(normalized)
+    Dimension(normalized.into_iter().collect())
 }

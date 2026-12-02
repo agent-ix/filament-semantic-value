@@ -1,0 +1,97 @@
+---
+id: FR-137
+title: "Admit original runtime evaluation and reader materialization in their native owners"
+type: FR
+relationships:
+  - target: ix://agent-ix/filament-semantic-value/FR-113
+    type: depends_on
+  - target: ix://agent-ix/filament-semantic-value/FR-124
+    type: depends_on
+  - target: ix://agent-ix/filament-semantic-value/FR-136
+    type: depends_on
+  - target: ix://agent-ix/filament-exact/FR-418
+    type: depends_on
+  - target: ix://agent-ix/filament-contract-ir/FR-358
+    type: references
+---
+# FR-137: Admit original runtime evaluation and reader materialization in their native owners
+
+## Description
+
+Additive caller-controlled runtime and privileged reader entry points SHALL
+admit work, actual initialized ownership and physical allocations in the same
+native owners that implement ordinary equality, quantity operations and
+admitted-equality materialization. Existing semantic meters and logical query
+hooks do not grant an unlimited native action. The controlled route SHALL use
+the original caller's ledger, cancellation context and remaining semantic
+`Meter`, preserving their consumed prefixes and exact first refusal.
+
+## Inputs
+
+- A checked equality, its original type environment, operands and semantic
+  meter, or resolved quantity operands and the original quantity/unit scope.
+- A privileged reader's original admitted-equality descriptor, seal and read
+  meter, before the completed decision is published to its consumer.
+- The same original caller control through native work, initialization,
+  physical reservation, traversal, comparison, copy and result ownership.
+
+## Behavior
+
+1. Ordinary and controlled entry points SHALL share the existing algorithms.
+   The controlled route SHALL preserve ordinary type/conformance policy,
+   declaration/member/field identity, enum order, numeric placement and flags,
+   outcome/refusal causes and semantic charge order. Raw unit rational events SHALL
+   retain the `unit.*` schedule. A differently charged scalar evaluator SHALL NOT
+   replace them.
+2. Runtime equality SHALL control source/target membership and conformance,
+   operand copy/conversion, enum and unit lookup, and the selected native
+   Float, Text, Enum, Quantity or occurrence-pair schedule. Existing native
+   Exact operations SHALL remain their authoritative transitive owners.
+3. Quantity lookup, comparison, arithmetic, conversion and result-unit
+   formation SHALL admit their actual dimension/root/path inspections,
+   comparisons, normalization, temporary storage, copies, placement and output
+   initialization. Existing native unit identity and coherence rules SHALL
+   remain authoritative. A borrowed table or unit SHALL NOT be reconstructed
+   solely to add admission.
+4. The original privileged mint SHALL control materialization before its
+   terms, paths, canonical folds, dimension/unit maps, enum declarations,
+   member index, copies and output are constructed. The mint SHALL retain
+   original descriptor order and first unit/term/edge/declaration/member
+   locus. FSL SHALL NOT call the hidden mint, replay descriptors or charge the
+   completed decision retrospectively. An inherited input contract discharges
+   an action only when that contract establishes its actual prior admission.
+5. Native owners SHALL distinguish work, newly initialized logical storage
+   and full physical reservations. Native numeric storage SHALL use its declared
+   logical limb unit, independently of allocator limb width and block size.
+   Newly initialized bytes/elements within spare capacity still require
+   their initialization grant; unchanged shared payloads are admitted once
+   and each outgoing reference separately through the actual native owner.
+6. First denial or cancellation SHALL stop before the declined action and all
+   later visits, copies, initialization, allocations and output. Caller errors SHALL
+   remain unchanged and distinct from native semantic outcomes,
+   capacity/overflow and actual allocation refusal. Native owners SHALL NOT
+   publish a partially admitted decision, result or table mutation.
+7. Each route SHALL retain all original scalar, value-occurrence and identity
+   limits. It SHALL NOT create a fresh allowance, diagnostic unlimited route,
+   guessed layout/prepayment, copied evaluator or walker, alternative table,
+   synthetic value wrapper or final-size reconciliation.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+| --- | --- | --- |
+| FR-137-AC-1 | For the Float, Text, Enum, Quantity and Plan schedules, permitting caller control returns the same equality outcomes, refusal causes and original semantic charge sequence as ordinary evaluation, including source/target conformance, nested values, exact String/Text identity, native enum/member lookup and quantity conversion. No scalar or unit charge is added or removed to fund mechanical work. | Test |
+| FR-137-AC-2 | Original quantity table/scope lookup, arithmetic, conversion, comparison and unit formation share ordinary results, normalized dimensions/root terms, coherence and placement/loss/refusal behavior. Native work, comparisons, actual temporary/output initialization and allocator requests are admitted before action, including affine paths, compound units and nonzero-scale Decimal and carried targets. | Test |
+| FR-137-AC-3 | Controlled privileged materialization consumes the original descriptor once and yields the same complete opaque decision, original identity, resolved unit canonical path and enum index as the ordinary mint. Zero or intermediate denial/cancellation during terms, edges, declarations, cases and index construction returns the original caller error and detecting native locus before the declined action; original arithmetic/resource/capacity/allocator causes remain distinct and no partial decision escapes. | Test |
+| FR-137-AC-4 | Native initialization within spare capacity and actual physical block growth are independently controlled. The native logical numeric rule handles a 129-bit integer copy as 24 logical bytes while retaining a distinct 20-byte physical request when that is the native block. Shared payloads use actual native pins; a new reference has its own prior grant. No capacity sum, final-size debit or duplicate debit claims initialized storage. | Test |
+| FR-137-AC-5 | An already-consumed original caller ledger and original semantic meter survive zero, intermediate, exact-bound and cancellation controls. Sentinel native visits, reference counts, writes, copy/allocation observations and first error prove no declined or later action executes. All ten ScalarLimits, caller live-occurrence limits and IdentityLimits remain the original limits with no reconstructed allowance. | Test and Inspection |
+| FR-137-AC-6 | Existing ordinary APIs, logical-work query APIs and privileged-reader access conventions remain compatible. Native owner calls and their prior admission are source-mapped; an input admission claim names the contract and actual caller before native work. There is one algorithm per owner and no private evaluator/parser/comparator, alternate semantic representation, guessed native layout, provider patch or retroactive materialization receipt. | Test and Inspection |
+
+## Dependencies
+
+- FR-113 owns declaration conformance, membership and checked operand admission.
+- FR-124 owns the exact conversion/result-unit handoff and inherited refusals.
+- FR-136 owns genuine enum index/member-list pins and complete borrowed rows.
+- Exact FR-418 owns transitive native value/scalar work and storage controls.
+- Contract IR FR-358 owns the original reader input budget and logical units;
+  it does not make later diagnostic preparation an admission for earlier mint work.

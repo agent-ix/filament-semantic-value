@@ -21,38 +21,43 @@
 //! by position (FR-106-AC-12).
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use ix_trace_rs::implements;
 
+pub(crate) mod funding;
+use crate::native_funding::{FundingFailure, NativeFunding};
+pub use funding::{ObjectClosureFundingRefusal, ObjectClosureRequest};
+
 use crate::declaration::{
-    fill_slots, Component, ConstructionCause, ConstructionRefusal, FieldRef, TypeEnvironment,
+    fill_slots_with_funding, Component, ConstructionCause, ConstructionRefusal, FieldRef,
+    OrderedIndex, SlotFundingRefusal, TypeEnvironment,
 };
 use crate::relationship_extent::{ManifestOutcome, PopulationStateView, Resolution};
 use filament_exact::{
-    compare_keys, planned_equality, EffectiveId, FieldValue, Meter, ObjectReference, Outcome,
-    ScalarLimits, UniverseId, Value,
+    planned_equality, EffectiveId, FieldValue, Meter, ObjectReference, Outcome, ScalarLimits,
+    UniverseId, Value,
 };
 
 /// Why an object closure does not close.
 ///
-/// `object` is boxed: `ObjectReference` grew past a fixed-size 32-byte
-/// `UniverseId`, which pushed this refusal's stack
-/// size over `clippy::result_large_err`'s threshold on the cold refusal
-/// path.
+/// The default stores references in boxes to keep legacy refusal size small.
+/// Caller-funded admission stores them inline so returning a refusal needs
+/// no additional infallible heap allocation.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("object closure refused at {object:?}: {cause:?}")]
-pub struct ObjectClosureRefusal {
+pub struct ObjectClosureRefusal<R = Box<ObjectReference>> {
     /// The object where the refusal originates.
-    pub object: Box<ObjectReference>,
+    pub object: R,
     /// The typed cause.
-    pub cause: ObjectClosureCause,
+    pub cause: ObjectClosureCause<R>,
 }
 
 /// The typed cause of an [`ObjectClosureRefusal`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ObjectClosureCause {
+pub enum ObjectClosureCause<R = Box<ObjectReference>> {
     /// Two objects share one identity triple.
     DuplicateObject,
     /// The object type is not a model object type of the environment.
@@ -60,17 +65,35 @@ pub enum ObjectClosureCause {
     /// An attribute does not match its declaration.
     Attribute(ConstructionRefusal),
     /// A contained reference names no object of the closure.
-    DanglingReference(Box<ObjectReference>),
+    DanglingReference(R),
+}
+
+impl ObjectClosureRefusal<ObjectReference> {
+    #[implements("FR-106-AC-16")]
+    fn into_boxed(self) -> ObjectClosureRefusal {
+        let cause = match self.cause {
+            ObjectClosureCause::DuplicateObject => ObjectClosureCause::DuplicateObject,
+            ObjectClosureCause::UnknownObjectType => ObjectClosureCause::UnknownObjectType,
+            ObjectClosureCause::Attribute(refusal) => ObjectClosureCause::Attribute(refusal),
+            ObjectClosureCause::DanglingReference(reference) => {
+                ObjectClosureCause::DanglingReference(Box::new(reference))
+            }
+        };
+        ObjectClosureRefusal {
+            object: Box::new(self.object),
+            cause,
+        }
+    }
 }
 
 /// A closed set of objects: every reference held by any attribute resolves
 /// to an object of the closure.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectClosure {
-    objects: BTreeMap<ObjectReference, Box<[FieldValue]>>,
+    objects: OrderedIndex<ObjectReference, Vec<FieldValue>>,
     /// Each admitted object type's attribute names in slot order, held once
     /// per type: `names[t][i]` names slot `i` of every object of type `t`.
-    names: BTreeMap<EffectiveId, Box<[String]>>,
+    names: OrderedIndex<EffectiveId, Vec<String>>,
 }
 
 /// One admitted object's attributes, each named as the admitting
@@ -147,44 +170,142 @@ impl ObjectClosure {
     /// passes the references its check 8 skipped, because they name an
     /// incomplete population nothing requires; every other caller passes
     /// `&[]`.
-    #[implements("FR-106-AC-10", "FR-106-AC-15")]
+    #[implements("FR-106-AC-10", "FR-106-AC-15", "FR-106-AC-16")]
     pub fn new<'n>(
         types: &TypeEnvironment,
         objects: impl IntoIterator<Item = (ObjectReference, Vec<(&'n str, FieldValue)>)>,
         tolerated_dangling: &[ObjectReference],
     ) -> Result<Self, ObjectClosureRefusal> {
-        let mut admitted = BTreeMap::new();
-        let mut names = BTreeMap::new();
-        for (reference, attributes) in objects {
-            let refuse = |cause| ObjectClosureRefusal {
-                object: Box::new(reference.clone()),
-                cause,
-            };
-            let Some(declared) = types.attributes(reference.object_type().clone()) else {
-                return Err(refuse(ObjectClosureCause::UnknownObjectType));
-            };
-            let slots = fill_slots(types, declared, attributes)
-                .map_err(|refusal| refuse(ObjectClosureCause::Attribute(refusal)))?;
-            if admitted.contains_key(&reference) {
-                return Err(refuse(ObjectClosureCause::DuplicateObject));
+        let mut permit = |_| Ok::<_, core::convert::Infallible>(());
+        let funding = NativeFunding::legacy(&mut permit);
+        match Self::admit_with_funding(types, objects, tolerated_dangling, &funding) {
+            Ok(closure) => Ok(closure),
+            Err(ObjectClosureFundingRefusal::Invalid(refusal)) => Err(refusal.into_boxed()),
+            Err(ObjectClosureFundingRefusal::Caller(never)) => match never {},
+            Err(
+                ObjectClosureFundingRefusal::Allocation { request }
+                | ObjectClosureFundingRefusal::Capacity { request },
+            ) => {
+                let layout = core::alloc::Layout::array::<u8>(request.amount())
+                    .unwrap_or(core::alloc::Layout::new::<ObjectReference>());
+                alloc::alloc::handle_alloc_error(layout)
             }
-            names
-                .entry(reference.object_type().clone())
-                .or_insert_with(|| {
-                    declared
-                        .iter()
-                        .map(|attribute| String::from(attribute.field().name()))
-                        .collect()
-                });
-            admitted.insert(reference, slots);
+        }
+    }
+
+    /// Admit objects using the original caller's work, cancellation and storage context.
+    ///
+    /// `before` receives each logical work request and actual storage-byte growth
+    /// immediately before the action. Zero work polls the caller after an
+    /// indivisible helper. The closure keeps no allowance or cumulative counter.
+    /// Every permitted construction uses the same algorithm as [`Self::new`].
+    /// Exact scalar, map-membership, retained-type and canonical-key operations
+    /// use the same callback through their shared funded owner APIs.
+    /// Borrowed metadata comparisons, reference copies and the original
+    /// carried-quantity rule use those same owning callbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns the callback's original error unchanged, the existing semantic
+    /// refusal, or the native allocation/capacity request. No later action is
+    /// requested after denial.
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
+    pub fn new_with_funding<'n, E: core::error::Error>(
+        types: &TypeEnvironment,
+        objects: impl IntoIterator<Item = (ObjectReference, Vec<(&'n str, FieldValue)>)>,
+        tolerated_dangling: &[ObjectReference],
+        before: &mut impl FnMut(ObjectClosureRequest) -> Result<(), E>,
+    ) -> Result<Self, ObjectClosureFundingRefusal<E>> {
+        let funding = NativeFunding::new(before);
+        Self::admit_with_funding(types, objects, tolerated_dangling, &funding)
+    }
+
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
+    fn admit_with_funding<'n, E: core::error::Error>(
+        types: &TypeEnvironment,
+        objects: impl IntoIterator<Item = (ObjectReference, Vec<(&'n str, FieldValue)>)>,
+        tolerated_dangling: &[ObjectReference],
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, ObjectClosureFundingRefusal<E>> {
+        let mut admitted = OrderedIndex::default();
+        let mut names = OrderedIndex::default();
+        funding.work(1)?;
+        let mut objects = objects.into_iter();
+        loop {
+            funding.work(1)?;
+            let Some((reference, attributes)) = objects.next() else {
+                break;
+            };
+            let Some(declared) = types.attributes_with_funding(reference.object_type(), funding)?
+            else {
+                return Err(ObjectClosureFundingRefusal::Invalid(
+                    funding.refusal(&reference, ObjectClosureCause::UnknownObjectType)?,
+                ));
+            };
+            let mut fields = Vec::new();
+            funding.work(1)?;
+            let mut attributes_iter = declared.iter();
+            while let Some(attribute) = attributes_iter.next_with_funding(funding)? {
+                funding.push(&mut fields, attribute)?;
+            }
+            let slots = match fill_slots_with_funding(types, &fields, attributes, funding) {
+                Ok(slots) => slots,
+                Err(SlotFundingRefusal::Funding(error)) => return Err(error.into()),
+                Err(SlotFundingRefusal::Invalid(refusal)) => {
+                    return Err(ObjectClosureFundingRefusal::Invalid(
+                        funding.refusal(&reference, ObjectClosureCause::Attribute(refusal))?,
+                    ));
+                }
+            };
+            if funding.get(&admitted, &reference)?.is_some() {
+                return Err(ObjectClosureFundingRefusal::Invalid(
+                    funding.refusal(&reference, ObjectClosureCause::DuplicateObject)?,
+                ));
+            }
+            if funding.get(&names, reference.object_type())?.is_none() {
+                let mut field_names = funding.vector(fields.len())?;
+                funding.work(1)?;
+                let mut fields = fields.into_iter();
+                loop {
+                    funding.work(1)?;
+                    let Some(attribute) = fields.next() else {
+                        break;
+                    };
+                    let name = funding.text(attribute.field().name())?;
+                    funding.push(&mut field_names, name)?;
+                }
+                funding.insert(
+                    &mut names,
+                    funding.effective(reference.object_type())?,
+                    field_names,
+                )?;
+            }
+            funding.insert(&mut admitted, reference, slots)?;
         }
         let closure = Self {
             objects: admitted,
             names,
         };
-        let tolerated: BTreeSet<&ObjectReference> = tolerated_dangling.iter().collect();
-        for (owner, slots) in &closure.objects {
-            closure.check_closed(owner, slots, &tolerated)?;
+        let mut tolerated = OrderedIndex::default();
+        funding.work(1)?;
+        let mut dangling = tolerated_dangling.iter();
+        loop {
+            funding.work(1)?;
+            let Some(reference) = dangling.next() else {
+                break;
+            };
+            funding.insert(&mut tolerated, reference, ())?;
+        }
+        {
+            funding.work(1)?;
+            let mut objects = closure.objects.iter();
+            loop {
+                funding.work(1)?;
+                let Some((owner, slots)) = objects.next() else {
+                    break;
+                };
+                closure.check_closed_with_funding(owner, slots, &tolerated, funding)?;
+            }
         }
         Ok(closure)
     }
@@ -264,43 +385,84 @@ impl ObjectClosure {
         ObjectAttributes { names, slots }
     }
 
-    #[implements("FR-106-AC-11", "FR-106-AC-13", "FR-106-AC-15")]
+    #[cfg(test)]
     fn check_closed(
         &self,
         owner: &ObjectReference,
         slots: &[FieldValue],
         tolerated: &BTreeSet<&ObjectReference>,
     ) -> Result<(), ObjectClosureRefusal> {
-        let mut pending: Vec<&Value> = present(slots).collect();
-        while let Some(value) = pending.pop() {
+        let mut permit = |_| Ok::<_, core::convert::Infallible>(());
+        let funding = NativeFunding::new(&mut permit);
+        let mut targets = OrderedIndex::default();
+        for reference in tolerated {
+            funding
+                .insert(&mut targets, *reference, ())
+                .unwrap_or_else(|_| unreachable!());
+        }
+        match self.check_closed_with_funding(owner, slots, &targets, &funding) {
+            Ok(()) => Ok(()),
+            Err(ObjectClosureFundingRefusal::Invalid(refusal)) => Err(refusal.into_boxed()),
+            Err(_) => unreachable!("unrestricted test traversal must fit"),
+        }
+    }
+
+    #[implements(
+        "FR-106-AC-11",
+        "FR-106-AC-13",
+        "FR-106-AC-15",
+        "FR-106-AC-16",
+        "FR-106-AC-17"
+    )]
+    fn check_closed_with_funding<E: core::error::Error>(
+        &self,
+        owner: &ObjectReference,
+        slots: &[FieldValue],
+        tolerated: &OrderedIndex<&ObjectReference, ()>,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<(), ObjectClosureFundingRefusal<E>> {
+        let mut pending = Vec::new();
+        queue_present(&mut pending, slots, funding)?;
+        loop {
+            funding.work(1)?;
+            let Some(value) = pending.pop() else {
+                return Ok(());
+            };
             match value {
                 Value::UnavailableSequenceOccurrence => {
-                    return Err(ObjectClosureRefusal {
-                        object: Box::new(owner.clone()),
-                        cause: ObjectClosureCause::Attribute(ConstructionRefusal {
+                    return Err(ObjectClosureFundingRefusal::Invalid(funding.refusal(
+                        owner,
+                        ObjectClosureCause::Attribute(ConstructionRefusal {
                             component: Component::Value,
                             cause: ConstructionCause::TypeMismatch,
                         }),
-                    });
+                    )?));
                 }
-                Value::Reference(reference)
-                    if !self.objects.contains_key(reference) && !tolerated.contains(reference) =>
-                {
-                    return Err(ObjectClosureRefusal {
-                        object: Box::new(owner.clone()),
-                        cause: ObjectClosureCause::DanglingReference(Box::new(reference.clone())),
-                    });
+                Value::Reference(reference) => {
+                    if funding.get(&self.objects, reference)?.is_none()
+                        && funding.get(tolerated, &reference)?.is_none()
+                    {
+                        return Err(ObjectClosureFundingRefusal::Invalid(
+                            funding.dangling(owner, reference)?,
+                        ));
+                    }
                 }
-                Value::Option(option) => pending.extend(option.payload()),
-                Value::Composite(composite) => pending.extend(present(composite.slots())),
-                Value::Collection(collection) => pending.extend(collection.elements()),
-                Value::Union(union) => pending.extend(union.payload()),
-                // A clock-place reference names a clock place, not an object. Its place
-                // id names an owner object, but the owner-existence check belongs to
-                // the caller (QExact FR-415 Behavior 3; FSL FR-230, FR-106), so it
-                // adds no closure edge here.
+                Value::Option(option) => {
+                    funding.work(1)?;
+                    if let Some(payload) = option.payload() {
+                        funding.push(&mut pending, payload)?;
+                    }
+                }
+                Value::Composite(composite) => {
+                    queue_present(&mut pending, composite.slots(), funding)?
+                }
+                Value::Collection(collection) => {
+                    queue_closure_values(&mut pending, collection.elements(), funding)?
+                }
+                Value::Union(union) => {
+                    queue_closure_values(&mut pending, union.payload(), funding)?
+                }
                 Value::ClockReference(_)
-                | Value::Reference(_)
                 | Value::Boolean(_)
                 | Value::Integer(_)
                 | Value::Rational(_)
@@ -316,23 +478,128 @@ impl ObjectClosure {
                 | Value::Enum(_)
                 | Value::Population(_) => {}
                 Value::Map(map) => {
-                    // `pending` pops last-in first-out, and entries may be held in
-                    // input order. Push the entries in reverse canonical key order
-                    // (FR-410-AC-7 `compare_keys`), each value before its key, so
-                    // they pop in ascending key order with a key before its value.
-                    let mut entries: Vec<&(Value, Value)> = map.entries().iter().collect();
-                    entries.sort_by(|a, b| {
-                        compare_keys(&a.0, &b.0).unwrap_or(core::cmp::Ordering::Equal)
-                    });
-                    for (key, value) in entries.into_iter().rev() {
-                        pending.push(value);
-                        pending.push(key);
+                    let mut entries = funding.vector(map.entries().len())?;
+                    funding.work(1)?;
+                    let mut original = map.entries().iter();
+                    loop {
+                        funding.work(1)?;
+                        let Some(entry) = original.next() else { break };
+                        funding.push(&mut entries, entry)?;
+                    }
+                    sort_map_entries(&mut entries, funding)?;
+                    funding.work(1)?;
+                    let mut ordered = entries.into_iter().rev();
+                    loop {
+                        funding.work(1)?;
+                        let Some((key, value)) = ordered.next() else {
+                            break;
+                        };
+                        funding.push(&mut pending, value)?;
+                        funding.push(&mut pending, key)?;
                     }
                 }
             }
         }
-        Ok(())
     }
+}
+
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
+fn queue_present<'a, E>(
+    pending: &mut Vec<&'a Value>,
+    slots: &'a [FieldValue],
+    funding: &NativeFunding<'_, E>,
+) -> Result<(), FundingFailure<E>> {
+    funding.work(1)?;
+    let mut slots = slots.iter();
+    loop {
+        funding.work(1)?;
+        let Some(slot) = slots.next() else { break };
+        if let FieldValue::Present(value) = slot {
+            funding.push(pending, value)?;
+        }
+    }
+    Ok(())
+}
+
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
+fn queue_closure_values<'a, E>(
+    pending: &mut Vec<&'a Value>,
+    values: &'a [Value],
+    funding: &NativeFunding<'_, E>,
+) -> Result<(), FundingFailure<E>> {
+    funding.work(1)?;
+    let mut values = values.iter();
+    loop {
+        funding.work(1)?;
+        let Some(value) = values.next() else { break };
+        funding.push(pending, value)?;
+    }
+    Ok(())
+}
+
+/// Stable merge order, with fallible permission before each comparison and move.
+#[implements("FR-106-AC-13", "FR-106-AC-16", "FR-106-AC-17")]
+fn sort_map_entries<E>(
+    entries: &mut [&(Value, Value)],
+    funding: &NativeFunding<'_, E>,
+) -> Result<(), FundingFailure<E>> {
+    if entries.len() < 2 {
+        return Ok(());
+    }
+    let mut scratch = funding.vector(entries.len())?;
+    funding.work(1)?;
+    let mut original = entries.iter();
+    loop {
+        funding.work(1)?;
+        let Some(entry) = original.next() else { break };
+        funding.push(&mut scratch, *entry)?;
+    }
+    let mut width = 1;
+    while width < entries.len() {
+        let mut start = 0;
+        while start < entries.len() {
+            let middle = start.saturating_add(width).min(entries.len());
+            let end = middle.saturating_add(width).min(entries.len());
+            let (mut left, mut right) = (start, middle);
+            funding.work(1)?;
+            let mut outputs = scratch[start..end].iter_mut();
+            loop {
+                funding.work(1)?;
+                let Some(output) = outputs.next() else { break };
+                let take_left = if right == end {
+                    true
+                } else if left == middle {
+                    false
+                } else {
+                    funding.work(1)?;
+                    funding
+                        .compare_keys(&entries[left].0, &entries[right].0)?
+                        .unwrap_or(core::cmp::Ordering::Equal)
+                        .is_le()
+                };
+                funding.work(1)?;
+                if take_left {
+                    *output = entries[left];
+                    left += 1;
+                } else {
+                    *output = entries[right];
+                    right += 1;
+                }
+            }
+            start = end;
+        }
+        funding.work(1)?;
+        let mut moves = entries.iter_mut().zip(&scratch);
+        loop {
+            funding.work(1)?;
+            let Some((output, entry)) = moves.next() else {
+                break;
+            };
+            *output = *entry;
+        }
+        width = width.saturating_mul(2);
+    }
+    Ok(())
 }
 
 impl PartialEq for ObjectClosure {
@@ -505,13 +772,6 @@ fn same_map_value(left: &Value, right: &Value) -> bool {
     )
 }
 
-fn present(slots: &[FieldValue]) -> impl Iterator<Item = &Value> {
-    slots.iter().filter_map(|slot| match slot {
-        FieldValue::Present(value) => Some(value),
-        FieldValue::Absent | FieldValue::Null => None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +796,545 @@ mod tests {
     const A: u8 = 1;
     const B: u8 = 2;
     const UNDECLARED: u8 = 3;
+
+    #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+    enum CallerStop {
+        #[error("caller declined event {0}")]
+        Event(usize),
+        #[error("caller declined {0} bytes")]
+        Bytes(usize),
+        #[error("original caller cancellation: {0:?}")]
+        Cancelled(filament_exact::CancelCause),
+        #[error("original caller budget: {0:?}")]
+        Budget(filament_exact::Incomplete),
+    }
+
+    #[trace("FR-106-AC-16", "FR-106-AC-17")]
+    #[test]
+    fn funded_closure_preserves_named_slots_and_each_semantic_refusal() {
+        let types = ordered(["a", "b"]);
+        let owner = reference(A, "owner");
+        let supplied = || vec![(owner.clone(), vec![("b", int(2)), ("a", int(1))])];
+        let funded = ObjectClosure::new_with_funding(&types, supplied(), &[], &mut |_| {
+            Ok::<_, CallerStop>(())
+        })
+        .expect("fully funded closure");
+        assert_eq!(funded, ObjectClosure::new(&types, supplied(), &[]).unwrap());
+        let (actual_owner, attributes) = funded.iter().next().unwrap();
+        assert_eq!(actual_owner, &owner);
+        let named: Vec<_> = attributes
+            .iter()
+            .map(|(name, slot)| (name, held(slot)))
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                ("a", Some(1_i64.into())),
+                ("b", Some(2_i64.into())),
+                ("note", None)
+            ]
+        );
+
+        let types = self::types();
+        let cases = [
+            (
+                vec![object(&owner), object(&owner)],
+                ObjectClosureCause::DuplicateObject,
+            ),
+            (
+                vec![object(&reference(UNDECLARED, "unknown"))],
+                ObjectClosureCause::UnknownObjectType,
+            ),
+            (
+                vec![(owner.clone(), vec![])],
+                ObjectClosureCause::Attribute(ConstructionRefusal {
+                    component: Component::Field("x".into()),
+                    cause: ConstructionCause::MissingField,
+                }),
+            ),
+            (
+                vec![(owner.clone(), vec![("other", int(1))])],
+                ObjectClosureCause::Attribute(ConstructionRefusal {
+                    component: Component::Field("other".into()),
+                    cause: ConstructionCause::UndeclaredField,
+                }),
+            ),
+            (
+                vec![(owner.clone(), vec![("x", int(1)), ("x", int(2))])],
+                ObjectClosureCause::Attribute(ConstructionRefusal {
+                    component: Component::Field("x".into()),
+                    cause: ConstructionCause::DuplicateField,
+                }),
+            ),
+            (
+                vec![(
+                    owner.clone(),
+                    vec![("x", FieldValue::Present(Value::Boolean(true)))],
+                )],
+                ObjectClosureCause::Attribute(ConstructionRefusal {
+                    component: Component::Field("x".into()),
+                    cause: ConstructionCause::TypeMismatch,
+                }),
+            ),
+        ];
+        for (objects, expected) in cases {
+            let refusal =
+                ObjectClosure::new_with_funding(&types, objects.clone(), &[], &mut |_| {
+                    Ok::<_, CallerStop>(())
+                })
+                .expect_err("malformed closure must refuse");
+            let ObjectClosureFundingRefusal::Invalid(refusal) = refusal else {
+                panic!("permitted resource requests must retain semantic refusal");
+            };
+            assert_eq!(refusal.cause, expected);
+            assert_eq!(
+                refusal.into_boxed(),
+                ObjectClosure::new(&types, objects, &[]).unwrap_err()
+            );
+        }
+    }
+
+    #[trace("FR-106-AC-17")]
+    #[test]
+    fn funded_closure_denial_leaves_the_next_input_and_all_later_requests_untouched() {
+        use core::cell::Cell;
+        let types = types();
+        let owner = reference(A, "owner");
+        let mut permitted = Vec::new();
+        ObjectClosure::new_with_funding(&types, [object(&owner)], &[], &mut |request| {
+            permitted.push(request);
+            Ok::<_, CallerStop>(())
+        })
+        .expect("control closure");
+        assert!(permitted
+            .iter()
+            .any(|request| matches!(request, ObjectClosureRequest::Reserve { .. })));
+        for denied_at in 0..permitted.len() {
+            let next_calls = Cell::new(0);
+            let mut input = [object(&owner)].into_iter();
+            let objects = core::iter::from_fn(|| {
+                next_calls.set(next_calls.get() + 1);
+                input.next()
+            });
+            let mut requests = 0;
+            let result = ObjectClosure::new_with_funding(&types, objects, &[], &mut |request| {
+                assert_eq!(request, permitted[requests]);
+                let this = requests;
+                requests += 1;
+                if this == denied_at {
+                    Err(CallerStop::Event(this))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(
+                matches!(result, Err(ObjectClosureFundingRefusal::Caller(CallerStop::Event(index))) if index == denied_at)
+            );
+            assert_eq!(requests, denied_at + 1, "no request follows the denial");
+            if denied_at < 2 {
+                assert_eq!(
+                    next_calls.get(),
+                    0,
+                    "input advancement requires its own permission"
+                );
+            }
+        }
+    }
+
+    #[trace("FR-106-AC-17")]
+    #[test]
+    fn funded_closure_first_growth_denial_performs_no_allocation() {
+        let types = types();
+        let input = [object(&reference(A, "owner"))];
+        let mut outcome = None;
+        let measured = allocation_counter::measure(|| {
+            outcome = Some(ObjectClosure::new_with_funding(
+                &types,
+                input,
+                &[],
+                &mut |request| match request {
+                    ObjectClosureRequest::Work { .. }
+                    | ObjectClosureRequest::InitializeInteger { .. }
+                    | ObjectClosureRequest::InitializePayload { .. } => Ok(()),
+                    ObjectClosureRequest::Reserve { bytes } => Err(CallerStop::Bytes(bytes)),
+                },
+            ));
+        });
+        assert_eq!(
+            measured.count_total, 0,
+            "declined growth must not reach the allocator"
+        );
+        assert!(
+            matches!(outcome, Some(Err(ObjectClosureFundingRefusal::Caller(CallerStop::Bytes(bytes)))) if bytes > 0)
+        );
+    }
+
+    #[trace("FR-106-AC-17")]
+    #[test]
+    fn funded_refusal_copy_denial_performs_no_allocation() {
+        let types = types();
+        let input = [object(&reference(UNDECLARED, "unknown"))];
+        let mut outcome = None;
+        let mut growths = 0;
+        let measured = allocation_counter::measure(|| {
+            outcome = Some(ObjectClosure::new_with_funding(
+                &types,
+                input,
+                &[],
+                &mut |request| match request {
+                    ObjectClosureRequest::Work { .. }
+                    | ObjectClosureRequest::InitializeInteger { .. }
+                    | ObjectClosureRequest::InitializePayload { .. } => Ok(()),
+                    ObjectClosureRequest::Reserve { bytes } => {
+                        growths += 1;
+                        Err(CallerStop::Bytes(bytes))
+                    }
+                },
+            ));
+        });
+        assert_eq!(growths, 1, "refusal staging requests no later copy");
+        assert_eq!(measured.count_total, 0);
+        assert!(
+            matches!(outcome, Some(Err(ObjectClosureFundingRefusal::Caller(CallerStop::Bytes(bytes)))) if bytes > 0)
+        );
+    }
+
+    #[trace("FR-106-AC-17")]
+    #[test]
+    fn closure_storage_capacity_precedes_caller_permission() {
+        let mut requests = 0;
+        let mut before = |_| {
+            requests += 1;
+            Ok::<_, CallerStop>(())
+        };
+        let mut values: Vec<u64> = Vec::new();
+        let outcome = NativeFunding::new(&mut before).reserve(&mut values, usize::MAX);
+        assert!(
+            matches!(outcome, Err(FundingFailure::Storage(crate::declaration::StorageFailure::Capacity(request)))
+            if request.unit() == crate::declaration::StorageUnit::Bytes && request.amount() == usize::MAX)
+        );
+        assert_eq!(requests, 0);
+        assert_eq!(values.capacity(), 0);
+    }
+
+    #[trace("FR-106-AC-11", "FR-106-AC-13", "FR-106-AC-16")]
+    #[test]
+    fn funded_map_closure_keeps_canonical_first_refusal_and_tolerated_targets() {
+        let reference_type = ValueType::Reference(object_type(B));
+        let types = map_field_types(ValueType::Integer, reference_type.clone());
+        let owner = reference(A, "owner");
+        let lower = reference(B, "lower");
+        let upper = reference(B, "upper");
+        let map = from_admitted_map(
+            MapType::new(ValueType::Integer, reference_type, None).unwrap(),
+            vec![
+                (
+                    Value::Integer(10_i64.into()),
+                    Value::Reference(upper.clone()),
+                ),
+                (
+                    Value::Integer(9_i64.into()),
+                    Value::Reference(lower.clone()),
+                ),
+            ],
+        )
+        .unwrap();
+        let owner_object = || (owner.clone(), vec![("x", FieldValue::Present(map.clone()))]);
+        let stopped = ObjectClosure::new_with_funding(&types, [owner_object()], &[], &mut |_| {
+            Ok::<_, CallerStop>(())
+        });
+        assert!(
+            matches!(stopped, Err(ObjectClosureFundingRefusal::Invalid(ObjectClosureRefusal {
+            object, cause: ObjectClosureCause::DanglingReference(target),
+        })) if object == owner && target == lower)
+        );
+        let tolerated = ObjectClosure::new_with_funding(
+            &types,
+            [owner_object()],
+            &[lower.clone(), upper.clone()],
+            &mut |_| Ok::<_, CallerStop>(()),
+        )
+        .unwrap();
+        assert_eq!(tolerated.iter().count(), 1);
+        let closed = ObjectClosure::new_with_funding(
+            &types,
+            [owner_object(), object(&lower), object(&upper)],
+            &[],
+            &mut |_| Ok::<_, CallerStop>(()),
+        )
+        .unwrap();
+        assert_eq!(closed.iter().count(), 3);
+        assert!(closed.contains(&lower));
+        assert!(closed.contains(&upper));
+    }
+
+    #[trace("FR-106-AC-17")]
+    #[test]
+    fn funded_closure_reuses_the_original_scope_prefix_and_stricter_ceiling() {
+        use core::cell::Cell;
+        use filament_exact::{Charge, ChargePoint, Incomplete, Integer, LimitKind, WorkScope};
+        #[derive(Debug, Eq, PartialEq, thiserror::Error)]
+        #[error("original caller work stop: {0:?}")]
+        struct Stop(Incomplete);
+        let limits = ScalarLimits {
+            integer_bits: 64,
+            decimal_digits: 20,
+            scale_expansion: 0,
+            text_input_bytes: 128,
+            text_scalars: 128,
+            normalized_scalars: 128,
+            unit_edges: 0,
+            value_occurrences: 16,
+            work_units: 4,
+            result_units: 16,
+        };
+        let scope = WorkScope::new(limits);
+        let mut prefix = scope.meter();
+        prefix
+            .charge(Charge::new(ChargePoint::CollectionVisit).work(Integer::from(2_u64)))
+            .unwrap();
+        let mut caller = scope
+            .narrow(ScalarLimits {
+                work_units: 3,
+                ..limits
+            })
+            .meter();
+        let types = types();
+        let next_calls = Cell::new(0);
+        let mut input = [object(&reference(A, "owner"))].into_iter();
+        let objects = core::iter::from_fn(|| {
+            next_calls.set(next_calls.get() + 1);
+            input.next()
+        });
+        let result = ObjectClosure::new_with_funding(&types, objects, &[], &mut |request| {
+            if let ObjectClosureRequest::Work { units: amount } = request {
+                caller
+                    .charge(Charge::new(ChargePoint::CollectionVisit).work(Integer::from(amount)))
+                    .map_err(Stop)?;
+            }
+            Ok(())
+        });
+        let Err(ObjectClosureFundingRefusal::Caller(Stop(failure))) = result else {
+            panic!("the original shared ceiling must stop input advancement");
+        };
+        assert_eq!(failure.limit_kind, LimitKind::WorkUnits);
+        assert_eq!((failure.limit, failure.consumed), (3, 3));
+        assert_eq!(failure.next_charge, 1_u64.into());
+        assert_eq!(scope.consumed_work(), 3);
+        assert_eq!(next_calls.get(), 0);
+    }
+
+    #[trace("FR-106-AC-17")]
+    #[test]
+    fn funded_closure_preserves_pre_and_late_original_cancellation() {
+        use filament_exact::{Cancel, CancelCause};
+        let types = types();
+        for before_start in [true, false] {
+            let cancel = Cancel::new();
+            let input = [object(&reference(A, "owner"))];
+            if before_start {
+                cancel.cancel(CancelCause::Requested);
+            }
+            let mut requests = 0;
+            let mut cancelled_at = None;
+            let result = ObjectClosure::new_with_funding(&types, input, &[], &mut |request| {
+                requests += 1;
+                let _ = cancel.poll();
+                if let Some(cause) = cancel.cause() {
+                    return Err(CallerStop::Cancelled(cause));
+                }
+                if matches!(request, ObjectClosureRequest::Reserve { .. }) {
+                    cancelled_at = Some(requests);
+                    cancel.cancel(CancelCause::Deadline);
+                }
+                Ok(())
+            });
+            let expected = if before_start {
+                CancelCause::Requested
+            } else {
+                CancelCause::Deadline
+            };
+            assert!(
+                matches!(result, Err(ObjectClosureFundingRefusal::Caller(CallerStop::Cancelled(cause))) if cause == expected)
+            );
+            assert_eq!(
+                requests,
+                cancelled_at.unwrap_or(0) + 1,
+                "cancellation stops the very next action"
+            );
+        }
+    }
+
+    #[trace("FR-106-AC-13", "FR-106-AC-17")]
+    #[test]
+    fn map_ordering_denial_precedes_the_native_key_comparison() {
+        let input = [
+            (Value::Integer(10_i64.into()), Value::Boolean(false)),
+            (Value::Integer(9_i64.into()), Value::Boolean(true)),
+        ];
+        let mut entries = [&input[0], &input[1]];
+        let mut work = 0;
+        let mut outcome = None;
+        let measured = allocation_counter::measure(|| {
+            let mut before = |request| {
+                if matches!(request, ObjectClosureRequest::Work { .. }) {
+                    work += 1;
+                    if work == 3 {
+                        return Err(CallerStop::Event(work));
+                    }
+                }
+                Ok(())
+            };
+            outcome = Some(sort_map_entries(
+                &mut entries,
+                &NativeFunding::new(&mut before),
+            ));
+        });
+        assert!(matches!(
+            outcome,
+            Some(Err(FundingFailure::Caller(CallerStop::Event(3))))
+        ));
+        assert_eq!(work, 3);
+        assert_eq!(
+            measured.count_total, 1,
+            "only the admitted merge scratch grows; Exact comparison scratch must not be allocated"
+        );
+        assert!(core::ptr::eq(entries[0], &input[0]));
+        assert!(core::ptr::eq(entries[1], &input[1]));
+    }
+
+    fn leaf_limits(work_units: u64) -> ScalarLimits {
+        ScalarLimits {
+            integer_bits: 64,
+            decimal_digits: 20,
+            scale_expansion: 0,
+            text_input_bytes: 1024,
+            text_scalars: 1024,
+            normalized_scalars: 1024,
+            unit_edges: 0,
+            value_occurrences: 1024,
+            work_units,
+            result_units: 1024,
+        }
+    }
+
+    #[trace("FR-106-AC-13", "FR-106-AC-17")]
+    #[test]
+    fn map_key_bytes_keep_original_work_prefix_and_late_cancellation() {
+        use filament_exact::{Cancel, CancelCause, Charge, ChargePoint, LimitKind, WorkScope};
+        let prefix = "x".repeat(256);
+        let values = [
+            (
+                Value::String(alloc::format!("{prefix}b")),
+                Value::Boolean(false),
+            ),
+            (
+                Value::String(alloc::format!("{prefix}a")),
+                Value::Boolean(true),
+            ),
+        ];
+        for late_cancel in [false, true] {
+            let scope = WorkScope::new(leaf_limits(if late_cancel { 4096 } else { 64 }));
+            let mut previous = scope.meter();
+            previous
+                .charge(Charge::new(ChargePoint::CollectionVisit).work(7_u64.into()))
+                .unwrap();
+            let mut caller = scope.meter();
+            let cancel = Cancel::new();
+            let mut admitted = 0;
+            let mut refused = false;
+            let mut entries = [&values[0], &values[1]];
+            let mut before = |request| {
+                assert!(!refused, "no request may follow a declined key action");
+                let _ = cancel.poll();
+                if let Some(cause) = cancel.cause() {
+                    refused = true;
+                    return Err(CallerStop::Cancelled(cause));
+                }
+                if let ObjectClosureRequest::Work { units } = request {
+                    if let Err(error) =
+                        caller.charge(Charge::new(ChargePoint::CollectionVisit).work(units.into()))
+                    {
+                        refused = true;
+                        return Err(CallerStop::Budget(error));
+                    }
+                    admitted += units;
+                    if late_cancel && admitted >= 24 {
+                        cancel.cancel(CancelCause::Deadline);
+                    }
+                }
+                Ok(())
+            };
+            let result = sort_map_entries(&mut entries, &NativeFunding::new(&mut before));
+            if late_cancel {
+                assert!(matches!(
+                    result,
+                    Err(FundingFailure::Caller(CallerStop::Cancelled(
+                        CancelCause::Deadline
+                    )))
+                ));
+            } else {
+                let Err(FundingFailure::Caller(CallerStop::Budget(failure))) = result else {
+                    panic!("the native byte comparison must use the original finite allowance");
+                };
+                assert_eq!(failure.limit_kind, LimitKind::WorkUnits);
+                assert_eq!(failure.limit, 64);
+                assert_eq!(failure.consumed, scope.consumed_work());
+            }
+            assert!(
+                admitted >= 24,
+                "the control must reach inside the native key bytes"
+            );
+            assert_eq!(scope.consumed_work(), 7 + admitted);
+            assert!(core::ptr::eq(entries[0], &values[0]));
+            assert!(core::ptr::eq(entries[1], &values[1]));
+        }
+    }
+
+    #[trace("FR-106-AC-16", "FR-106-AC-17")]
+    #[test]
+    fn retained_type_links_use_the_original_scope_and_preserve_mismatch() {
+        use filament_exact::{Charge, ChargePoint, WorkScope};
+        let mut expected = ValueType::Integer;
+        let mut equal = ValueType::Integer;
+        let mut wrong = ValueType::Boolean;
+        for _ in 0..200 {
+            expected = ValueType::option(expected);
+            equal = ValueType::option(equal);
+            wrong = ValueType::option(wrong);
+        }
+        let mut permit = |_| Ok::<_, CallerStop>(());
+        let funding = NativeFunding::new(&mut permit);
+        assert!(funding
+            .same_type(&expected, &equal)
+            .unwrap_or_else(|_| panic!("admitted type comparison")));
+        assert!(!funding
+            .same_type(&expected, &wrong)
+            .unwrap_or_else(|_| panic!("admitted mismatch")));
+
+        let scope = WorkScope::new(leaf_limits(32));
+        let mut previous = scope.meter();
+        previous
+            .charge(Charge::new(ChargePoint::CollectionVisit).work(5_u64.into()))
+            .unwrap();
+        let mut caller = scope.meter();
+        let mut before = |request| {
+            if let ObjectClosureRequest::Work { units } = request {
+                caller
+                    .charge(Charge::new(ChargePoint::CollectionVisit).work(units.into()))
+                    .map_err(CallerStop::Budget)?;
+            }
+            Ok(())
+        };
+        let stopped = NativeFunding::new(&mut before).same_type(&expected, &equal);
+        let Err(FundingFailure::Caller(CallerStop::Budget(failure))) = stopped else {
+            panic!("nested type traversal must not restart or bypass the caller scope");
+        };
+        assert_eq!(failure.limit, 32);
+        assert_eq!(failure.consumed, scope.consumed_work());
+        assert!(scope.consumed_work() > 5);
+        assert!(scope.consumed_work() <= 32);
+    }
 
     /// Model object types `A` and `B`, each with one required `Int`
     /// attribute `x`.

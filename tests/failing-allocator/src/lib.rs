@@ -9,12 +9,18 @@ use std::ptr;
 thread_local! {
     static REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
     static FAILED_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// System allocator with a thread-local, one-shot denial.
 pub struct FailingAllocator;
 
 fn deny(size: usize) -> bool {
+    ALLOCATIONS.with(|count| {
+        if let Some(current) = count.get() {
+            count.set(Some(current + 1));
+        }
+    });
     REMAINING.with(|remaining| match remaining.get() {
         Some(0) => {
             remaining.set(None);
@@ -78,4 +84,14 @@ pub fn arm(successful: usize) {
 pub fn disarm() -> Option<usize> {
     REMAINING.with(|remaining| remaining.set(None));
     FAILED_BYTES.with(Cell::take)
+}
+
+/// Count every actual allocation/reallocation on this thread until stopped.
+pub fn begin_counting() {
+    ALLOCATIONS.with(|count| count.set(Some(0)));
+}
+
+/// Stop counting and return the physical allocation request count.
+pub fn end_counting() -> usize {
+    ALLOCATIONS.with(|count| count.take().unwrap_or(0))
 }

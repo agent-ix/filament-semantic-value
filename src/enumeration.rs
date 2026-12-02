@@ -6,14 +6,18 @@
 //! ([`compare_enum`]). Node identity (preimages, digests, owner join and
 //! stale-key refusal) stays with the caller.
 
-use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::declaration::OrderedIndex;
+use crate::native_funding::{permitting, FundingFailure, NativeFunding};
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt;
+use triomphe::Arc;
+
+use ix_trace_rs::implements;
 
 use crate::semantic_node::{InvalidSemanticGraph, SemanticGraphCause};
-use crate::stop::{outcome_from_stop, Stop};
+use crate::stop::outcome_from_stop;
 use filament_exact::{
     is_identifier, Charge, ChargePoint, ComparisonOperator, IllTyped, IllTypedCause, LimitKind,
     Meter, NodeKey, Outcome, VariantId,
@@ -34,20 +38,50 @@ pub fn is_member_list(members: &[String]) -> bool {
 /// under. It does not mint or verify the key: this type takes the declaration key
 /// the caller admitted as given (only the checking stage mints and
 /// verifies node keys).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct EnumDeclaration {
     key: NodeKey,
     ordered: bool,
-    members: Arc<[String]>,
+    members: Arc<Vec<String>>,
 }
 
+impl PartialEq for EnumDeclaration {
+    #[implements("FR-137-AC-6")]
+    fn eq(&self, other: &Self) -> bool {
+        permitting(|funding| self.same_with_funding(other, funding))
+    }
+}
+impl Eq for EnumDeclaration {}
+
 impl EnumDeclaration {
-    pub(crate) fn from_admitted(key: NodeKey, ordered: bool, members: Vec<String>) -> Self {
-        Self {
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    pub(crate) fn same_with_funding<E>(
+        &self,
+        other: &Self,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<bool, FundingFailure<E>> {
+        if !funding.compare(&self.key, &other.key)?.is_eq() {
+            return Ok(false);
+        }
+        funding.work(1)?;
+        if self.ordered != other.ordered {
+            return Ok(false);
+        }
+        same_member_lists(&self.members, &other.members, funding)
+    }
+
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
+    pub(crate) fn from_admitted_with_funding<E>(
+        key: NodeKey,
+        ordered: bool,
+        members: Vec<String>,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        Ok(Self {
             key,
             ordered,
-            members: members.into(),
-        }
+            members: funding.shared(members)?,
+        })
     }
 
     /// The declaration node `key` with its member cases, in declaration
@@ -96,6 +130,7 @@ impl EnumDeclaration {
         Self::sorted_if_unordered(key, false, members)
     }
 
+    #[implements("FR-136-AC-5", "FR-137-AC-6")]
     fn sorted_if_unordered(
         key: NodeKey,
         ordered: bool,
@@ -109,7 +144,7 @@ impl EnumDeclaration {
         Ok(Self {
             key,
             ordered,
-            members: members.into(),
+            members: permitting(|funding| funding.shared(members)),
         })
     }
 
@@ -166,26 +201,31 @@ pub struct EnumValue {
     declaration: NodeKey,
     member: NodeKey,
     ordered: bool,
-    members: Arc<[String]>,
+    members: Arc<Vec<String>>,
     position: usize,
-    case: Box<str>,
+    case: String,
 }
 
 impl EnumValue {
-    pub(crate) fn from_admitted(
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
+    pub(crate) fn from_admitted_with_funding<E>(
         declaration: &EnumDeclaration,
         member: NodeKey,
         position: usize,
-        case: Box<str>,
-    ) -> Self {
-        Self {
-            declaration: declaration.key.clone(),
+        case: String,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        let declaration_key = funding.node(&declaration.key)?;
+        funding.work(1)?;
+        let members = Arc::clone(&declaration.members);
+        Ok(Self {
+            declaration: declaration_key,
             member,
             ordered: declaration.ordered,
-            members: declaration.members.clone(),
+            members,
             position,
             case,
-        }
+        })
     }
 
     /// Declaration node key.
@@ -193,9 +233,21 @@ impl EnumValue {
         self.declaration.clone()
     }
 
+    /// The original declaration key, without cloning its shared node reference.
+    #[implements("FR-136-AC-3")]
+    pub fn declaration_ref(&self) -> &NodeKey {
+        &self.declaration
+    }
+
     /// Member node key.
     pub fn member(&self) -> NodeKey {
         self.member.clone()
+    }
+
+    /// The original member key, without cloning its shared node reference.
+    #[implements("FR-136-AC-3")]
+    pub fn member_ref(&self) -> &NodeKey {
+        &self.member
     }
 
     /// Zero-based QSpec FR-141 canonical-list position of the member: the same
@@ -214,6 +266,29 @@ impl EnumValue {
     /// Exact member cases retained from the admitted declaration, in canonical order.
     pub fn declaration_members(&self) -> &[String] {
         &self.members
+    }
+
+    /// The actual native member-list owner, borrowed without acquiring a reference.
+    /// `Arc::ptr_eq` against another such owner or a retained native pin tests
+    /// shared payload independently of equal contents.
+    #[implements("FR-136-AC-2", "FR-136-AC-3", "FR-136-AC-5")]
+    pub fn declaration_members_owner(&self) -> &Arc<Vec<String>> {
+        &self.members
+    }
+
+    /// Retain this actual member-list owner after the original caller permits
+    /// its outgoing reference. The payload and its strings are not copied.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's error unchanged, before acquiring the reference.
+    #[implements("FR-136-AC-4", "FR-136-AC-5")]
+    pub fn pin_declaration_members_with_admission<E>(
+        &self,
+        before: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Arc<Vec<String>>, E> {
+        before()?;
+        Ok(Arc::clone(&self.members))
     }
 
     /// The case identifier.
@@ -244,12 +319,246 @@ impl EnumValue {
 /// The table is shared behind an `Arc`: a clone is a reference
 /// count, so every checked equality over one enum can hold that enum's
 /// table without copying it.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct EnumMemberIndex(Arc<BTreeMap<VariantId, EnumValue>>);
+#[derive(Clone, Eq, PartialEq)]
+pub struct EnumMemberIndex(Arc<OrderedIndex<VariantId, EnumValue>>);
+
+impl Default for EnumMemberIndex {
+    #[implements("FR-136-AC-1", "FR-136-AC-5", "FR-137-AC-6")]
+    fn default() -> Self {
+        permitting(Self::empty_with_funding)
+    }
+}
+
+impl fmt::Debug for EnumMemberIndex {
+    #[implements("FR-136-AC-5", "FR-137-AC-6")]
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("EnumMemberIndex")
+            .field(&self.0.debug_as_map())
+            .finish()
+    }
+}
 
 impl EnumMemberIndex {
+    #[implements("FR-136-AC-1", "FR-137-AC-3", "FR-137-AC-5")]
+    pub(crate) fn empty_with_funding<E>(
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        funding.shared(OrderedIndex::default()).map(Self)
+    }
+
+    #[implements("FR-136-AC-5", "FR-137-AC-5")]
+    pub(crate) fn record_with_funding<E>(
+        &mut self,
+        variant: VariantId,
+        member: EnumValue,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<(), FundingFailure<E>> {
+        self.record_with_storage(variant, member, funding, &mut |left, right| {
+            funding.compare(left, right)
+        })
+    }
+
+    /// Borrow the actual member after the original caller admits the native
+    /// index lookup and identity comparisons; no VariantId is copied.
+    /// # Errors
+    /// Returns the original caller or native storage failure.
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    pub fn resolve_with_funding<E>(
+        &self,
+        variant: &VariantId,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Option<&EnumValue>, filament_exact::ValueFundingError<E>> {
+        self.resolve_native(variant, &NativeFunding::new(before))
+            .map_err(FundingFailure::into_value)
+    }
+
+    #[implements("FR-137-AC-1", "FR-137-AC-5")]
+    pub(crate) fn resolve_native<E>(
+        &self,
+        variant: &VariantId,
+        funding: &NativeFunding<'_, E>,
+    ) -> Result<Option<&EnumValue>, FundingFailure<E>> {
+        funding.get(&self.0, variant)
+    }
+
+    /// Whether both indexes retain the same actual native map owner.
+    /// Independent empty or equal maps are distinct; native clones share until
+    /// a write through the existing copy-on-write owner detaches one root.
+    #[implements("FR-136-AC-1", "FR-136-AC-2")]
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Retain this native index owner after the caller permits its outgoing
+    /// reference. This is the existing shallow native clone, with no allocation
+    /// or row/key/value copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's error unchanged, before acquiring the reference.
+    #[implements("FR-136-AC-1", "FR-136-AC-4", "FR-136-AC-5")]
+    pub fn pin_with_admission<E>(
+        &self,
+        before: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        before()?;
+        Ok(self.clone())
+    }
+
+    /// Every actual stored key and value, in native `VariantId` order.
+    /// The iterator borrows the complete index without filtering, allocation,
+    /// cloning or key reconstruction. Metered callers admit acquisition and
+    /// each advance through [`Self::entries_with_admission`].
+    #[implements("FR-136-AC-1", "FR-136-AC-3")]
+    pub fn entries(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&VariantId, &EnumValue)>
+           + ExactSizeIterator
+           + core::iter::FusedIterator
+           + Clone {
+        self.0.iter()
+    }
+
+    /// Borrow the native cursor after admission, then ask the same original
+    /// caller before every advance, including the advance finding exhaustion.
+    /// A declined advance returns its error once and fuses the cursor: later
+    /// advances neither visit rows nor request more admission.
+    ///
+    /// The callback retains the original ledger, consumed prefix and
+    /// cancellation context; this iterator creates no allowance or counter.
+    ///
+    /// # Errors
+    ///
+    /// Initial denial returns the caller's error before cursor acquisition.
+    /// A later denial is the next iterator item, unchanged.
+    #[implements("FR-136-AC-4")]
+    pub fn entries_with_admission<'s, 'p, E: 'p>(
+        &'s self,
+        before: &'p mut impl FnMut() -> Result<(), E>,
+    ) -> Result<
+        impl core::iter::FusedIterator<Item = Result<(&'s VariantId, &'s EnumValue), E>> + 'p,
+        E,
+    >
+    where
+        's: 'p,
+    {
+        before()?;
+        let mut entries = self.entries();
+        let mut denied = false;
+        Ok(core::iter::from_fn(move || {
+            if denied {
+                return None;
+            }
+            if let Err(error) = before() {
+                denied = true;
+                return Some(Err(error));
+            }
+            entries.next().map(Ok)
+        })
+        .fuse())
+    }
+
+    #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
     pub(crate) fn record_admitted(&mut self, variant: VariantId, member: EnumValue) {
-        Arc::make_mut(&mut self.0).insert(variant, member);
+        permitting(|funding| self.record_with_funding(variant, member, funding))
+    }
+
+    #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
+    fn record_with_storage<E>(
+        &mut self,
+        variant: VariantId,
+        member: EnumValue,
+        funding: &NativeFunding<'_, E>,
+        compare: &mut impl FnMut(
+            &VariantId,
+            &VariantId,
+        ) -> Result<core::cmp::Ordering, FundingFailure<E>>,
+    ) -> Result<(), FundingFailure<E>> {
+        self.record_candidate(
+            (variant, member),
+            funding,
+            &mut |left, pair| compare(left, &pair.0),
+            Ok,
+        )
+    }
+
+    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
+    pub(crate) fn record_materialized<E>(
+        &mut self,
+        variant: &VariantId,
+        funding: &NativeFunding<'_, E>,
+        build: impl FnOnce() -> Result<EnumValue, FundingFailure<E>>,
+    ) -> Result<(), FundingFailure<E>> {
+        self.record_candidate(
+            variant,
+            funding,
+            &mut |left, right| funding.compare(left, *right),
+            |variant| Ok((funding.variant(variant)?, build()?)),
+        )
+    }
+
+    #[implements("FR-136-AC-5", "FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
+    fn record_candidate<C, E>(
+        &mut self,
+        candidate: C,
+        funding: &NativeFunding<'_, E>,
+        compare: &mut impl FnMut(&VariantId, &C) -> Result<core::cmp::Ordering, FundingFailure<E>>,
+        build: impl FnOnce(C) -> Result<(VariantId, EnumValue), FundingFailure<E>>,
+    ) -> Result<(), FundingFailure<E>> {
+        funding.work(1)?;
+        if let Some(index) = Arc::get_mut(&mut self.0) {
+            index.insert_candidate(
+                candidate,
+                &mut |amount| funding.work(amount),
+                compare,
+                (|entries| funding.reserve(entries, 1), &mut |bytes| {
+                    funding.initialize(bytes)
+                }),
+                build,
+                crate::declaration::ExistingEntry::Replace,
+            )?;
+            return Ok(());
+        }
+        let mut detached = self.0.try_copy_with(
+            &mut || funding.work(1),
+            &mut |key, value| {
+                let key = funding.variant(key)?;
+                let declaration = funding.node(&value.declaration)?;
+                let member = funding.node(&value.member)?;
+                funding.work(1)?;
+                let members = Arc::clone(&value.members);
+                let case = funding.text(&value.case)?;
+                Ok((
+                    key,
+                    EnumValue {
+                        declaration,
+                        member,
+                        ordered: value.ordered,
+                        members,
+                        position: value.position,
+                        case,
+                    },
+                ))
+            },
+            (
+                |entries, additional| funding.reserve(entries, additional),
+                &mut |bytes| funding.initialize(bytes),
+            ),
+        )?;
+        detached.insert_candidate(
+            candidate,
+            &mut |amount| funding.work(amount),
+            compare,
+            (|entries| funding.reserve(entries, 1), &mut |bytes| {
+                funding.initialize(bytes)
+            }),
+            build,
+            crate::declaration::ExistingEntry::Replace,
+        )?;
+        let root = funding.shared(detached)?;
+        self.0 = root;
+        Ok(())
     }
 
     /// Record one admitted member, keyed by its own `VariantId`
@@ -259,8 +568,9 @@ impl EnumMemberIndex {
     /// identical members (same declaration, same case) share one
     /// `VariantId`, so recording either is equivalent; with keys taken as
     /// given, the index is keyed by whatever key the caller admitted.
+    #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
     pub fn record(&mut self, member: EnumValue) {
-        Arc::make_mut(&mut self.0).insert(member.variant(), member);
+        self.record_admitted(member.variant(), member);
     }
 
     /// The full checked member `variant` names, or `None` when it was never
@@ -289,45 +599,112 @@ impl EnumMemberIndex {
 /// Compare two enum values. Differing admitted declaration keys, ordered flags
 /// or complete member lists, and ordering over an unordered declaration, are
 /// ill-typed and consume nothing.
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
 pub fn compare_enum(
     operator: ComparisonOperator,
     left: &EnumValue,
     right: &EnumValue,
     meter: &mut Meter,
 ) -> Result<Outcome<bool>, IllTyped> {
-    if left.declaration != right.declaration
-        || left.ordered != right.ordered
-        || left.members != right.members
-    {
-        return Err(IllTyped {
-            cause: IllTypedCause::DistinctEnumDeclarations,
-        });
-    }
-    if operator.is_ordering() && !left.ordered {
-        return Err(IllTyped {
-            cause: IllTypedCause::UnorderedEnumOrdering,
-        });
-    }
-    Ok(outcome_from_stop(compare(operator, left, right, meter)))
+    permitting(|funding| compare_enum_native(operator, left, right, meter, funding))
 }
 
-fn compare(
+/// Compare through the original enum schedule and native borrowed identity,
+/// list and result owners. Native control does not change semantic charges.
+/// # Errors
+/// The outer error preserves the first caller or native storage failure;
+/// the inner result preserves ordinary eligibility and semantic outcomes.
+#[implements("FR-137-AC-1", "FR-137-AC-5")]
+pub fn compare_enum_with_funding<E>(
     operator: ComparisonOperator,
     left: &EnumValue,
     right: &EnumValue,
     meter: &mut Meter,
-) -> Result<bool, Stop> {
+    before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+) -> Result<Result<Outcome<bool>, IllTyped>, filament_exact::ValueFundingError<E>> {
+    compare_enum_native(operator, left, right, meter, &NativeFunding::new(before))
+        .map_err(FundingFailure::into_value)
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-5")]
+fn same_member_lists<E>(
+    left: &Arc<Vec<String>>,
+    right: &Arc<Vec<String>>,
+    funding: &NativeFunding<'_, E>,
+) -> Result<bool, FundingFailure<E>> {
+    funding.work(1)?;
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    if Arc::ptr_eq(left, right) {
+        return Ok(true);
+    }
+    for position in 0..left.len() {
+        funding.work(1)?;
+        if !funding
+            .compare(left[position].as_str(), right[position].as_str())?
+            .is_eq()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-5")]
+pub(crate) fn compare_enum_native<E>(
+    operator: ComparisonOperator,
+    left: &EnumValue,
+    right: &EnumValue,
+    meter: &mut Meter,
+    funding: &NativeFunding<'_, E>,
+) -> Result<Result<Outcome<bool>, IllTyped>, FundingFailure<E>> {
+    if !funding
+        .compare(&left.declaration, &right.declaration)?
+        .is_eq()
+    {
+        return Ok(Err(IllTyped {
+            cause: IllTypedCause::DistinctEnumDeclarations,
+        }));
+    }
+    funding.work(1)?;
+    if left.ordered != right.ordered || !same_member_lists(&left.members, &right.members, funding)?
+    {
+        return Ok(Err(IllTyped {
+            cause: IllTypedCause::DistinctEnumDeclarations,
+        }));
+    }
+    funding.work(1)?;
+    if operator.is_ordering() && !left.ordered {
+        return Ok(Err(IllTyped {
+            cause: IllTypedCause::UnorderedEnumOrdering,
+        }));
+    }
+    crate::native_funding::FundedStop::split(compare(operator, left, right, meter, funding))
+        .map(|result| Ok(outcome_from_stop(result)))
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-5")]
+fn compare<E>(
+    operator: ComparisonOperator,
+    left: &EnumValue,
+    right: &EnumValue,
+    meter: &mut Meter,
+    funding: &NativeFunding<'_, E>,
+) -> Result<bool, crate::native_funding::FundedStop<E>> {
     for read in 1..=2 {
-        meter.charge(
+        funding.charge(
+            meter,
             Charge::new(ChargePoint::EnumIdentityRead).size(LimitKind::ValueOccurrences, read),
         )?;
     }
     let ordering = if operator.is_ordering() {
+        funding.work(1)?;
         left.position.cmp(&right.position)
     } else {
-        left.member.cmp(&right.member)
+        funding.compare(&left.member, &right.member)?
     };
-    meter.charge(Charge::new(ChargePoint::EnumResultRetain).results(1))?;
+    funding.charge(meter, Charge::new(ChargePoint::EnumResultRetain).results(1))?;
     Ok(operator.holds(ordering))
 }
 
@@ -352,6 +729,407 @@ mod tests {
 
     fn refused(cause: SemanticGraphCause) -> Result<EnumDeclaration, InvalidSemanticGraph> {
         Err(InvalidSemanticGraph { cause })
+    }
+
+    fn indexed_cases() -> EnumMemberIndex {
+        let ordered = EnumDeclaration::new(key(1), true, cases(&["Z", "A"])).unwrap();
+        let model = EnumDeclaration::model_owned(key(2), cases(&["Gold Plus", "é"])).unwrap();
+        let mut index = EnumMemberIndex::default();
+        for (declaration, case, member) in [
+            (&model, "é", 6),
+            (&ordered, "Z", 3),
+            (&model, "Gold Plus", 5),
+            (&ordered, "A", 4),
+        ] {
+            index.record(declaration.member(case, key(member)).unwrap());
+        }
+        index
+    }
+
+    #[trace("FR-136-AC-5", "FR-137-AC-6")]
+    #[test]
+    fn the_native_enum_owner_keeps_its_original_map_debug_shape() {
+        use alloc::collections::BTreeMap;
+        #[derive(Debug)]
+        struct EnumMemberIndex(BTreeMap<VariantId, EnumValue>);
+        let actual = indexed_cases();
+        let expected = EnumMemberIndex(
+            actual
+                .entries()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        );
+        assert_eq!(actual.entries().count(), expected.0.len());
+        assert_eq!(alloc::format!("{actual:?}"), alloc::format!("{expected:?}"));
+        assert_eq!(
+            alloc::format!("{actual:#?}"),
+            alloc::format!("{expected:#?}")
+        );
+    }
+
+    #[trace("FR-136-AC-1")]
+    #[test]
+    fn native_empty_and_equal_roots_are_distinct_from_clones_and_pins() {
+        let original = EnumMemberIndex::default();
+        let independent = EnumMemberIndex::default();
+        let clone = original.clone();
+        let mut pin = None;
+        let measured = allocation_counter::measure(|| {
+            assert!(!original.shares_storage_with(&independent));
+            assert!(original.shares_storage_with(&clone));
+            assert_eq!(original.entries().len(), 0);
+            pin = Some(
+                original
+                    .pin_with_admission(&mut || Ok::<_, ()>(()))
+                    .unwrap(),
+            );
+        });
+        assert_eq!(measured.count_total, 0);
+        let pin = pin.unwrap();
+        assert!(original.shares_storage_with(&pin));
+        drop(original);
+        drop(clone);
+        assert_eq!(pin.entries().count(), 0);
+
+        let original = indexed_cases();
+        let independent = indexed_cases();
+        assert_eq!(original, independent);
+        assert!(!original.shares_storage_with(&independent));
+        let pin = original
+            .pin_with_admission(&mut || Ok::<_, ()>(()))
+            .unwrap();
+        drop(original);
+        assert_eq!(pin.entries().count(), 4);
+    }
+
+    #[trace("FR-136-AC-2", "FR-136-AC-5")]
+    #[test]
+    fn copy_on_write_detaches_only_the_outer_owner_and_preserves_pinned_rows() {
+        let original = indexed_cases();
+        let pin = original
+            .pin_with_admission(&mut || Ok::<_, ()>(()))
+            .unwrap();
+        let mut modified = original.clone();
+        let variant = VariantId::new(key(1), "A").unwrap();
+        let old = pin.resolve(variant.clone()).unwrap();
+        let members = old
+            .pin_declaration_members_with_admission(&mut || Ok::<_, ()>(()))
+            .unwrap();
+        let replacement = EnumDeclaration::new(key(1), true, cases(&["Z", "A"]))
+            .unwrap()
+            .member("A", key(9))
+            .unwrap();
+        modified.record(replacement);
+        assert!(!modified.shares_storage_with(&pin));
+        assert!(original.shares_storage_with(&pin));
+        assert_eq!(pin.resolve(variant.clone()).unwrap().member_ref(), &key(4));
+        assert_eq!(modified.resolve(variant).unwrap().member_ref(), &key(9));
+        let unchanged = VariantId::new(key(1), "Z").unwrap();
+        assert!(Arc::ptr_eq(
+            modified
+                .resolve(unchanged)
+                .unwrap()
+                .declaration_members_owner(),
+            &members
+        ));
+        let independent = indexed_cases();
+        assert_eq!(original, independent);
+        assert!(!original.shares_storage_with(&independent));
+        assert!(!Arc::ptr_eq(
+            independent
+                .entries()
+                .next()
+                .unwrap()
+                .1
+                .declaration_members_owner(),
+            &members
+        ));
+        drop(original);
+        drop(pin);
+        assert_eq!(&*members, cases(&["Z", "A"]).as_slice());
+        let filtered = modified.filtered([VariantId::new(key(1), "A").unwrap()]);
+        assert_eq!(filtered.entries().count(), 1);
+        assert_eq!(filtered.entries().next().unwrap().1.member_ref(), &key(9));
+    }
+
+    #[trace("FR-136-AC-2", "FR-136-AC-4", "FR-137-AC-6")]
+    #[test]
+    fn controlled_native_detachment_is_transactional_at_every_work_and_block_request() {
+        use filament_exact::ValueFundingRequest;
+        fn replacement() -> (VariantId, EnumValue) {
+            let value = EnumDeclaration::new(key(1), true, cases(&["Z", "A"]))
+                .unwrap()
+                .member("A", key(9))
+                .unwrap();
+            (value.variant(), value)
+        }
+        let original = indexed_cases();
+        let mut trace = Vec::new();
+        let mut changed = original.clone();
+        let (variant, value) = replacement();
+        let mut before = |request| {
+            trace.push(request);
+            Ok::<_, CallerDenial>(())
+        };
+        let funding = NativeFunding::new(&mut before);
+        assert!(changed
+            .record_with_storage(variant, value, &funding, &mut |left, right| {
+                funding.work(1)?;
+                Ok(left.cmp(right))
+            })
+            .is_ok());
+        assert!(!changed.shares_storage_with(&original));
+        assert_eq!(
+            changed
+                .resolve(VariantId::new(key(1), "A").unwrap())
+                .unwrap()
+                .member_ref(),
+            &key(9)
+        );
+        drop(changed);
+        assert!(trace
+            .iter()
+            .any(|event| matches!(event, ValueFundingRequest::Reserve { .. })));
+        for stop in 0..trace.len() {
+            let mut changed = original.clone();
+            let (variant, value) = replacement();
+            let mut calls = 0;
+            let mut consumed = 17_u64;
+            let stop_prefix = 17 + u64::try_from(stop).unwrap();
+            let mut denied = false;
+            let expected_blocks = trace[..stop]
+                .iter()
+                .filter(|request| matches!(request, ValueFundingRequest::Reserve { .. }))
+                .count();
+            let measured = allocation_counter::measure(|| {
+                let mut before = |request| {
+                    assert!(!denied, "no request follows the original first refusal");
+                    assert_eq!(request, trace[calls]);
+                    calls += 1;
+                    if consumed == stop_prefix {
+                        denied = true;
+                        return Err(CallerDenial::Cancelled(consumed));
+                    }
+                    consumed += 1;
+                    Ok(())
+                };
+                let funding = NativeFunding::new(&mut before);
+                assert!(
+                    matches!(changed.record_with_storage(variant, value, &funding, &mut |left, right| {
+                    funding.work(1)?;
+                    Ok(left.cmp(right))
+                }), Err(FundingFailure::Caller(CallerDenial::Cancelled(prefix))) if prefix == stop_prefix)
+                );
+            });
+            assert_eq!(calls, stop + 1);
+            assert_eq!(consumed, stop_prefix);
+            assert_eq!(measured.count_total, u64::try_from(expected_blocks).unwrap(),
+                "every native block matches a prior grant; no hidden copy, shrink or failure-cleanup allocation");
+            assert!(
+                changed.shares_storage_with(&original),
+                "a denied detached root is never published"
+            );
+            assert_eq!(changed, original);
+            assert_eq!(
+                Arc::strong_count(
+                    original
+                        .entries()
+                        .next()
+                        .unwrap()
+                        .1
+                        .declaration_members_owner()
+                ),
+                2
+            );
+        }
+    }
+
+    #[trace("FR-136-AC-3")]
+    #[test]
+    fn complete_borrowed_rows_keep_native_key_order_and_original_enum_data_without_allocation() {
+        let index = indexed_cases();
+        let expected = [
+            (key(1), key(4), "A", true, 1, cases(&["Z", "A"])),
+            (key(1), key(3), "Z", true, 0, cases(&["Z", "A"])),
+            (
+                key(2),
+                key(5),
+                "Gold Plus",
+                false,
+                0,
+                cases(&["Gold Plus", "é"]),
+            ),
+            (key(2), key(6), "é", false, 1, cases(&["Gold Plus", "é"])),
+        ];
+        let variants: Vec<_> = expected
+            .iter()
+            .map(|(declaration, _, case, _, _, _)| {
+                VariantId::new(declaration.clone(), *case).unwrap()
+            })
+            .collect();
+        let resolved: Vec<_> = variants
+            .iter()
+            .map(|variant| index.resolve(variant.clone()).unwrap())
+            .collect();
+        let measured = allocation_counter::measure(|| {
+            assert_eq!(index.entries().len(), expected.len());
+            for (offset, (variant, value)) in index.entries().enumerate() {
+                let (declaration, member, case, ordered, position, members) = &expected[offset];
+                assert_eq!(variant, &variants[offset]);
+                assert_eq!(value, resolved[offset]);
+                assert_eq!(value.declaration_ref(), declaration);
+                assert_eq!(value.member_ref(), member);
+                assert_eq!(value.case(), *case);
+                assert_eq!(value.is_ordered(), *ordered);
+                assert_eq!(value.position(), *position);
+                assert_eq!(value.declaration_members(), members.as_slice());
+            }
+            assert_eq!(index.entries().next_back().unwrap().1.case(), "é");
+        });
+        assert_eq!(
+            measured.count_total, 0,
+            "a native borrowed view must not copy keys, values or text"
+        );
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum CallerDenial {
+        Budget(u64),
+        Cancelled(u64),
+    }
+
+    #[trace("FR-136-AC-4")]
+    #[test]
+    fn cursor_admission_preserves_original_prefix_and_fuses_on_exact_denial() {
+        use core::cell::Cell;
+        let index = indexed_cases();
+        for stop_at in 7..=12 {
+            for cancel in [false, true] {
+                let consumed = Cell::new(7u64);
+                let calls = Cell::new(0);
+                let mut before = || {
+                    calls.set(calls.get() + 1);
+                    if consumed.get() == stop_at {
+                        return Err(if cancel {
+                            CallerDenial::Cancelled(stop_at)
+                        } else {
+                            CallerDenial::Budget(stop_at)
+                        });
+                    }
+                    consumed.set(consumed.get() + 1);
+                    Ok(())
+                };
+                let measured = allocation_counter::measure(|| {
+                    match index.entries_with_admission(&mut before) {
+                        Err(error) => {
+                            assert_eq!(stop_at, 7);
+                            assert_eq!(
+                                error,
+                                if cancel {
+                                    CallerDenial::Cancelled(7)
+                                } else {
+                                    CallerDenial::Budget(7)
+                                }
+                            );
+                        }
+                        Ok(mut cursor) => {
+                            let permitted_rows = usize::try_from(stop_at - 8).unwrap();
+                            for expected in index.entries().take(permitted_rows) {
+                                assert_eq!(cursor.next().unwrap().unwrap(), expected);
+                            }
+                            assert_eq!(
+                                cursor.next(),
+                                Some(Err(if cancel {
+                                    CallerDenial::Cancelled(stop_at)
+                                } else {
+                                    CallerDenial::Budget(stop_at)
+                                }))
+                            );
+                            let before_fused = calls.get();
+                            assert!(cursor.next().is_none());
+                            assert!(cursor.next().is_none());
+                            assert_eq!(calls.get(), before_fused);
+                        }
+                    }
+                });
+                assert_eq!(measured.count_total, 0);
+                assert_eq!(
+                    consumed.get(),
+                    stop_at,
+                    "the original consumed prefix survives denial"
+                );
+                assert_eq!(calls.get(), stop_at - 7 + 1);
+            }
+        }
+        let calls = Cell::new(0);
+        let mut before = || {
+            calls.set(calls.get() + 1);
+            Ok::<_, CallerDenial>(())
+        };
+        let mut cursor = index.entries_with_admission(&mut before).unwrap();
+        assert_eq!(cursor.by_ref().count(), 4);
+        assert_eq!(
+            calls.get(),
+            6,
+            "creation, four rows, and exhaustion each require admission"
+        );
+        assert!(cursor.next().is_none());
+        assert_eq!(calls.get(), 6);
+    }
+
+    #[trace("FR-136-AC-4")]
+    #[test]
+    fn declined_native_pins_never_acquire_the_reference_or_allocate() {
+        let index = indexed_cases();
+        let member = index.entries().next().unwrap().1;
+        let root_refs = Arc::strong_count(&index.0);
+        let member_refs = Arc::strong_count(member.declaration_members_owner());
+        let measured = allocation_counter::measure(|| {
+            assert_eq!(
+                index.pin_with_admission(&mut || {
+                    assert_eq!(Arc::strong_count(&index.0), root_refs);
+                    Err(CallerDenial::Cancelled(19))
+                }),
+                Err(CallerDenial::Cancelled(19))
+            );
+            assert_eq!(
+                member.pin_declaration_members_with_admission(&mut || {
+                    assert_eq!(
+                        Arc::strong_count(member.declaration_members_owner()),
+                        member_refs
+                    );
+                    Err(CallerDenial::Budget(23))
+                }),
+                Err(CallerDenial::Budget(23))
+            );
+            assert_eq!(Arc::strong_count(&index.0), root_refs);
+            assert_eq!(
+                Arc::strong_count(member.declaration_members_owner()),
+                member_refs
+            );
+            let pin = index
+                .pin_with_admission(&mut || {
+                    assert_eq!(Arc::strong_count(&index.0), root_refs);
+                    Ok::<_, CallerDenial>(())
+                })
+                .unwrap();
+            assert_eq!(Arc::strong_count(&index.0), root_refs + 1);
+            let members = member
+                .pin_declaration_members_with_admission(&mut || {
+                    assert_eq!(
+                        Arc::strong_count(member.declaration_members_owner()),
+                        member_refs
+                    );
+                    Ok::<_, CallerDenial>(())
+                })
+                .unwrap();
+            assert_eq!(
+                Arc::strong_count(member.declaration_members_owner()),
+                member_refs + 1
+            );
+            drop((pin, members));
+        });
+        assert_eq!(measured.count_total, 0);
     }
 
     #[test]
