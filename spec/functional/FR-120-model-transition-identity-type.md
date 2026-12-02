@@ -70,6 +70,9 @@ same value without importing a FSL layer crate.
   form of one value).
 - A `quire_canonical::Limits`, whose `max_bytes` bounds each text separately in
   `new` and the whole identity in `canonical_bytes`.
+- A caller funding callback for the additive funded entry points; the same
+  callback instance and its state are used through every operation, receiver,
+  argument and embedded-text growth.
 
 ## Outputs
 
@@ -78,8 +81,8 @@ same value without importing a FSL layer crate.
 
 ## Public API inventory
 
-All items are at `filament_semantic_value::model_transition`; the module is new and
-no existing item changes.
+All items are at `filament_semantic_value::model_transition`. The funded
+entry points are additive; existing entry points retain their behavior.
 
 ```rust
 pub struct ModelTransition { /* private: operation, receiver, arguments */ }
@@ -96,6 +99,18 @@ impl ModelTransition {
     pub fn arguments(&self) -> &[String];
     pub fn canonical_bytes(&self, limits: Limits)
         -> Result<Vec<u8>, semantic_node::IdentityRefusal>;
+    pub fn new_with_funding<E: core::error::Error>(
+        operation: String,
+        receiver: Option<String>,
+        arguments: Vec<String>,
+        limits: Limits,
+        before_growth: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Self, TransitionFundingRefusal<E>>;
+    pub fn canonical_bytes_with_funding<E: core::error::Error>(
+        &self,
+        limits: Limits,
+        before_growth: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Vec<u8>, TransitionFundingRefusal<E>>;
 }
 
 impl quire_canonical::Encode for ModelTransition { /* explicit stack */ }
@@ -111,6 +126,11 @@ pub enum TransitionCause {
     NullReceiver,
     InputBytes { bound: u64, required: u64 },
     Allocation { requested: usize },
+}
+pub enum TransitionFundingRefusal<E: core::error::Error> {
+    Caller(E),
+    Invalid(InvalidModelTransition),
+    Identity(semantic_node::IdentityRefusal),
 }
 
 // Clone, Debug, Eq, PartialEq implemented or derived; Ord and PartialOrd
@@ -179,6 +199,20 @@ which cannot state a depth that follows the arguments.
    dependencies. The change that adds it SHALL keep `make build-no-std` (target
    `thumbv7em-none-eabi`) green and SHALL NOT alter the crate's `[dependencies]`
    table, as ADR-011 X-11 requires of the crate.
+11. `new_with_funding` SHALL validate operation, receiver and arguments with
+    the original `quire-canonical` reader and validation encoder in the same
+    order as `new`, asking the callback before every native capacity growth.
+    It SHALL return the callback's original error at its first refusal and do
+    no later work; when the callback admits every requested growth it SHALL
+    return the same fields and refusal causes as `new`.
+12. `canonical_bytes_with_funding` SHALL use the original native reread for
+    each embedded text and ask the same callback before every reader, writer
+    scratch and output-buffer growth. When the callback admits every requested
+    growth its bytes SHALL equal `canonical_bytes`. When `before_growth`
+    refuses a request, `canonical_bytes_with_funding` SHALL return the exact
+    callback error, make no later growth request and return no partial output.
+    Existing `new`, `canonical_bytes` and `Encode` behavior SHALL remain
+    available.
 
 ## Acceptance Criteria
 
@@ -201,11 +235,18 @@ which cannot state a depth that follows the arguments.
 | FR-120-AC-15 | `cmp` and `partial_cmp` allocate zero bytes (measured with `allocation-counter`), take no `Limits`, and over at least 20 values mixing operations, receivers (present, absent) and argument counts, the sorted order of the values equals the sorted order of their `canonical_bytes`, and `cmp` is antisymmetric and transitive over the set. | Test (TC-920) |
 | FR-120-AC-16 | A value whose receiver and an argument are each an array nested 100,000 levels deep is built by `new`, encoded by `quire_canonical::to_vec` and `canonical_bytes`, compared, cloned, formatted with `Debug` and dropped without stack overflow, and the two encodings are equal. | Test (TC-920) |
 | FR-120-AC-17 | For a transition built from operation, receiver and arguments with spare capacity, `retained_bytes()` equals the saturating sum of the operation and receiver string capacities, the argument vector capacity multiplied by `size_of::<String>()`, and every argument string capacity. The accessors still return the exact text and argument order supplied to `new`. | Test (TC-920) |
+| FR-120-AC-18 | When the callback admits every request, `new_with_funding` returns the same fields as `new`; at a selected native growth of N bytes, allowances of N-1, N and N+1 bytes refuse only the N-1 request; when the callback refuses a later growth, the exact callback error is returned and no later growth is requested. Input byte limits, null receiver, malformed/noncanonical text and operation/receiver/argument failure order retain their existing typed causes. | Test (TC-920) |
+| FR-120-AC-19 | When the callback admits every request, `canonical_bytes_with_funding` returns bytes equal to `canonical_bytes`; its callback is asked before native embedded-text rereads, encoder scratch and output-buffer growth. At a selected native growth of N bytes, allowances of N-1, N and N+1 bytes refuse only the N-1 request. Any callback refusal returns that same callback error, requests no later growth and returns no partial bytes. Native input-byte and allocation causes retain their existing mappings. | Test (TC-920) |
 
 ## Status
 
 IMPLEMENTED/TESTS PASSED: FR-120-AC-1 through FR-120-AC-8, FR-120-AC-12, FR-120-AC-13,
 FR-120-AC-15 through FR-120-AC-17 (`tests/model_transition.rs`, traced to TC-920).
+
+IMPLEMENTED/TESTS PASSED: FR-120-AC-18 and FR-120-AC-19 (`src/model_transition.rs`,
+traced to TC-920). The funded construction and encoding paths preserve the
+ordinary identity, pass every native growth through the same caller callback,
+and stop at the callback's first refusal.
 
 IMPLEMENTED/TESTS PASSED: FR-120-AC-10. `cargo build --locked --target
 thumbv7em-none-eabi` (`make build-no-std`) and `cargo clippy --lib --target
@@ -219,8 +260,9 @@ IMPLEMENTED/INSPECTED: FR-120-AC-11. No test backs this criterion. Inspection of
 IMPLEMENTED/INSPECTED: FR-120-AC-9. No test backs this criterion. Inspection of
 `src/model_transition.rs` found the private fields `operation`, `receiver` and
 `arguments` only, the accessors of the same three, and the new public items
-`ModelTransition`, `InvalidModelTransition`, `TransitionSite` and
-`TransitionCause`; no probability, reward or weight member exists.
+`ModelTransition`, `InvalidModelTransition`, `TransitionSite`,
+`TransitionCause` and `TransitionFundingRefusal`; no probability, reward or
+weight member exists.
 
 IMPLEMENTED/INSPECTED: FR-120-AC-14. No test backs this criterion. Inspection of
 `new`, `check`, `canonical_bytes` and `embed` found that a `ReadError::Allocation`

@@ -15,10 +15,14 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::cmp::Ordering;
 use ix_trace_rs::implements;
 
-use quire_canonical::{read, to_vec, Encode, Error, Limits, ReadError, Sink, Writer};
+use quire_canonical::{
+    Encode, Error, Limits, ReadError, Reservation, ReservationDenied, Sink, Writer,
+    encode_with_reservation, read, read_with_reservation, to_vec,
+};
 
 use crate::semantic_node::IdentityRefusal;
 
@@ -80,6 +84,24 @@ pub struct InvalidModelTransition {
     cause: TransitionCause,
 }
 
+/// A caller-funded transition operation stopped by either its original
+/// admission callback or the transition's existing typed refusal.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum TransitionFundingRefusal<E: core::error::Error> {
+    /// The caller's original funding/admission callback refused a native
+    /// growth. The contained error is returned unchanged.
+    #[error(transparent)]
+    Caller(E),
+    /// The transition text was malformed, noncanonical, null as a receiver,
+    /// over the input bound, or could not be allocated by the native reader.
+    #[error(transparent)]
+    Invalid(InvalidModelTransition),
+    /// Encoding the transition identity failed under the existing identity
+    /// byte limit or native allocation rules.
+    #[error(transparent)]
+    Identity(IdentityRefusal),
+}
+
 impl InvalidModelTransition {
     /// The text that was refused.
     #[must_use]
@@ -124,6 +146,61 @@ impl ModelTransition {
         }
         for (index, text) in arguments.iter().enumerate() {
             check(text, limits).map_err(|cause| refusal(TransitionSite::Argument(index), cause))?;
+        }
+        Ok(Self {
+            operation,
+            receiver,
+            arguments,
+        })
+    }
+
+    /// Construct a transition while asking the caller before every native
+    /// reader, canonical-validation encoder, and their working storage grows.
+    /// The same callback funds operation, receiver, and arguments in that
+    /// order. `Limits` continues to bound each input text independently.
+    ///
+    /// # Errors
+    ///
+    /// [`TransitionFundingRefusal::Caller`] returns the callback's original
+    /// error; [`TransitionFundingRefusal::Invalid`] names the first refused
+    /// text and cause as [`Self::new`] does.
+    #[implements("FR-120-AC-18")]
+    pub fn new_with_funding<E: core::error::Error>(
+        operation: String,
+        receiver: Option<String>,
+        arguments: Vec<String>,
+        limits: Limits,
+        before_growth: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Self, TransitionFundingRefusal<E>> {
+        let funding = TransitionFunding::new(before_growth);
+        check_with_funding(&operation, limits, &funding).map_err(|failure| match failure {
+            CheckFailure::Caller(error) => TransitionFundingRefusal::Caller(error),
+            CheckFailure::Cause(cause) => {
+                TransitionFundingRefusal::Invalid(refusal(TransitionSite::Operation, cause))
+            }
+        })?;
+        if let Some(text) = &receiver {
+            check_with_funding(text, limits, &funding).map_err(|failure| match failure {
+                CheckFailure::Caller(error) => TransitionFundingRefusal::Caller(error),
+                CheckFailure::Cause(cause) => {
+                    TransitionFundingRefusal::Invalid(refusal(TransitionSite::Receiver, cause))
+                }
+            })?;
+            if text == NULL_DOCUMENT {
+                return Err(TransitionFundingRefusal::Invalid(refusal(
+                    TransitionSite::Receiver,
+                    TransitionCause::NullReceiver,
+                )));
+            }
+        }
+        for (index, text) in arguments.iter().enumerate() {
+            check_with_funding(text, limits, &funding).map_err(|failure| match failure {
+                CheckFailure::Caller(error) => TransitionFundingRefusal::Caller(error),
+                CheckFailure::Cause(cause) => TransitionFundingRefusal::Invalid(refusal(
+                    TransitionSite::Argument(index),
+                    cause,
+                )),
+            })?;
         }
         Ok(Self {
             operation,
@@ -183,6 +260,28 @@ impl ModelTransition {
     /// reservation fails.
     pub fn canonical_bytes(&self, limits: Limits) -> Result<Vec<u8>, IdentityRefusal> {
         Ok(to_vec(self, limits)?)
+    }
+
+    /// Encode the identity while funding each native growth through the
+    /// caller's callback, including the stored texts' native rereads, writer
+    /// scratch and output buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`TransitionFundingRefusal::Caller`] returns the callback's original
+    /// error; [`TransitionFundingRefusal::Identity`] preserves the existing
+    /// identity byte-limit and allocation refusals.
+    #[implements("FR-120-AC-19")]
+    pub fn canonical_bytes_with_funding<E: core::error::Error>(
+        &self,
+        limits: Limits,
+        before_growth: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Vec<u8>, TransitionFundingRefusal<E>> {
+        let funding = TransitionFunding::new(before_growth);
+        encode_transition_with_funding(self, limits, &funding).map_err(|failure| match failure {
+            EncodeFailure::Caller(error) => TransitionFundingRefusal::Caller(error),
+            EncodeFailure::Identity(refusal) => TransitionFundingRefusal::Identity(refusal),
+        })
     }
 
     /// The identity bytes, produced one at a time without allocating. Each
@@ -265,6 +364,226 @@ fn check(text: &str, limits: Limits) -> Result<(), TransitionCause> {
     } else {
         Err(TransitionCause::NotCanonicalJson)
     }
+}
+
+struct TransitionFunding<'a, E> {
+    before_growth: RefCell<&'a mut dyn FnMut(usize) -> Result<(), E>>,
+    refusal: RefCell<Option<E>>,
+}
+
+impl<'a, E> TransitionFunding<'a, E> {
+    fn new(before_growth: &'a mut impl FnMut(usize) -> Result<(), E>) -> Self {
+        Self {
+            before_growth: RefCell::new(before_growth),
+            refusal: RefCell::new(None),
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<(), ReservationDenied> {
+        match (self.before_growth.borrow_mut())(bytes) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                *self.refusal.borrow_mut() = Some(error);
+                Err(ReservationDenied)
+            }
+        }
+    }
+
+    fn take_refusal(&self) -> Option<E> {
+        self.refusal.borrow_mut().take()
+    }
+}
+
+struct FundingProxy<'f, 'a, E>(&'f TransitionFunding<'a, E>);
+
+impl<E> Reservation for FundingProxy<'_, '_, E> {
+    fn reserve(&mut self, bytes: usize) -> Result<(), ReservationDenied> {
+        self.0.reserve(bytes)
+    }
+}
+
+enum CheckFailure<E> {
+    Caller(E),
+    Cause(TransitionCause),
+}
+
+fn check_with_funding<E>(
+    text: &str,
+    limits: Limits,
+    funding: &TransitionFunding<'_, E>,
+) -> Result<(), CheckFailure<E>> {
+    let mut reservation = FundingProxy(funding);
+    let document = read_with_reservation(text.as_bytes(), limits.max_bytes(), &mut reservation)
+        .map_err(|error| match error {
+            ReadError::Limit(limit) => CheckFailure::Cause(TransitionCause::InputBytes {
+                bound: limit.bound,
+                required: limit.required,
+            }),
+            ReadError::Allocation { requested } => {
+                CheckFailure::Cause(TransitionCause::Allocation { requested })
+            }
+            ReadError::ReservationDenied { requested } => funding.take_refusal().map_or_else(
+                || CheckFailure::Cause(TransitionCause::Allocation { requested }),
+                CheckFailure::Caller,
+            ),
+            ReadError::Malformed { .. }
+            | ReadError::NumberOutOfRange { .. }
+            | ReadError::DuplicateName { .. } => {
+                CheckFailure::Cause(TransitionCause::NotCanonicalJson)
+            }
+            _ => CheckFailure::Cause(TransitionCause::NotCanonicalJson),
+        })?;
+    let canonical = encode_document_with_funding(&document, limits, funding)?;
+    if canonical == text.as_bytes() {
+        Ok(())
+    } else {
+        Err(CheckFailure::Cause(TransitionCause::NotCanonicalJson))
+    }
+}
+
+struct ReservedBytes<'f, 'a, E> {
+    bytes: Vec<u8>,
+    funding: &'f TransitionFunding<'a, E>,
+}
+
+impl<'f, 'a, E> ReservedBytes<'f, 'a, E> {
+    fn new(funding: &'f TransitionFunding<'a, E>) -> Self {
+        Self {
+            bytes: Vec::new(),
+            funding,
+        }
+    }
+}
+
+impl<E> Sink for ReservedBytes<'_, '_, E> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let needed = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .ok_or(Error::Allocation {
+                requested: usize::MAX,
+            })?;
+        if needed > self.bytes.capacity() {
+            let target = needed.max(self.bytes.capacity().saturating_mul(2)).max(4);
+            if target > isize::MAX as usize {
+                return Err(Error::Allocation { requested: target });
+            }
+            self.funding
+                .reserve(target)
+                .map_err(|_| Error::ReservationDenied { requested: target })?;
+            self.bytes
+                .try_reserve_exact(target - self.bytes.len())
+                .map_err(|_| Error::Allocation {
+                    requested: target.saturating_sub(self.bytes.capacity()),
+                })?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+enum EncodeFailure<E> {
+    Caller(E),
+    Identity(IdentityRefusal),
+}
+
+fn encode_document_with_funding<E>(
+    document: &quire_canonical::Document,
+    limits: Limits,
+    funding: &TransitionFunding<'_, E>,
+) -> Result<Vec<u8>, CheckFailure<E>> {
+    let mut output = ReservedBytes::new(funding);
+    let mut reservation = FundingProxy(funding);
+    encode_with_reservation(&mut output, document, limits, &mut reservation).map_err(|error| {
+        match error {
+            Error::ReservationDenied { requested } => funding.take_refusal().map_or_else(
+                || CheckFailure::Cause(TransitionCause::Allocation { requested }),
+                CheckFailure::Caller,
+            ),
+            Error::Limit(limit) => CheckFailure::Cause(TransitionCause::InputBytes {
+                bound: limit.bound,
+                required: limit.required,
+            }),
+            Error::Allocation { requested } => {
+                CheckFailure::Cause(TransitionCause::Allocation { requested })
+            }
+            _ => CheckFailure::Cause(TransitionCause::NotCanonicalJson),
+        }
+    })?;
+    Ok(output.bytes)
+}
+
+struct FundedTransition<'t, 'f, 'a, E> {
+    transition: &'t ModelTransition,
+    funding: &'f TransitionFunding<'a, E>,
+}
+
+impl<E> Encode for FundedTransition<'_, '_, '_, E> {
+    fn encode_into<S: Sink + ?Sized>(&self, writer: &mut Writer<'_, S>) -> Result<(), Error> {
+        writer.begin_object()?;
+        writer.name("arguments")?;
+        writer.begin_array()?;
+        for text in &self.transition.arguments {
+            embed_with_funding(writer, self.funding, text)?;
+        }
+        writer.end_array()?;
+        writer.name("operation")?;
+        writer.string(&self.transition.operation)?;
+        writer.name("receiver")?;
+        match &self.transition.receiver {
+            Some(text) => embed_with_funding(writer, self.funding, text)?,
+            None => writer.null()?,
+        }
+        writer.name("type")?;
+        writer.string(TRANSITION_TYPE)?;
+        writer.end_object()
+    }
+}
+
+fn embed_with_funding<S: Sink + ?Sized, E>(
+    writer: &mut Writer<'_, S>,
+    funding: &TransitionFunding<'_, E>,
+    text: &str,
+) -> Result<(), Error> {
+    let mut reservation = FundingProxy(funding);
+    let document =
+        read_with_reservation(text.as_bytes(), u64::MAX, &mut reservation).map_err(|error| {
+            match error {
+                ReadError::Limit(limit) => Error::Limit(limit),
+                ReadError::Allocation { requested } => Error::Allocation { requested },
+                ReadError::ReservationDenied { requested } => {
+                    Error::ReservationDenied { requested }
+                }
+                _ => Error::Internal {
+                    invariant: "a stored transition text was admitted as canonical JSON",
+                },
+            }
+        })?;
+    document.encode_into(writer)
+}
+
+fn encode_transition_with_funding<E>(
+    transition: &ModelTransition,
+    limits: Limits,
+    funding: &TransitionFunding<'_, E>,
+) -> Result<Vec<u8>, EncodeFailure<E>> {
+    let mut output = ReservedBytes::new(funding);
+    let mut reservation = FundingProxy(funding);
+    let value = FundedTransition {
+        transition,
+        funding,
+    };
+    encode_with_reservation(&mut output, &value, limits, &mut reservation).map_err(|error| {
+        match error {
+            Error::ReservationDenied { requested } => funding.take_refusal().map_or_else(
+                || EncodeFailure::Identity(IdentityRefusal::Allocation { requested }),
+                EncodeFailure::Caller,
+            ),
+            error => EncodeFailure::Identity(IdentityRefusal::from(error)),
+        }
+    })?;
+    Ok(output.bytes)
 }
 
 /// Read a stored text again and embed its document as one value.
@@ -368,5 +687,218 @@ impl Iterator for Escaped {
         let byte = self.bytes.get(self.next).copied();
         self.next += 1;
         byte
+    }
+}
+
+#[cfg(test)]
+mod funding_tests {
+    use alloc::borrow::ToOwned;
+    use alloc::vec;
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[error("caller stopped after native growth request of {0} bytes")]
+    struct CallerStop(usize);
+
+    fn inputs() -> (String, Option<String>, Vec<String>) {
+        (
+            "{\"operation\":\"counter/increment\"}".to_owned(),
+            Some("{\"receiver\":\"c1\"}".to_owned()),
+            vec!["true".to_owned(), "{\"nested\":[1,2,3]}".to_owned()],
+        )
+    }
+
+    #[trace("FR-120-AC-18")]
+    #[test]
+    fn funded_construction_preserves_identity_and_stops_at_the_denied_growth() {
+        let input_values = inputs();
+        let mut admitted = Vec::new();
+        let funded = ModelTransition::new_with_funding(
+            input_values.0.clone(),
+            input_values.1.clone(),
+            input_values.2.clone(),
+            Limits::new(4096),
+            &mut |bytes| {
+                admitted.push(bytes);
+                Ok::<(), CallerStop>(())
+            },
+        )
+        .expect("caller admits every native growth");
+        let ordinary = ModelTransition::new(
+            input_values.0,
+            input_values.1,
+            input_values.2,
+            Limits::new(4096),
+        )
+        .expect("ordinary entry accepts the same canonical texts");
+        assert_eq!(funded, ordinary);
+        assert!(admitted.len() > 3);
+
+        let denied_at = admitted.len() / 2;
+        let mut observed = Vec::new();
+        let result = ModelTransition::new_with_funding(
+            inputs().0,
+            inputs().1,
+            inputs().2,
+            Limits::new(4096),
+            &mut |bytes| {
+                observed.push(bytes);
+                if observed.len() == denied_at + 1 {
+                    Err(CallerStop(bytes))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(
+            result,
+            Err(TransitionFundingRefusal::Caller(CallerStop(
+                admitted[denied_at]
+            )))
+        );
+        assert_eq!(observed, admitted[..=denied_at]);
+
+        let boundary = admitted[0];
+        for (allowance, succeeds) in [
+            (boundary.saturating_sub(1), false),
+            (boundary, true),
+            (boundary.saturating_add(1), true),
+        ] {
+            let mut first_request = true;
+            let result = ModelTransition::new_with_funding(
+                inputs().0,
+                inputs().1,
+                inputs().2,
+                Limits::new(4096),
+                &mut |bytes| {
+                    if first_request {
+                        first_request = false;
+                        if bytes > allowance {
+                            return Err(CallerStop(bytes));
+                        }
+                    }
+                    Ok::<(), CallerStop>(())
+                },
+            );
+            assert_eq!(result.is_ok(), succeeds);
+        }
+    }
+
+    #[trace("FR-120-AC-19")]
+    #[test]
+    fn funded_encoding_reuses_native_embedding_and_preserves_the_first_denial() {
+        let transition =
+            ModelTransition::new(inputs().0, inputs().1, inputs().2, Limits::new(4096))
+                .expect("canonical transition texts");
+        let limits = Limits::new(65_536);
+        let ordinary = transition
+            .canonical_bytes(limits)
+            .expect("ordinary identity fits");
+        let mut requests = Vec::new();
+        let funded = transition
+            .canonical_bytes_with_funding(limits, &mut |bytes| {
+                requests.push(bytes);
+                Ok::<(), CallerStop>(())
+            })
+            .expect("caller admits rereads, writer scratch and output growth");
+        assert_eq!(funded, ordinary);
+        assert!(requests.len() > 4);
+
+        let denied_at = requests.len() / 2;
+        let mut observed = Vec::new();
+        let result = transition.canonical_bytes_with_funding(limits, &mut |bytes| {
+            observed.push(bytes);
+            if observed.len() == denied_at + 1 {
+                Err(CallerStop(bytes))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            result,
+            Err(TransitionFundingRefusal::Caller(CallerStop(
+                requests[denied_at]
+            )))
+        );
+        assert_eq!(observed, requests[..=denied_at]);
+
+        let boundary_index = requests.len() / 2;
+        let boundary = requests[boundary_index];
+        for (allowance, succeeds) in [
+            (boundary.saturating_sub(1), false),
+            (boundary, true),
+            (boundary.saturating_add(1), true),
+        ] {
+            let mut index = 0;
+            let result = transition.canonical_bytes_with_funding(limits, &mut |bytes| {
+                let current = index;
+                index += 1;
+                if current == boundary_index && bytes > allowance {
+                    Err(CallerStop(bytes))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result.is_ok(), succeeds);
+        }
+    }
+
+    #[trace("FR-120-AC-18")]
+    #[test]
+    fn funded_construction_keeps_input_limit_and_null_receiver_causes() {
+        let mut requests = Vec::new();
+        let input_limit = ModelTransition::new_with_funding(
+            "true".to_owned(),
+            None,
+            Vec::new(),
+            Limits::new(3),
+            &mut |bytes| {
+                requests.push(bytes);
+                Ok::<(), CallerStop>(())
+            },
+        );
+        assert!(matches!(
+            input_limit,
+            Err(TransitionFundingRefusal::Invalid(InvalidModelTransition {
+                site: TransitionSite::Operation,
+                cause: TransitionCause::InputBytes {
+                    bound: 3,
+                    required: 4
+                }
+            }))
+        ));
+        assert!(requests.is_empty());
+
+        let bad_order = ModelTransition::new_with_funding(
+            "{\"b\":1,\"a\":2}".to_owned(),
+            Some("{\"b\":1,\"a\":2}".to_owned()),
+            vec!["{\"b\":1,\"a\":2}".to_owned()],
+            Limits::new(128),
+            &mut |_| Ok::<(), CallerStop>(()),
+        );
+        assert!(matches!(
+            bad_order,
+            Err(TransitionFundingRefusal::Invalid(InvalidModelTransition {
+                site: TransitionSite::Operation,
+                cause: TransitionCause::NotCanonicalJson
+            }))
+        ));
+
+        let null_receiver = ModelTransition::new_with_funding(
+            "true".to_owned(),
+            Some("null".to_owned()),
+            Vec::new(),
+            Limits::new(32),
+            &mut |_| Ok::<(), CallerStop>(()),
+        );
+        assert!(matches!(
+            null_receiver,
+            Err(TransitionFundingRefusal::Invalid(InvalidModelTransition {
+                site: TransitionSite::Receiver,
+                cause: TransitionCause::NullReceiver
+            }))
+        ));
     }
 }
