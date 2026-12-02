@@ -271,3 +271,39 @@ fn every_observed_ancestry_storage_denial_is_typed_and_retryable() {
         assert_public_results("storage retry", parents, &retried);
     }
 }
+
+#[trace("FR-108-AC-4")]
+#[test]
+fn duplicate_parent_edges_keep_the_copy_and_sort_work_tariff() {
+    let declarations = |parent_edges| {
+        [
+            ObjectTypeDeclaration::new(key(0), "Parent", vec![]),
+            ObjectTypeDeclaration::new(key(1), "Child", vec![])
+                .with_supertypes((0..parent_edges).map(|_| key(0)).collect()),
+        ]
+    };
+    let single = TypeEnvironment::new([], declarations(1)).expect("one parent admits");
+    let duplicate = TypeEnvironment::new([], declarations(2)).expect("duplicate parent admits");
+    // One extra validation edge, one extra copied parent, and a two-item sort
+    // charged twice per item; there are no inherited attributes to charge.
+    assert_eq!(duplicate.spent(), single.spent() + 1 + 1 + 4);
+    assert!(duplicate.conforms(key(1), key(0)));
+    let bound = duplicate.spent() - 1;
+    let refused = TypeEnvironment::bounded(
+        [],
+        declarations(2),
+        TypeEnvironmentLimits {
+            work_units: bound,
+            ..TypeEnvironmentLimits::default()
+        },
+    )
+    .expect_err("one less than the preserved work tariff refuses");
+    assert_eq!(
+        refused,
+        EnvironmentFailure::Limit(EnvironmentLimit::new(
+            EnvironmentLimitKind::WorkUnits,
+            bound,
+            u128::from(duplicate.spent()),
+        ))
+    );
+}
