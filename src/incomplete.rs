@@ -24,6 +24,14 @@ pub trait IncompleteCoded: core::fmt::Debug + Send + Sync + 'static {
     /// Structured payload required by the catalog row, excluding location.
     /// `None` means the cause has no non-location fields.
     fn catalog_fields(&self) -> Option<BTreeMap<&'static str, String>>;
+
+    /// The zero-based occurrence index when this cause identifies an
+    /// unavailable sequence occurrence. The source-owned value path remains
+    /// with the evaluator; callers append this index to that path.
+    #[must_use]
+    fn occurrence_index(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// An unavailable sequence occurrence stopped a collection operation.
@@ -67,6 +75,11 @@ impl IncompleteCoded for UnavailableObservation {
     fn catalog_fields(&self) -> Option<BTreeMap<&'static str, String>> {
         None
     }
+
+    #[implements("FSpec-FR-145-AC-15")]
+    fn occurrence_index(&self) -> Option<usize> {
+        Some(self.index())
+    }
 }
 
 #[cfg(test)]
@@ -89,5 +102,6 @@ mod tests {
             CatalogCode::new("unavailable_observation", "missing-required-valuation")
         );
         assert_eq!(cause.catalog_fields(), None);
+        assert_eq!(cause.occurrence_index(), Some(1));
     }
 }
