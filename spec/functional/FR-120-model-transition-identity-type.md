@@ -106,6 +106,14 @@ impl ModelTransition {
         limits: Limits,
         before_growth: &mut impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Self, TransitionFundingRefusal<E>>;
+    pub fn new_with_admission<E: core::error::Error>(
+        operation: String,
+        receiver: Option<String>,
+        arguments: Vec<String>,
+        limits: Limits,
+        before: &mut impl FnMut(quire_canonical::ReservationRequest) -> Result<(), E>,
+    ) -> Result<Self, TransitionFundingRefusal<E>>;
+    pub fn encoder(&self) -> &Self;
     pub fn canonical_bytes_with_funding<E: core::error::Error>(
         &self,
         limits: Limits,
@@ -136,6 +144,19 @@ pub enum TransitionFundingRefusal<E: core::error::Error> {
 // Clone, Debug, Eq, PartialEq implemented or derived; Ord and PartialOrd
 // implemented over the canonical bytes, not derived.
 ```
+
+`new_with_admission` forwards the canonical owner's shared `ReservationRequest`
+without another public request type: work units, newly initialized bytes and full
+physical capacity remain separate. SV final-byte comparisons report one
+`InputScan` work unit before the length decision and each reached byte. The
+private validation/output sink reports `WriterVisit` work units equal to each
+copy's byte length and `WriterBuffer` initialization equal to that same actual
+newly written length, before growth or copy. These are native control events,
+not additional semantic meter charges. `encoder()` only borrows the existing
+`Encode` implementation; it makes no native request until encoding. Stored
+receiver and argument reads, followed by document encoding, use the supplied
+writer's original reservation. Its sink retains authority over emitted copies
+and output storage.
 
 `InputBytes` and `Allocation` carry the same payloads as the sibling
 `IdentityRefusal` variants, and `canonical_bytes` reuses `IdentityRefusal`, so a
@@ -214,6 +235,33 @@ which cannot state a depth that follows the arguments.
     Existing `new`, `canonical_bytes` and `Encode` behavior SHALL remain
     available.
 
+
+13. Additive fully controlled construction and encoding SHALL compose the same
+    original caller with the existing `quire-canonical` reader, document
+    encoder and writer. They SHALL admit native variable-sized work and each
+    actual initialized temporary datum before that work or initialization,
+    independently of the existing full physical capacity reservations. The
+    callback SHALL retain the caller's consumed ledger, cancellation context
+    and first error. These owners SHALL NOT introduce an allowance, input-size
+    fee, capacity-derived logical length or second parser/encoder.
+14. The shared validation owner SHALL admit its final canonical-byte comparison
+    before each compared byte. Its private byte sink SHALL admit emitted-copy
+    work and the actual newly initialized length before extending the output,
+    including writes within spare capacity. Physical reserve, initialized
+    storage and copy work SHALL remain separate events.
+15. Controlled embedding SHALL implement the existing `Encode` route into the
+    caller's supplied `Writer`, preserving its original sink and per-write
+    output authority. Binding that controlled view SHALL perform no read,
+    validation or encoding until the caller invokes encoding; it SHALL NOT
+    force a consumer to construct an unused recommendation key. Returning a
+    fresh canonical byte vector SHALL NOT replace this supplied-writer route.
+16. First refusal SHALL stop before the declined native action and all later
+    work, initialization, growth or output. Caller errors SHALL return
+    unchanged; native malformed/input/allocation causes and operation,
+    receiver, argument ordering and site SHALL remain as specified above.
+    All-permitting controlled calls SHALL preserve exact bytes, field values,
+    semantic charge behavior and ordinary API behavior.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -237,6 +285,12 @@ which cannot state a depth that follows the arguments.
 | FR-120-AC-17 | For a transition built from operation, receiver and arguments with spare capacity, `retained_bytes()` equals the saturating sum of the operation and receiver string capacities, the argument vector capacity multiplied by `size_of::<String>()`, and every argument string capacity. The accessors still return the exact text and argument order supplied to `new`. | Test (TC-920) |
 | FR-120-AC-18 | When the callback admits every request, `new_with_funding` returns the same fields as `new`; at a selected native growth of N bytes, allowances of N-1, N and N+1 bytes refuse only the N-1 request; when the callback refuses a later growth, the exact callback error is returned and no later growth is requested. Input byte limits, null receiver, malformed/noncanonical text and operation/receiver/argument failure order retain their existing typed causes. | Test (TC-920) |
 | FR-120-AC-19 | When the callback admits every request, `canonical_bytes_with_funding` returns bytes equal to `canonical_bytes`; its callback is asked before native embedded-text rereads, encoder scratch and output-buffer growth. At a selected native growth of N bytes, allowances of N-1, N and N+1 bytes refuse only the N-1 request. Any callback refusal returns that same callback error, requests no later growth and returns no partial bytes. Native input-byte and allocation causes retain their existing mappings. | Test (TC-920) |
+
+
+| FR-120-AC-20 | Fully controlled construction forwards the same already-consumed caller through the original reader, validation encoder and final byte comparison for operation, receiver and ordered arguments. Sentinel denial and cancellation inside long strings, nested values, object-name comparisons and a late canonical-byte comparison return the exact first caller error, perform no declined or subsequent action, and publish no transition. All-permitting fields and semantic refusals equal `new`, including input-limit precedence, null receiver and original site. | Test |
+| FR-120-AC-21 | Native reader/document/writer temporary initialization, SV private output initialization and physical growth are separately observable before action. Writes within spare capacity admit the exact initialized delta without inventing a growth; every full native allocation block is granted separately. Denied initialization performs no copy or allocation belonging to that action. Ordinary native allocation failures retain their exact requested bytes and typed causes. | Test |
+| FR-120-AC-22 | A controlled `Encode` view writes into the caller's original supplied writer and sink and emits exactly ordinary transition bytes. Binding the view triggers zero reads, events or output. Denial or cancellation during a stored receiver or later argument reread/embed preserves the original first error and detecting site and prevents subsequent native visits, initialization, growth and writes. The original caller sink remains responsible for its emitted-copy and output storage schedule; no intermediate returned vector replaces it. | Test |
+| FR-120-AC-23 | Across zero, intermediate and exact-bound grants, native work, initialized logical storage and full physical reservations use the original caller ledger and consumed prefix. A controlled call creates no fresh allowance, parser, input estimate, retained-capacity sum or final-size reconciliation; existing growth-only APIs and ordinary `Encode` preserve their results and refusal behavior. Consumer decisions to skip unused recommendation keys remain possible without eager work in the controlled binding. | Test and Inspection |
 
 ## Status
 
