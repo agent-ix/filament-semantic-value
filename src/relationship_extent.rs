@@ -132,10 +132,11 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
                     return Err(TableRefusal::UnknownEndType {
                         relationship: key,
                         side,
-                        object_type: end.object_type.clone(),
+                        object_type: reservation.copy_effective(&end.object_type).map_err(table_storage)?,
                     });
                 }
             }
+            drop(ends);
             reservation.insert(&mut entries, key, (source, target)).map_err(table_storage)?;
         }
         Ok(Self { entries })
@@ -148,7 +149,7 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
 
     fn ends_with<R: Policy<K>>(&self, key: &K, policy: &R) -> Result<Option<(RelationshipEnd, RelationshipEnd)>, StorageFailure> {
         let Some((source, target)) = policy.get(&self.entries, key)? else { return Ok(None) };
-        let mut copy = |end: &RelationshipEnd| -> Result<RelationshipEnd, StorageFailure> {
+        let copy = |end: &RelationshipEnd| -> Result<RelationshipEnd, StorageFailure> {
             Ok(RelationshipEnd { object_type: policy.copy_effective(&end.object_type)?, unique: end.unique, ordered: end.ordered, multi_valued: end.multi_valued })
         };
         Ok(Some((copy(source)?, copy(target)?)))
@@ -982,6 +983,7 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
                 reservation.push(&mut coverage, (actual, row_indices)).map_err(manifest_storage)?;
             }
         }
+        drop(source);
         funding::sort(&mut coverage, &mut |units| reservation.work(units), &mut |(a,_),(b,_)| reservation.effective(a,b)).map_err(manifest_storage)?;
         Ok(Self { rows, coverage, types })
     }

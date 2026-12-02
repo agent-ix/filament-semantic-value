@@ -10,10 +10,8 @@
 //! source locus stays with the crate that owns source loci.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::hash::Hash;
 
 /// The catalog code prefix of the `StateModel` family (ADR-012 §5.1 S1): the
@@ -28,19 +26,11 @@ pub const STATE_MODEL_CATALOG_PREFIX: &str = "state-model";
 /// identities never render alike, and a malformed identity never renders as
 /// a lossy decoding that could equal a real member's.
 pub fn render_identity(identity: &[u8]) -> String {
-    match core::str::from_utf8(identity) {
-        Ok(identity) => identity.to_string(),
-        Err(_) => {
-            let mut rendered = String::from("identity bytes 0x");
-            for byte in identity {
-                // Writing to a `String` cannot fail.
-                let _ = write!(rendered, "{byte:02x}");
-            }
-            rendered.push_str(" (not UTF-8)");
-            rendered
-        }
-    }
+    projection::legacy_identity(identity)
 }
+
+/// Native caller-controlled materialization of opaque family projections.
+pub mod projection;
 
 /// ADR-013 O-16: the outcome category every evaluation, negotiation and proof
 /// result maps into. Exactly the ten values ADR-013 §3 O-16's category
@@ -337,6 +327,19 @@ pub trait CatalogCoded: core::fmt::Debug + Send + Sync + 'static {
     /// fields to give, and an empty map would pass for a cause whose row
     /// requires none.
     fn catalog_fields(&self) -> Option<BTreeMap<&'static str, String>>;
+
+    /// Write this family's original native fields under caller control.
+    /// The default preserves legacy implementations without calling their
+    /// allocating method or inventing successful missing/empty fields.
+    /// # Errors
+    /// Original native/caller stop, or typed absent controlled capability.
+    fn project_catalog_fields(
+        &self,
+        _output: &mut projection::FieldFormatter<'_>,
+    ) -> Result<Option<()>, projection::ProjectionFailure> {
+        Err(projection::ProjectionUnavailable.into())
+    }
+
 }
 
 /// ADR-013 O-16: a family-owned evaluation-time undefined cause,
@@ -347,6 +350,18 @@ pub trait UndefinedCoded: core::fmt::Debug + Send + Sync + 'static {
     /// `Category::Undefined`.
     fn undefined_record(&self) -> UndefinedRecord;
 
+    /// Write the family's original fields and return its native reason.
+    /// The default does not invoke the opaque legacy allocating projection.
+    /// # Errors
+    /// Original native/caller stop, or typed absent controlled capability.
+    fn project_undefined_record(
+        &self,
+        _output: &mut projection::FieldFormatter<'_>,
+    ) -> Result<UndefinedReason, projection::ProjectionFailure> {
+        Err(projection::ProjectionUnavailable.into())
+    }
+
+
     /// The producing family's prefix, separate from the published reason.
     fn catalog_prefix(&self) -> Option<&'static str> {
         None
@@ -355,10 +370,7 @@ pub trait UndefinedCoded: core::fmt::Debug + Send + Sync + 'static {
     /// Render ownership and the unchanged catalog reason together.
     fn catalog_code(&self) -> String {
         let record = self.undefined_record();
-        match self.catalog_prefix() {
-            Some(prefix) => format!("{prefix}/{}", record.reason),
-            None => record.reason.to_string(),
-        }
+        projection::legacy_code(self.catalog_prefix(), record.reason)
     }
 }
 
