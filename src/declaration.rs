@@ -5613,6 +5613,13 @@ impl TypeEnvironment {
     /// closure costs the sum of every type's ancestor count; `budget` is
     /// charged that, a supertype and its ancestors at a time, before the
     /// copy is made.
+    #[implements(
+        "FR-108-AC-1",
+        "FR-108-AC-3",
+        "FR-108-AC-4",
+        "FR-110-AC-3",
+        "FR-110-AC-6"
+    )]
     fn compute_ancestors<R: ReservationPolicy>(
         &self,
         budget: &mut WorkBudget,
@@ -5708,6 +5715,7 @@ impl TypeEnvironment {
     /// gathered positions are sorted and deduplicated once, and that sort
     /// is charged too (`k` units a doubling of the `k` gathered).
     /// `parents` retains declared order and duplicate direct edges.
+    #[implements("FR-108-AC-1", "FR-108-AC-4", "FR-110-AC-3", "FR-110-AC-6")]
     fn own_ancestors<R: ReservationPolicy>(
         parents: &[u32],
         ancestors: &[Option<Vec<u32>>],
@@ -5762,6 +5770,7 @@ impl TypeEnvironment {
     /// meets its target, so that sum is the most any walk from `S` follows.
     /// Admitting only types within `limit` makes every walk from an admitted
     /// type complete under the same ceiling at evaluation.
+    #[implements("FR-108-AC-4", "FR-110-AC-2")]
     fn check_ancestor_steps(&self, limit: u64) -> Result<(), EnvironmentLimit> {
         let edges = |position: u32| {
             self.object_types
