@@ -83,6 +83,7 @@ use filament_exact::NodeKey;
 use filament_exact::{
     compare_text, evaluate_decimal, Identifier, UnionMember, UnionValue, VariantId,
 };
+use ix_trace_rs::implements;
 
 use crate::supplied_membership::{
     InvalidMembershipCause, MembershipLocus, MembershipPart, MembershipPathArena,
@@ -2197,11 +2198,27 @@ impl<K, V> Default for OrderedIndex<K, V> {
 
 impl<K: Ord, V> OrderedIndex<K, V> {
     pub(crate) fn get(&self, key: &K) -> Option<&V> {
-        self.entries
-            .binary_search_by(|(item, _)| item.cmp(key))
-            .ok()
-            .and_then(|at| self.entries.get(at))
-            .map(|(_, value)| value)
+        let mut no_work = || Ok::<(), core::convert::Infallible>(());
+        match self.get_with_work(key, &mut no_work) {
+            Ok(value) => value,
+            Err(never) => match never {},
+        }
+    }
+
+    fn get_with_work<Error>(
+        &self,
+        key: &K,
+        before_comparison: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<Option<&V>, Error> {
+        let Some(at) = binary_search_with_work(
+            self.entries.len(),
+            |index| self.entries[index].0.cmp(key),
+            before_comparison,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(self.entries.get(at).map(|(_, value)| value))
     }
 
     fn get_mut(&mut self, key: &K) -> Option<&mut V> {
@@ -2268,6 +2285,27 @@ impl<K: Ord, V> OrderedIndex<K, V> {
             }
         }
     }
+}
+
+/// Search the same ascending, unique keys used by `OrderedIndex`, requesting
+/// caller work immediately before each comparison.
+fn binary_search_with_work<Error>(
+    len: usize,
+    mut compare: impl FnMut(usize) -> core::cmp::Ordering,
+    before_comparison: &mut impl FnMut() -> Result<(), Error>,
+) -> Result<Option<usize>, Error> {
+    let mut start = 0;
+    let mut end = len;
+    while start < end {
+        let middle = start + (end - start) / 2;
+        before_comparison()?;
+        match compare(middle) {
+            core::cmp::Ordering::Less => start = middle + 1,
+            core::cmp::Ordering::Greater => end = middle,
+            core::cmp::Ordering::Equal => return Ok(Some(middle)),
+        }
+    }
+    Ok(None)
 }
 
 impl<'a, K: Ord, V> IntoIterator for &'a OrderedIndex<K, V> {
@@ -2807,9 +2845,34 @@ impl TypeEnvironment {
     }
 
     /// The admitted record or tuple declaration with this key.
+    #[implements("FR-113-AC-9")]
     pub fn composite(&self, key: NodeKey) -> Option<&CompositeDeclaration> {
-        let handle = self.union_handles.get(&key).cloned().unwrap_or(key);
-        self.composites.get(&handle)
+        let mut no_work = || Ok::<(), core::convert::Infallible>(());
+        match self.composite_with_work(key, &mut no_work) {
+            Ok(declaration) => declaration,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Look up a composite declaration while charging the caller once before
+    /// every ordered-index key comparison. The caller's error is returned
+    /// unchanged and stops the lookup before that comparison.
+    ///
+    /// This preserves the native union-final-key lookup followed by the
+    /// composite registry lookup. Callers must charge through this path rather
+    /// than estimate or reproduce either lookup.
+    #[implements("FR-113-AC-9")]
+    pub fn composite_with_work<Error>(
+        &self,
+        key: NodeKey,
+        before_comparison: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<Option<&CompositeDeclaration>, Error> {
+        let handle = self
+            .union_handles
+            .get_with_work(&key, before_comparison)?
+            .cloned()
+            .unwrap_or(key);
+        self.composites.get_with_work(&handle, before_comparison)
     }
 
     /// Every admitted record and tuple declaration in key order.
@@ -2837,12 +2900,44 @@ impl TypeEnvironment {
     /// (`sub == sup` always conforms), or `sup` is a proper ancestor of
     /// `sub` in the admitted supertypes graph. `false` for either key
     /// outside this environment's own admitted object types, never a panic.
+    #[implements("FR-113-AC-9")]
     pub fn conforms(&self, sub: EffectiveId, sup: EffectiveId) -> bool {
         self.conforms_ref(&sub, &sup)
     }
 
+    /// Check conformance while charging the caller before each identity or
+    /// ancestry-position comparison. The caller's error is returned unchanged
+    /// and stops the query before that comparison.
+    #[implements("FR-113-AC-9")]
+    pub fn conforms_with_work<Error>(
+        &self,
+        sub: EffectiveId,
+        sup: EffectiveId,
+        before_comparison: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        self.conforms_ref_with_work(&sub, &sup, before_comparison)
+    }
+
     fn conforms_ref(&self, sub: &EffectiveId, sup: &EffectiveId) -> bool {
-        sub == sup || self.ancestry.is_ancestor(sub, sup)
+        let mut no_work = || Ok::<(), core::convert::Infallible>(());
+        match self.conforms_ref_with_work(sub, sup, &mut no_work) {
+            Ok(conforms) => conforms,
+            Err(never) => match never {},
+        }
+    }
+
+    fn conforms_ref_with_work<Error>(
+        &self,
+        sub: &EffectiveId,
+        sup: &EffectiveId,
+        before_comparison: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        before_comparison()?;
+        if sub == sup {
+            return Ok(true);
+        }
+        self.ancestry
+            .is_ancestor_with_work(&sub, &sup, before_comparison)
     }
 
     /// Whether composite declaration `sub` conforms to `sup`: reflexive, or
@@ -4945,11 +5040,44 @@ impl Ancestry {
         self.ancestors.get(*position as usize).map(Vec::as_slice)
     }
 
+    fn of_with_work<Error>(
+        &self,
+        key: &EffectiveId,
+        before_comparison: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<Option<&[u32]>, Error> {
+        let Some(position) = self.positions.get_with_work(key, before_comparison)? else {
+            return Ok(None);
+        };
+        Ok(self.ancestors.get(*position as usize).map(Vec::as_slice))
+    }
+
     /// Whether `ancestor` is a proper ancestor of `key`.
     fn is_ancestor(&self, key: &EffectiveId, ancestor: &EffectiveId) -> bool {
-        match (self.of(key), self.positions.get(ancestor)) {
-            (Some(ancestors), Some(position)) => ancestors.binary_search(position).is_ok(),
-            _ => false,
+        let mut no_work = || Ok::<(), core::convert::Infallible>(());
+        match self.is_ancestor_with_work(key, ancestor, &mut no_work) {
+            Ok(is_ancestor) => is_ancestor,
+            Err(never) => match never {},
+        }
+    }
+
+    fn is_ancestor_with_work<Error>(
+        &self,
+        key: &EffectiveId,
+        ancestor: &EffectiveId,
+        before_comparison: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        // Keep the same eager lookup order as `is_ancestor`: read the subtype's
+        // closure, then resolve the requested ancestor position, then search it.
+        let ancestors = self.of_with_work(key, before_comparison)?;
+        let position = self.positions.get_with_work(ancestor, before_comparison)?;
+        match (ancestors, position) {
+            (Some(ancestors), Some(position)) => Ok(binary_search_with_work(
+                ancestors.len(),
+                |index| ancestors[index].cmp(position),
+                before_comparison,
+            )?
+            .is_some()),
+            _ => Ok(false),
         }
     }
 }
@@ -8918,6 +9046,168 @@ mod nested_conformance_tests {
             Some(InvalidMembershipCause::UnsupportedUnion)
         );
         assert_eq!(part, MembershipPart::Value);
+    }
+}
+
+#[cfg(test)]
+mod caller_work_query_tests {
+    use alloc::format;
+
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum CallerStop {
+        Budget,
+        Cancelled,
+    }
+
+    fn object_type(id: u64, supertypes: &[u64]) -> ObjectTypeDeclaration {
+        let key = crate::test_identity::effective(id);
+        ObjectTypeDeclaration::new(key, format!("T{id}"), vec![]).with_supertypes(
+            supertypes
+                .iter()
+                .map(|supertype| crate::test_identity::effective(*supertype))
+                .collect(),
+        )
+    }
+
+    /// Caller denial and cancellation stop the native union-handle and
+    /// composite-index lookups before the refused comparison.
+    #[trace("FR-113-AC-9", "TC-912")]
+    #[test]
+    fn composite_lookup_charges_each_native_comparison_and_returns_caller_errors() {
+        let handle = crate::test_identity::node(1);
+        let final_key = crate::test_identity::node(40);
+        let member = UnionMemberDeclaration::resolved(
+            Identifier::new("Only").expect("fixture union member"),
+            vec![],
+        );
+        let mut environment = TypeEnvironment::new(
+            [CompositeDeclaration::new(
+                handle.clone(),
+                "OnlyUnion",
+                CompositeShape::Union(vec![member]),
+            )],
+            [],
+        )
+        .expect("fixture union is admitted");
+        environment
+            .seal_union_verified(
+                handle.clone(),
+                final_key.clone(),
+                vec![
+                    UnionMember::from_admitted(final_key.clone(), "Only").expect("fixture binding")
+                ],
+            )
+            .expect("fixture union seals");
+
+        let mut comparisons = 0;
+        let mut permit = || {
+            comparisons += 1;
+            Ok::<(), CallerStop>(())
+        };
+        let found = environment
+            .composite_with_work(final_key.clone(), &mut permit)
+            .expect("caller work permits lookup");
+        assert_eq!(comparisons, 2);
+        assert_eq!(
+            found.map(CompositeDeclaration::key),
+            environment
+                .composite(final_key.clone())
+                .map(CompositeDeclaration::key)
+        );
+
+        let mut denied = 0;
+        let mut stop_for_budget = || {
+            denied += 1;
+            if denied == 2 {
+                Err(CallerStop::Budget)
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            environment.composite_with_work(final_key.clone(), &mut stop_for_budget),
+            Err(CallerStop::Budget)
+        );
+        assert_eq!(denied, 2);
+
+        let mut cancelled = 0;
+        let mut stop_for_cancel = || {
+            cancelled += 1;
+            if cancelled == 1 {
+                Err(CallerStop::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            environment.composite_with_work(final_key, &mut stop_for_cancel),
+            Err(CallerStop::Cancelled)
+        );
+        assert_eq!(cancelled, 1);
+    }
+
+    /// Object identity and ancestry comparisons are caller-funded without
+    /// changing reflexive, proper-ancestor, or unknown-key results.
+    #[trace("FR-113-AC-9", "TC-912")]
+    #[test]
+    fn conformance_query_charges_native_comparisons_and_preserves_results() {
+        let root = crate::test_identity::effective(1);
+        let child = crate::test_identity::effective(3);
+        let unknown = crate::test_identity::effective(9);
+        let environment = TypeEnvironment::new(
+            [],
+            vec![
+                object_type(1, &[]),
+                object_type(2, &[1]),
+                object_type(3, &[2]),
+            ],
+        )
+        .expect("fixture ancestry is admitted");
+
+        let mut comparisons = 0;
+        let mut permit = || {
+            comparisons += 1;
+            Ok::<(), CallerStop>(())
+        };
+        assert!(environment
+            .conforms_with_work(child.clone(), root.clone(), &mut permit)
+            .expect("caller work permits ancestry query"));
+        assert!(comparisons > 1);
+        assert_eq!(
+            environment.conforms(child.clone(), root.clone()),
+            environment
+                .conforms_with_work(child.clone(), root.clone(), &mut || Ok::<_, CallerStop>(()))
+                .expect("unbounded callback permits query")
+        );
+        assert!(!environment
+            .conforms_with_work(child.clone(), unknown.clone(), &mut || Ok::<_, CallerStop>(
+                ()
+            ))
+            .expect("unknown key is a normal negative result"));
+
+        let mut reflexive_comparisons = 0;
+        assert!(environment
+            .conforms_with_work(root.clone(), root, &mut || {
+                reflexive_comparisons += 1;
+                Ok::<(), CallerStop>(())
+            })
+            .expect("reflexive comparison is permitted"));
+        assert_eq!(reflexive_comparisons, 1);
+
+        let mut denied = 0;
+        let stop = environment.conforms_with_work(child, unknown, &mut || {
+            denied += 1;
+            if denied == 2 {
+                Err(CallerStop::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(stop, Err(CallerStop::Cancelled));
+        assert_eq!(denied, 2);
     }
 }
 

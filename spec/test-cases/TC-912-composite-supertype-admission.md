@@ -28,6 +28,11 @@ identity, and refuses invalid or over-limit ancestry.
 3. Attempt a two-node composite-supertype cycle and a declaration with an
    unknown supertype. Then admit a one-edge chain with `ancestor_steps` set to
    zero and a valid chain with insufficient `work_units`.
+4. Query a sealed union by its final key, query a record declaration, and
+   query object conformance through a multi-level ancestry chain using the
+   caller-funded APIs. Record callback order and stop once with a typed budget
+   denial and once with a typed cancellation; also complete each query with
+   sufficient caller work.
 
 ## Expected Results
 
@@ -39,3 +44,8 @@ identity, and refuses invalid or over-limit ancestry.
 3. The cycle and missing key are rejected before an environment is returned.
    Each exhausted ceiling returns its corresponding typed limit failure with
    no partial environment.
+4. Each callback runs immediately before one native key comparison. A denial
+   or cancellation is returned unchanged and no later comparison occurs.
+   Sufficient work returns the same declaration or conformance result as the
+   existing convenience methods, preserving union final-key resolution and
+   native lookup order.
