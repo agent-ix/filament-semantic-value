@@ -739,7 +739,22 @@ pub struct PopulationCatalog<'t, P: Ord + Clone> {
 enum CatalogTypes<'t> {
     Borrowed(&'t TypeEnvironment),
     Owned(Box<TypeEnvironment>),
-    Shared(alloc::sync::Arc<TypeEnvironment>),
+    Shared(alloc::sync::Arc<dyn TypeEnvironmentOwner>),
+}
+
+/// A genuine retained native owner of an admitted type environment.
+///
+/// The projection must be a stable direct borrow of that owner's original
+/// field, without allocation, traversal, cloning or a replacement environment.
+/// This permits a broader checked/package owner to retain its actual field;
+/// it does not require an Arc alias to an interior TypeEnvironment.
+pub trait TypeEnvironmentOwner: core::fmt::Debug + Send + Sync {
+    /// Borrow the original admitted environment retained by this owner.
+    fn type_environment(&self) -> &TypeEnvironment;
+}
+
+impl TypeEnvironmentOwner for TypeEnvironment {
+    fn type_environment(&self) -> &TypeEnvironment { self }
 }
 
 impl CatalogTypes<'_> {
@@ -747,7 +762,7 @@ impl CatalogTypes<'_> {
         match self {
             Self::Borrowed(types) => types,
             Self::Owned(types) => types.as_ref(),
-            Self::Shared(types) => types.as_ref(),
+            Self::Shared(types) => types.type_environment(),
         }
     }
 }
@@ -890,8 +905,23 @@ impl<P: Ord + Clone> ClosedPopulationManifest<'static, P> {
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
     ) -> Result<Result<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>>, filament_exact::ValueFundingError<E>> {
+        Self::from_retained_enumerator_with_funding(types, enumerator, row_limit, before, compare)
+    }
+
+    /// Retain an actual broader checked/package root and its original type
+    /// environment projection. The already owned Arc moves without a new pin.
+    /// Consumer preparation must supply that genuine original native owner.
+    /// # Errors
+    /// Original funding failure or the unchanged manifest refusal.
+    pub fn from_retained_enumerator_with_funding<N: PopulationEnumerator<P>, E>(
+        owner: alloc::sync::Arc<dyn TypeEnvironmentOwner>,
+        enumerator: &mut N,
+        row_limit: usize,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+        compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Result<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>>, filament_exact::ValueFundingError<E>> {
         let policy = Controlled::new(before, compare);
-        policy.finish(Self::admit(CatalogTypes::Shared(types), enumerator, row_limit, &policy))
+        policy.finish(Self::admit(CatalogTypes::Shared(owner), enumerator, row_limit, &policy))
     }
 }
 
