@@ -156,8 +156,10 @@ impl ModelTransition {
 
     /// Construct a transition while asking the caller before every native
     /// reader, canonical-validation encoder, and their working storage grows.
-    /// The same callback funds operation, receiver, and arguments in that
-    /// order. `Limits` continues to bound each input text independently.
+    /// `before_growth` receives the requested byte capacity for each
+    /// individual native growth, in execution order; it is not a cumulative
+    /// byte total. The same callback funds operation, receiver, and arguments
+    /// in that order. `Limits` continues to bound each input text independently.
     ///
     /// # Errors
     ///
@@ -265,6 +267,10 @@ impl ModelTransition {
     /// Encode the identity while funding each native growth through the
     /// caller's callback, including the stored texts' native rereads, writer
     /// scratch and output buffer.
+    ///
+    /// `before_growth` receives the requested byte capacity for each
+    /// individual native growth, in execution order; it is not a cumulative
+    /// byte total.
     ///
     /// # Errors
     ///
@@ -379,6 +385,7 @@ impl<'a, E> TransitionFunding<'a, E> {
         }
     }
 
+    #[implements("FR-120-AC-18", "FR-120-AC-19")]
     fn reserve(&self, bytes: usize) -> Result<(), ReservationDenied> {
         match (self.before_growth.borrow_mut())(bytes) {
             Ok(()) => Ok(()),
@@ -407,6 +414,7 @@ enum CheckFailure<E> {
     Cause(TransitionCause),
 }
 
+#[implements("FR-120-AC-18")]
 fn check_with_funding<E>(
     text: &str,
     limits: Limits,
@@ -488,6 +496,7 @@ enum EncodeFailure<E> {
     Identity(IdentityRefusal),
 }
 
+#[implements("FR-120-AC-18")]
 fn encode_document_with_funding<E>(
     document: &quire_canonical::Document,
     limits: Limits,
@@ -520,27 +529,15 @@ struct FundedTransition<'t, 'f, 'a, E> {
 }
 
 impl<E> Encode for FundedTransition<'_, '_, '_, E> {
+    #[implements("FR-120-AC-19")]
     fn encode_into<S: Sink + ?Sized>(&self, writer: &mut Writer<'_, S>) -> Result<(), Error> {
-        writer.begin_object()?;
-        writer.name("arguments")?;
-        writer.begin_array()?;
-        for text in &self.transition.arguments {
-            embed_with_funding(writer, self.funding, text)?;
-        }
-        writer.end_array()?;
-        writer.name("operation")?;
-        writer.string(&self.transition.operation)?;
-        writer.name("receiver")?;
-        match &self.transition.receiver {
-            Some(text) => embed_with_funding(writer, self.funding, text)?,
-            None => writer.null()?,
-        }
-        writer.name("type")?;
-        writer.string(TRANSITION_TYPE)?;
-        writer.end_object()
+        encode_transition(writer, self.transition, |writer, text| {
+            embed_with_funding(writer, self.funding, text)
+        })
     }
 }
 
+#[implements("FR-120-AC-19")]
 fn embed_with_funding<S: Sink + ?Sized, E>(
     writer: &mut Writer<'_, S>,
     funding: &TransitionFunding<'_, E>,
@@ -563,6 +560,7 @@ fn embed_with_funding<S: Sink + ?Sized, E>(
     document.encode_into(writer)
 }
 
+#[implements("FR-120-AC-19")]
 fn encode_transition_with_funding<E>(
     transition: &ModelTransition,
     limits: Limits,
@@ -603,24 +601,37 @@ impl Encode for ModelTransition {
     /// (object, array, texts); each text is embedded by `quire-canonical`'s
     /// own explicit-stack encoding, so no step follows a text's nesting.
     fn encode_into<S: Sink + ?Sized>(&self, writer: &mut Writer<'_, S>) -> Result<(), Error> {
-        writer.begin_object()?;
-        writer.name("arguments")?;
-        writer.begin_array()?;
-        for text in &self.arguments {
-            embed(writer, text)?;
-        }
-        writer.end_array()?;
-        writer.name("operation")?;
-        writer.string(&self.operation)?;
-        writer.name("receiver")?;
-        match &self.receiver {
-            Some(text) => embed(writer, text)?,
-            None => writer.null()?,
-        }
-        writer.name("type")?;
-        writer.string(TRANSITION_TYPE)?;
-        writer.end_object()
+        encode_transition(writer, self, embed)
     }
+}
+
+#[implements("FR-120-AC-9", "FR-120-AC-19")]
+fn encode_transition<S, F>(
+    writer: &mut Writer<'_, S>,
+    transition: &ModelTransition,
+    mut embed_text: F,
+) -> Result<(), Error>
+where
+    S: Sink + ?Sized,
+    F: for<'w> FnMut(&mut Writer<'w, S>, &str) -> Result<(), Error>,
+{
+    writer.begin_object()?;
+    writer.name("arguments")?;
+    writer.begin_array()?;
+    for text in &transition.arguments {
+        embed_text(writer, text)?;
+    }
+    writer.end_array()?;
+    writer.name("operation")?;
+    writer.string(&transition.operation)?;
+    writer.name("receiver")?;
+    match &transition.receiver {
+        Some(text) => embed_text(writer, text)?,
+        None => writer.null()?,
+    }
+    writer.name("type")?;
+    writer.string(TRANSITION_TYPE)?;
+    writer.end_object()
 }
 
 impl Ord for ModelTransition {
