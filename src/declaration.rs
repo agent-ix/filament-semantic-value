@@ -5613,6 +5613,13 @@ impl TypeEnvironment {
     /// closure costs the sum of every type's ancestor count; `budget` is
     /// charged that, a supertype and its ancestors at a time, before the
     /// copy is made.
+    #[implements(
+        "FR-108-AC-1",
+        "FR-108-AC-3",
+        "FR-108-AC-4",
+        "FR-110-AC-3",
+        "FR-110-AC-6"
+    )]
     fn compute_ancestors<R: ReservationPolicy>(
         &self,
         budget: &mut WorkBudget,
@@ -5637,36 +5644,59 @@ impl TypeEnvironment {
         let mut ancestors: Vec<Option<Vec<u32>>> = Vec::new();
         reserve_elements(&mut ancestors, self.object_types.len(), reserve)?;
         ancestors.resize_with(self.object_types.len(), || None);
-        let finished = |ancestors: &[Option<Vec<u32>>], key: &EffectiveId| {
-            positions
-                .get(key)
-                .and_then(|position| ancestors.get(*position as usize))
+        let finished = |ancestors: &[Option<Vec<u32>>], position: u32| {
+            ancestors
+                .get(position as usize)
                 .is_some_and(Option::is_some)
         };
-        let mut path: Vec<(&ObjectTypeDeclaration, usize)> = Vec::new();
-        for root in self.object_types.values() {
-            if finished(&ancestors, &root.key) {
+        struct Frame {
+            position: u32,
+            next: usize,
+            parents: Vec<u32>,
+        }
+        let mut path = Vec::new();
+        for position in positions.values().copied() {
+            if finished(&ancestors, position) {
                 continue;
             }
-            try_push(&mut path, (root, 0), reserve)?;
-            while let Some((node, next)) = path.last_mut() {
-                let node = *node;
-                if let Some(target) = node.supertypes.get(*next) {
-                    *next += 1;
-                    if !finished(&ancestors, target) {
-                        if let Some(general) = self.object_types.get(target) {
-                            try_push(&mut path, (general, 0), reserve)?;
-                        }
+            try_push(
+                &mut path,
+                Frame {
+                    position,
+                    next: 0,
+                    parents: Vec::new(),
+                },
+                reserve,
+            )?;
+            while let Some(frame) = path.last_mut() {
+                let target = self
+                    .object_types
+                    .value_at(frame.position as usize)
+                    .and_then(|node| node.supertypes.get(frame.next));
+                if let Some(target) = target {
+                    frame.next += 1;
+                    let Some(position) = positions.get(target).copied() else {
+                        continue;
+                    };
+                    try_push(&mut frame.parents, position, reserve)?;
+                    if !finished(&ancestors, position) {
+                        try_push(
+                            &mut path,
+                            Frame {
+                                position,
+                                next: 0,
+                                parents: Vec::new(),
+                            },
+                            reserve,
+                        )?;
                     }
                     continue;
                 }
-                path.pop();
-                let own = Self::own_ancestors(node, &positions, &ancestors, budget, reserve)?;
-                if let Some(slot) = positions
-                    .get(&node.key)
-                    .and_then(|position| ancestors.get_mut(*position as usize))
-                {
-                    *slot = Some(own);
+                if let Some(frame) = path.pop() {
+                    let own = Self::own_ancestors(&frame.parents, &ancestors, budget, reserve)?;
+                    if let Some(slot) = ancestors.get_mut(frame.position as usize) {
+                        *slot = Some(own);
+                    }
                 }
             }
         }
@@ -5679,23 +5709,21 @@ impl TypeEnvironment {
         })
     }
 
-    /// `node`'s proper ancestors, ascending, from its direct supertypes'
+    /// A node's proper ancestors, ascending, from its direct supertypes'
     /// finished sets. `budget` is charged each supertype plus its ancestor
     /// count before that set is copied; with several supertypes, the
     /// gathered positions are sorted and deduplicated once, and that sort
     /// is charged too (`k` units a doubling of the `k` gathered).
+    /// `parents` retains declared order and duplicate direct edges.
+    #[implements("FR-108-AC-1", "FR-108-AC-4", "FR-110-AC-3", "FR-110-AC-6")]
     fn own_ancestors<R: ReservationPolicy>(
-        node: &ObjectTypeDeclaration,
-        positions: &OrderedIndex<EffectiveId, u32>,
+        parents: &[u32],
         ancestors: &[Option<Vec<u32>>],
         budget: &mut WorkBudget,
         reserve: &R,
     ) -> Admission<Vec<u32>> {
         let mut own: Vec<u32> = Vec::new();
-        for supertype in &node.supertypes {
-            let Some(position) = positions.get(supertype).copied() else {
-                continue;
-            };
+        for position in parents.iter().copied() {
             let further = ancestors
                 .get(position as usize)
                 .and_then(Option::as_deref)
@@ -5706,7 +5734,7 @@ impl TypeEnvironment {
             try_push(&mut own, position, reserve)?;
             try_extend_clone(&mut own, further, reserve)?;
         }
-        match node.supertypes.len() {
+        match parents.len() {
             // No supertype, or one: its set is already ascending, and only
             // its own position needs placing.
             0 => {}
@@ -5742,22 +5770,20 @@ impl TypeEnvironment {
     /// meets its target, so that sum is the most any walk from `S` follows.
     /// Admitting only types within `limit` makes every walk from an admitted
     /// type complete under the same ceiling at evaluation.
+    #[implements("FR-108-AC-4", "FR-110-AC-2")]
     fn check_ancestor_steps(&self, limit: u64) -> Result<(), EnvironmentLimit> {
         let edges = |position: u32| {
             self.object_types
                 .value_at(position as usize)
                 .map(|declaration| u64::try_from(declaration.supertypes.len()).unwrap_or(u64::MAX))
         };
-        for declaration in self.object_types.values() {
-            let own = self
-                .ancestry
-                .positions
-                .get(&declaration.key)
-                .and_then(|position| edges(*position))
-                .unwrap_or(0);
+        for (position, declaration) in self.object_types.values().enumerate() {
+            let own = u64::try_from(declaration.supertypes.len()).unwrap_or(u64::MAX);
             let followed = self
                 .ancestry
-                .of(&declaration.key)
+                .ancestors
+                .get(position)
+                .map(Vec::as_slice)
                 .unwrap_or_default()
                 .iter()
                 .filter_map(|position| edges(*position))
@@ -6356,11 +6382,6 @@ struct Ancestry {
 }
 
 impl Ancestry {
-    fn of(&self, key: &EffectiveId) -> Option<&[u32]> {
-        let position = self.positions.get(key)?;
-        self.ancestors.get(*position as usize).map(Vec::as_slice)
-    }
-
     #[implements("FR-137-AC-1", "FR-137-AC-5")]
     fn of_with_comparison<E>(
         &self,
