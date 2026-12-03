@@ -49,6 +49,7 @@ struct Ledger {
     max_init: usize,
     deny: Option<usize>,
     sentinel: bool,
+    stopped: Rc<Cell<bool>>,
 }
 impl Ledger {
     fn new() -> Self {
@@ -60,6 +61,7 @@ impl Ledger {
             max_init: usize::MAX,
             deny: None,
             sentinel: false,
+            stopped: Rc::new(Cell::new(false)),
         }
     }
     fn event(&mut self, request: ValueFundingRequest) -> Result<(), Stop> {
@@ -115,6 +117,7 @@ impl Ledger {
             }
         };
         if let Some(stop) = stop {
+            self.stopped.set(true);
             if self.sentinel {
                 fsv_failing_allocator::arm(0);
             }
@@ -558,7 +561,7 @@ fn graph() -> UnitGraph {
                 UnitNode::checked(
                     dimension,
                     Some(root),
-                    Rational::from_integer(Integer::from(2)),
+                    Rational::from_integer(Integer::from(2u64)),
                     zero,
                     NominalDeclaration::default(),
                 )
@@ -575,7 +578,7 @@ fn seed_rows(graph: &UnitGraph) -> Vec<IdentifiedUnit> {
     .unwrap();
     let compound = IdentifiedUnit::new(QuantityUnit::Compound(
         graph
-            .compound_unit(&[(common::node(2), Integer::from(2))])
+            .compound_unit(&[(common::node(2), Integer::from(2u64))])
             .unwrap(),
     ))
     .unwrap();
@@ -812,6 +815,7 @@ struct Rows {
     values: std::vec::IntoIter<PopulationEntry<&'static str>>,
     pulls: Rc<Cell<usize>>,
     failure: bool,
+    stopped: Option<Rc<Cell<bool>>>,
 }
 impl Rows {
     fn new(values: Vec<PopulationEntry<&'static str>>) -> Self {
@@ -819,12 +823,17 @@ impl Rows {
             values: values.into_iter(),
             pulls: Rc::new(Cell::new(0)),
             failure: false,
+            stopped: None,
         }
     }
 }
 impl PopulationEnumerator<&'static str> for Rows {
     type Error = Stop;
     fn next_row(&mut self) -> Result<Option<PopulationEntry<&'static str>>, Stop> {
+        assert!(
+            !self.stopped.as_ref().is_some_and(|stopped| stopped.get()),
+            "original iterator must not run after denial"
+        );
         self.pulls.set(self.pulls.get() + 1);
         match self.values.next() {
             Some(row) => Ok(Some(row)),
@@ -840,7 +849,7 @@ fn populations() -> Vec<PopulationEntry<&'static str>> {
     vec![
         population("z", &[2], false),
         population("a", &[1], false),
-        population("empty", &[], true),
+        population("empty", &[3], true),
     ]
 }
 
@@ -1093,6 +1102,7 @@ fn every_manifest_denial_keeps_original_prefix_and_stops_before_next_pull_or_all
             b.deny = Some(denied);
             b.sentinel = true;
         }
+        rows.stopped = Some(budget.borrow().stopped.clone());
         let result = ClosedPopulationManifest::from_enumerator_with_funding(
             &types,
             &mut rows,
@@ -1122,6 +1132,7 @@ fn every_manifest_denial_keeps_original_prefix_and_stops_before_next_pull_or_all
         let mut rows = Rows::new(populations());
         let budget = ledger();
         fsv_failing_allocator::arm(denied);
+        rows.stopped = Some(budget.borrow().stopped.clone());
         let result = ClosedPopulationManifest::from_enumerator_with_funding(
             &types,
             &mut rows,
@@ -1131,10 +1142,9 @@ fn every_manifest_denial_keeps_original_prefix_and_stops_before_next_pull_or_all
         );
         let actual = fsv_failing_allocator::disarm().expect("actual native block");
         assert_eq!(physical(&budget.borrow().events).last(), Some(&actual));
-        // Native semantic allocation retains the original manifest channel.
         assert!(matches!(
             result,
-            Ok(Err(
+            Err(ValueFundingError::Allocation { .. }) | Ok(Err(
                 filament_semantic_value::relationship_extent::ManifestFailure::Allocation(_)
             ))
         ));
@@ -1147,4 +1157,352 @@ fn every_manifest_denial_keeps_original_prefix_and_stops_before_next_pull_or_all
             .collect::<Vec<_>>(),
         vec!["a", "empty", "z"]
     );
+}
+
+fn native_stops<I, T, S>(
+    mut prepare: impl FnMut() -> I,
+    mut run: impl FnMut(I, &Rc<RefCell<Ledger>>) -> Result<Result<T, S>, ValueFundingError<Stop>>,
+    allocation: impl Fn(&S) -> bool,
+) where
+    T: std::fmt::Debug,
+    S: std::fmt::Debug,
+{
+    let budget = ledger();
+    let input = prepare();
+    fsv_failing_allocator::begin_counting();
+    let expected = run(input, &budget)
+        .expect("funding permits")
+        .expect("valid native input");
+    let blocks = fsv_failing_allocator::end_counting();
+    drop(expected);
+    let events = budget.borrow().events.clone();
+    assert_eq!(
+        blocks,
+        physical(&events).len(),
+        "all actual native allocations have distinct physical grants"
+    );
+    assert!(!events.is_empty());
+    let total_work = budget.borrow().work;
+    let total_init = budget.borrow().init;
+    for denied in 0..events.len() {
+        let input = prepare();
+        let budget = ledger();
+        {
+            let mut b = budget.borrow_mut();
+            b.deny = Some(denied);
+            b.sentinel = true;
+        }
+        let result = run(input, &budget);
+        assert_eq!(
+            fsv_failing_allocator::disarm(),
+            None,
+            "no native block after original denial at {denied}"
+        );
+        assert!(
+            matches!(result,Err(ValueFundingError::Policy(Stop{channel:"event",prefix}))if prefix==denied)
+        );
+        assert_eq!(budget.borrow().events, events[..=denied]);
+    }
+    for denied in 0..blocks {
+        let input = prepare();
+        let budget = ledger();
+        fsv_failing_allocator::arm(denied);
+        let result = run(input, &budget);
+        let bytes = fsv_failing_allocator::disarm().expect("real allocator refusal reached");
+        assert_eq!(physical(&budget.borrow().events).last(), Some(&bytes));
+        match result {
+            Err(ValueFundingError::Allocation { .. }) => {}
+            Ok(Err(error)) => assert!(
+                allocation(&error),
+                "actual native storage channel: {error:?}"
+            ),
+            other => panic!("unexpected native allocation outcome: {other:?}"),
+        }
+    }
+    for (work, init, success) in [
+        (13, usize::MAX, false),
+        (total_work - 1, usize::MAX, false),
+        (total_work, usize::MAX, true),
+        (total_work + 1, usize::MAX, true),
+        (u64::MAX, 17, false),
+        (u64::MAX, total_init - 1, false),
+        (u64::MAX, total_init, true),
+        (u64::MAX, total_init + 1, true),
+    ] {
+        let budget = ledger();
+        {
+            let mut b = budget.borrow_mut();
+            b.max_work = work;
+            b.max_init = init;
+        }
+        let result = run(prepare(), &budget);
+        if success {
+            assert!(
+                matches!(result, Ok(Ok(_))),
+                "exact native allowance: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(ValueFundingError::Policy(Stop {
+                        channel: "work" | "init",
+                        ..
+                    }))
+                ),
+                "original exhausted prefix: {result:?}"
+            );
+        }
+    }
+}
+
+#[trace("FR-138-AC-5", "FR-138-AC-6")]
+#[test]
+fn native_table_and_extent_stops_cover_comparison_copy_sort_and_allocator_paths() {
+    let types = types();
+    native_stops(
+        declarations,
+        |input, budget| {
+            NavigationRelationshipTable::new_with_funding(
+                &types,
+                input,
+                &mut |e| budget.borrow_mut().event(e),
+                &mut |a, b| byte_order(budget, a, b),
+            )
+        },
+        |error| {
+            matches!(
+                error,
+                filament_semantic_value::relationship_extent::TableRefusal::Allocation(_)
+            )
+        },
+    );
+    let table = NavigationRelationshipTable::new(&types, declarations()).unwrap();
+    native_stops(
+        extents,
+        |input, budget| {
+            RelationshipExtentStore::new_with_funding(
+                &types,
+                &table,
+                input,
+                &mut |e| budget.borrow_mut().event(e),
+                &mut |a, b| byte_order(budget, a, b),
+            )
+        },
+        |error| {
+            matches!(
+                error,
+                filament_semantic_value::relationship_extent::ExtentRefusal::Allocation(_)
+            )
+        },
+    );
+    let mut rows = declarations();
+    rows[1].key = rows[0].key;
+    let error = Stop {
+        channel: "key-comparison",
+        prefix: 83,
+    };
+    assert_eq!(
+        NavigationRelationshipTable::new_with_funding(
+            &types,
+            rows,
+            &mut |_| Ok::<_, Stop>(()),
+            &mut |_, _| Err(error.clone())
+        ),
+        Err(ValueFundingError::Policy(error))
+    );
+}
+
+#[trace("FR-138-AC-5", "FR-138-AC-6")]
+#[test]
+fn catalog_conversion_and_warm_state_view_stop_at_every_real_native_action() {
+    let types = types();
+    native_stops(
+        || {
+            ClosedPopulationManifest::from_enumerator(&types, &mut Rows::new(populations()), 3)
+                .unwrap()
+        },
+        |input, budget| {
+            input.into_catalog_with_funding(&mut |e| budget.borrow_mut().event(e), &mut |a, b| {
+                byte_order(budget, a, b)
+            })
+        },
+        |error| {
+            matches!(
+                error,
+                filament_semantic_value::relationship_extent::ManifestFailure::Allocation(_)
+            )
+        },
+    );
+    let catalog =
+        ClosedPopulationManifest::from_enumerator(&types, &mut Rows::new(populations()), 3)
+            .unwrap()
+            .into_catalog()
+            .unwrap()
+            .unwrap();
+    native_stops(
+        || ["z", "empty", "a"],
+        |input, budget| {
+            catalog.state_view_with_funding(
+                input,
+                &mut |e| budget.borrow_mut().event(e),
+                &mut |a, b| byte_order(budget, a, b),
+            )
+        },
+        |error| {
+            matches!(
+                error,
+                filament_semantic_value::relationship_extent::PopulationStateRefusal::Allocation(_)
+            )
+        },
+    );
+    for complete in [vec!["a", "a"], vec!["not-present"]] {
+        let expected = catalog.state_view(complete.clone());
+        let budget = ledger();
+        let actual = catalog
+            .state_view_with_funding(
+                complete,
+                &mut |e| budget.borrow_mut().event(e),
+                &mut |a, b| byte_order(&budget, a, b),
+            )
+            .unwrap();
+        assert_eq!(actual.unwrap_err(), expected.unwrap_err());
+    }
+    let budget = ledger();
+    catalog
+        .state_view_with_funding([], &mut |e| budget.borrow_mut().event(e), &mut |a, b| {
+            byte_order(&budget, a, b)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        budget.borrow().work > 13,
+        "empty state still admits original iterator/lookup owner"
+    );
+    assert_eq!(budget.borrow().init, 17, "empty state copies no payload");
+    assert!(physical(&budget.borrow().events).is_empty());
+}
+
+#[trace("FR-138-AC-5", "FR-138-AC-6")]
+#[test]
+fn row_copy_admits_actual_children_before_each_written_slot_and_reuses_capacity() {
+    let types = types();
+    let outcome =
+        ClosedPopulationManifest::from_enumerator(&types, &mut Rows::new(populations()), 3)
+            .unwrap();
+    let budget = ledger();
+    let copied = outcome
+        .copy_rows_with_funding(&mut |e| budget.borrow_mut().event(e), &mut |key| Ok(*key))
+        .unwrap();
+    assert_eq!(copied, outcome.rows().cloned().collect::<Vec<_>>());
+    let events = budget.borrow().events.clone();
+    let blocks = physical(&events);
+    for denied in 0..events.len() {
+        let budget = ledger();
+        {
+            let mut b = budget.borrow_mut();
+            b.deny = Some(denied);
+            b.sentinel = true;
+        }
+        let result = outcome
+            .copy_rows_with_funding(&mut |e| budget.borrow_mut().event(e), &mut |key| Ok(*key));
+        assert_eq!(fsv_failing_allocator::disarm(), None);
+        assert_eq!(
+            result,
+            Err(ValueFundingError::Policy(Stop {
+                channel: "event",
+                prefix: denied
+            }))
+        );
+        assert_eq!(budget.borrow().events, events[..=denied]);
+    }
+    for denied in 0..blocks.len() {
+        let budget = ledger();
+        fsv_failing_allocator::arm(denied);
+        let result = outcome
+            .copy_rows_with_funding(&mut |e| budget.borrow_mut().event(e), &mut |key| Ok(*key));
+        let bytes = fsv_failing_allocator::disarm().expect("actual row-copy native block");
+        assert_eq!(physical(&budget.borrow().events).last(), Some(&bytes));
+        assert!(matches!(result, Err(ValueFundingError::Allocation { .. })));
+    }
+    // Reserve outer capacity first; copy one complete child, then decline the
+    // next population acquisition. No outer slot is initialized for that child.
+    let one = ClosedPopulationManifest::from_enumerator(
+        &types,
+        &mut Rows::new(vec![population("a", &[1], false)]),
+        1,
+    )
+    .unwrap();
+    let one_budget = ledger();
+    one.copy_rows_with_funding(&mut |e| one_budget.borrow_mut().event(e), &mut |key| {
+        Ok(*key)
+    })
+    .unwrap();
+    let budget = ledger();
+    let copies = Cell::new(0);
+    let error = Stop {
+        channel: "population-copy",
+        prefix: 1,
+    };
+    let result =
+        outcome.copy_rows_with_funding(&mut |e| budget.borrow_mut().event(e), &mut |key| {
+            let n = copies.get();
+            copies.set(n + 1);
+            if n == 1 {
+                Err(error.clone())
+            } else {
+                Ok(*key)
+            }
+        });
+    assert_eq!(result, Err(ValueFundingError::Policy(error)));
+    assert_eq!(
+        budget.borrow().init,
+        one_budget.borrow().init,
+        "only first real outer slot and its child initialization, no reserved unwritten slots"
+    );
+    assert_eq!(copies.get(), 2);
+    assert_eq!(
+        physical(&budget.borrow().events).first(),
+        Some(&(3 * std::mem::size_of::<PopulationEntry<&str>>())),
+        "actual outer capacity is independent of written length"
+    );
+    // Each row metadata slot is admitted separately even when its reservation
+    // leaves spare capacity; identical owned child copies retain their own cost.
+    let empty = ClosedPopulationManifest::from_enumerator(
+        &types,
+        &mut Rows::new(vec![
+            population("a", &[1], false),
+            population("b", &[1], false),
+            population("c", &[1], false),
+        ]),
+        3,
+    )
+    .unwrap();
+    let budget = ledger();
+    empty
+        .copy_rows_with_funding(&mut |e| budget.borrow_mut().event(e), &mut |key| Ok(*key))
+        .unwrap();
+    let slot = std::mem::size_of::<PopulationEntry<&str>>();
+    assert_eq!(
+        budget.borrow().init,
+        17 + 3 * (one_budget.borrow().init - 17)
+    );
+    assert_eq!(budget.borrow().events.iter().filter(|e|matches!(e,ValueFundingRequest::InitializePayload{initialized_bytes}if *initialized_bytes==slot)).count(),3);
+}
+
+#[trace("FR-138-AC-5", "FR-138-AC-6")]
+#[test]
+fn population_row_owner_and_empty_catalog_preserve_native_validation_and_storage() {
+    native_stops(||vec![common::effective(2),common::effective(1)],|input,budget|PopulationEntry::try_new_with_funding("actual",input,false,&mut|e|budget.borrow_mut().event(e)),|error|matches!(error,filament_semantic_value::relationship_extent::PopulationEntryFailure::Allocation(_)));
+    for covered in [vec![],vec![common::effective(1),common::effective(1)]] {
+        let expected=PopulationEntry::try_new("actual",covered.clone(),true);
+        let budget=ledger(); assert_eq!(PopulationEntry::try_new_with_funding("actual",covered,true,&mut|e|budget.borrow_mut().event(e)).unwrap(),expected);
+    }
+    let types=types();let budget=ledger();let mut rows=Rows::new(vec![]);
+    let outcome=ClosedPopulationManifest::from_enumerator_with_funding(&types,&mut rows,0,&mut|e|budget.borrow_mut().event(e),&mut|a,b|byte_order(&budget,a,b)).unwrap().unwrap();
+    assert_eq!(outcome.state(),ManifestState::Closed);assert_eq!(rows.pulls.get(),1);
+    let catalog=outcome.into_catalog_with_funding(&mut|e|budget.borrow_mut().event(e),&mut|a,b|byte_order(&budget,a,b)).unwrap().unwrap().unwrap();
+    let view=catalog.state_view_with_funding([],&mut|e|budget.borrow_mut().event(e),&mut|a,b|byte_order(&budget,a,b)).unwrap().unwrap();
+    assert!(!view.closed_coverage(&types,&common::effective(1)));
+    assert!(budget.borrow().work>13);assert_eq!(budget.borrow().init,17);assert!(physical(&budget.borrow().events).is_empty());
 }
