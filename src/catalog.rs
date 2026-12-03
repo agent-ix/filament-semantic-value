@@ -351,6 +351,8 @@ pub trait UndefinedCoded: core::fmt::Debug + Send + Sync + 'static {
 
     /// Write the family's original fields and return its native reason.
     /// The default does not invoke the opaque legacy allocating projection.
+    /// Opting in also requires `catalog_prefix` to be a bounded static accessor;
+    /// input-dependent formatting belongs in this controlled projection.
     /// # Errors
     /// Original native/caller stop, or typed absent controlled capability.
     fn project_undefined_record(
