@@ -92,6 +92,7 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
         Self::with_reservation(types, declarations, &GlobalReservations)
     }
 
+    #[implements("FR-138-AC-5")]
     fn with_reservation<R: ReservationPolicy>(
         types: &TypeEnvironment,
         declarations: impl IntoIterator<Item = NavigationRelationship<K>>,
@@ -104,6 +105,7 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
     /// `compare` must preserve the native key order and fund its actual key work.
     /// # Errors
     /// Original caller/native funding failure, or the unchanged table refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn new_with_funding<E>(
         types: &TypeEnvironment,
         declarations: impl IntoIterator<Item = NavigationRelationship<K>>,
@@ -114,6 +116,7 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
         policy.finish(Self::admit(types, declarations, &policy))
     }
 
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn admit<R: Policy<K>>(
         types: &TypeEnvironment,
         declarations: impl IntoIterator<Item = NavigationRelationship<K>>,
@@ -164,6 +167,7 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
         self.entries.get(key).cloned()
     }
 
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn ends_with<R: Policy<K>>(
         &self,
         key: &K,
@@ -356,6 +360,7 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
         Self::with_reservation(types, table, extents, &GlobalReservations)
     }
 
+    #[implements("FR-138-AC-5")]
     fn with_reservation<R: ReservationPolicy>(
         types: &TypeEnvironment,
         table: &NavigationRelationshipTable<K>,
@@ -369,6 +374,7 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
     /// `compare` retains the original relationship-key order and actual key funding.
     /// # Errors
     /// Original funding denial remains distinct from the ordered extent refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn new_with_funding<E>(
         types: &TypeEnvironment,
         table: &NavigationRelationshipTable<K>,
@@ -380,6 +386,7 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
         policy.finish(Self::admit(types, table, extents, &policy))
     }
 
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn admit<R: Policy<K>>(
         types: &TypeEnvironment,
         table: &NavigationRelationshipTable<K>,
@@ -753,6 +760,7 @@ impl<P: Ord> PopulationEntry<P> {
         Self::with_reservation(population, covered_types, complete, &GlobalReservations)
     }
 
+    #[implements("FR-138-AC-5")]
     fn with_reservation<R: ReservationPolicy>(
         population: P,
         covered_types: impl IntoIterator<Item = EffectiveId>,
@@ -766,6 +774,7 @@ impl<P: Ord> PopulationEntry<P> {
     /// The supplied population identity moves without a copy or adoption fee.
     /// # Errors
     /// Original funding failure or the unchanged population-entry refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn try_new_with_funding<E>(
         population: P,
         covered_types: impl IntoIterator<Item = EffectiveId>,
@@ -777,6 +786,7 @@ impl<P: Ord> PopulationEntry<P> {
         policy.finish(Self::admit(population, covered_types, complete, &policy))
     }
 
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn admit<R: Policy<()>>(
         population: P,
         covered_types: impl IntoIterator<Item = EffectiveId>,
@@ -814,6 +824,7 @@ impl<P: Ord> PopulationEntry<P> {
     /// The supplied callback funds and preserves that actual key's copy.
     /// # Errors
     /// Original caller, capacity or native allocation failure.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn try_clone_with_funding<E>(
         &self,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
@@ -823,6 +834,7 @@ impl<P: Ord> PopulationEntry<P> {
             .map_err(FundingFailure::into_value)
     }
 
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn copy_native<E>(
         &self,
         funding: &NativeFunding<'_, E>,
@@ -956,12 +968,14 @@ pub trait TypeEnvironmentOwner: core::fmt::Debug + Send + Sync {
 }
 
 impl TypeEnvironmentOwner for TypeEnvironment {
+    #[implements("FR-138-AC-5")]
     fn type_environment(&self) -> &TypeEnvironment {
         self
     }
 }
 
 impl CatalogTypes<'_> {
+    #[implements("FR-138-AC-5")]
     fn get(&self) -> &TypeEnvironment {
         match self {
             Self::Borrowed(types) => types,
@@ -1032,6 +1046,7 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
         Self::with_reservation(types, enumerator, row_limit, &GlobalReservations)
     }
 
+    #[implements("FR-138-AC-5")]
     fn with_reservation<E: PopulationEnumerator<P>, R: ReservationPolicy>(
         types: &'t TypeEnvironment,
         enumerator: &mut E,
@@ -1051,6 +1066,7 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
     /// is distinct from its original partial enumeration outcome.
     /// # Errors
     /// Original funding failure or the unchanged manifest refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn from_enumerator_with_funding<N: PopulationEnumerator<P>, E>(
         types: &'t TypeEnvironment,
         enumerator: &mut N,
@@ -1067,6 +1083,7 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
         ))
     }
 
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn admit<N: PopulationEnumerator<P>, R: Policy<P>>(
         types: CatalogTypes<'t>,
         enumerator: &mut N,
@@ -1162,6 +1179,7 @@ impl<P: Ord + Clone> ClosedPopulationManifest<'static, P> {
     /// descriptor graph. Moving the Arc does not acquire another reference.
     /// # Errors
     /// Original funding failure or the unchanged manifest refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn from_shared_enumerator_with_funding<N: PopulationEnumerator<P>, E>(
         types: alloc::sync::Arc<TypeEnvironment>,
         enumerator: &mut N,
@@ -1177,6 +1195,7 @@ impl<P: Ord + Clone> ClosedPopulationManifest<'static, P> {
     /// Consumer preparation must supply that genuine original native owner.
     /// # Errors
     /// Original funding failure or the unchanged manifest refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn from_retained_enumerator_with_funding<N: PopulationEnumerator<P>, E>(
         owner: alloc::sync::Arc<dyn TypeEnvironmentOwner>,
         enumerator: &mut N,
@@ -1201,6 +1220,7 @@ fn manifest_storage<P>(failure: StorageFailure) -> ManifestFailure<P> {
     }
 }
 
+#[implements("FR-138-AC-5", "FR-138-AC-6")]
 fn build_coverage<P: Ord, R: Policy<P>>(
     types: &TypeEnvironment,
     rows: &[PopulationEntry<P>],
@@ -1261,6 +1281,7 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
 
 impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
     #[implements("FR-119-AC-25")]
+    #[implements("FR-138-AC-5")]
     fn from_rows(
         types: &'t TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,
@@ -1272,6 +1293,7 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
         )
     }
 
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn from_rows_with_types<R: Policy<P>>(
         types: CatalogTypes<'t>,
         rows: Vec<PopulationEntry<P>>,
@@ -1346,12 +1368,14 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
 
     /// The exact environment used to validate and index this catalog.
     #[implements("FR-119-AC-26")]
+    #[implements("FR-138-AC-5")]
     pub fn types(&self) -> &TypeEnvironment {
         self.types.get()
     }
 
     /// Admit state-specific complete population identities in caller order.
     #[implements("FR-119-AC-25")]
+    #[implements("FR-138-AC-5")]
     pub fn state_view(
         &self,
         complete_populations: impl IntoIterator<Item = P>,
@@ -1363,6 +1387,7 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
     /// The immutable catalog and its actual validation root remain borrowed.
     /// # Errors
     /// Original funding failure or the unchanged completeness refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn state_view_with_funding<E>(
         &self,
         complete_populations: impl IntoIterator<Item = P>,
@@ -1376,6 +1401,7 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
         policy.finish(self.state_view_native(complete_populations, &policy))
     }
 
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn state_view_native<R: Policy<P>>(
         &self,
         complete_populations: impl IntoIterator<Item = P>,
@@ -1436,6 +1462,7 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
 
 impl<P: Ord + Clone> PopulationCatalog<'static, P> {
     #[implements("FR-119-AC-26")]
+    #[implements("FR-138-AC-5")]
     fn from_rows_owned(
         types: TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,
@@ -1451,6 +1478,7 @@ impl<P: Ord + Clone> PopulationCatalog<'static, P> {
 impl<P: Ord + Clone> PopulationStateView<'_, '_, P> {
     /// Whether complete catalog rows cover `actual` under this state's choices.
     #[implements("FR-119-AC-25")]
+    #[implements("FR-138-AC-5")]
     pub fn closed_coverage(&self, types: &TypeEnvironment, actual: &EffectiveId) -> bool {
         if !ptr::eq(self.catalog.types(), types) {
             return false;
@@ -1493,6 +1521,7 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
     /// No cloned row or partially copied output is published after refusal.
     /// # Errors
     /// Original caller, capacity or native allocation failure.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn copy_rows_with_funding<F>(
         &self,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), F>,
@@ -1559,6 +1588,7 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
 
     /// Consume a normally exhausted outcome into a reusable population catalog.
     #[implements("FR-119-AC-25")]
+    #[implements("FR-138-AC-5")]
     pub fn into_catalog(self) -> Result<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>> {
         match self.state {
             OutcomeState::Closed(closed) => match closed.types {
@@ -1579,6 +1609,7 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
     /// static when the original manifest retained a static root.
     /// # Errors
     /// Original funding failure or the unchanged manifest refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
     pub fn into_catalog_with_funding<F>(
         self,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), F>,
@@ -1597,6 +1628,7 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
 
     /// Consume a normally exhausted outcome into a catalog that owns its validation environment.
     #[implements("FR-119-AC-26")]
+    #[implements("FR-138-AC-5")]
     pub fn into_owned_catalog(
         self,
     ) -> Result<Option<PopulationCatalog<'static, P>>, ManifestFailure<P>> {
@@ -1609,6 +1641,7 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
         }
     }
 
+    #[implements("FR-138-AC-5")]
     pub(crate) fn closed_coverage(&self, types: &TypeEnvironment, actual: &EffectiveId) -> bool {
         let OutcomeState::Closed(closed) = &self.state else {
             return false;
@@ -1626,6 +1659,7 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
 }
 
 impl<'t, P: Ord + Clone + PartialEq> PartialEq for ClosedPopulationManifest<'t, P> {
+    #[implements("FR-138-AC-5")]
     fn eq(&self, other: &Self) -> bool {
         ptr::eq(self.types.get(), other.types.get())
             && self.source_rows == other.source_rows
@@ -1634,6 +1668,7 @@ impl<'t, P: Ord + Clone + PartialEq> PartialEq for ClosedPopulationManifest<'t, 
 }
 impl<'t, P: Ord + Clone + Eq> Eq for ClosedPopulationManifest<'t, P> {}
 impl<'t, P: Ord + Clone + PartialEq, E: PartialEq> PartialEq for PartialPopulationRows<'t, P, E> {
+    #[implements("FR-138-AC-5")]
     fn eq(&self, other: &Self) -> bool {
         ptr::eq(self.types.get(), other.types.get())
             && self.source_rows == other.source_rows

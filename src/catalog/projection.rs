@@ -6,6 +6,7 @@ use core::fmt::{self, Write};
 use filament_exact::{
     Integer, IntegerDecimalError, ReservationDenied, ValueFundingError, ValueFundingRequest,
 };
+use ix_trace_rs::implements;
 
 use super::{CatalogCoded, UndefinedCoded, UndefinedReason};
 use crate::declaration::{OrderedIndex, StorageFailure, StorageRequest, StorageUnit};
@@ -29,6 +30,7 @@ pub enum ProjectionFailure {
     Funding(ValueFundingError<ReservationDenied>),
 }
 impl From<FundingFailure<ReservationDenied>> for ProjectionFailure {
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     fn from(failure: FundingFailure<ReservationDenied>) -> Self {
         Self::Funding(failure.into_value())
     }
@@ -41,26 +43,31 @@ pub struct ProjectedFields {
     entries: OrderedIndex<&'static str, String>,
 }
 impl fmt::Debug for ProjectedFields {
+    #[implements("FR-138-AC-3")]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.entries.debug_as_map().fmt(formatter)
     }
 }
 impl ProjectedFields {
     /// Borrow all materialized fields without allocating or copying payloads.
+    #[implements("FR-138-AC-3")]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&'static str, &str)> + '_ {
         self.entries
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
     }
     /// Borrow one materialized value. Later reads have their own caller policy.
+    #[implements("FR-138-AC-3")]
     pub fn get(&self, name: &'static str) -> Option<&str> {
         self.entries.get(&name).map(String::as_str)
     }
     /// Number of actual materialized fields.
+    #[implements("FR-138-AC-3")]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
     /// Whether no field was materialized.
+    #[implements("FR-138-AC-3")]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -87,6 +94,7 @@ impl FieldFormatter<'_> {
     /// value, as the ordinary map does, without rebilling an initialized slot.
     /// # Errors
     /// The first native/caller failure, before any later write or allocation.
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     pub fn field(
         &mut self,
         name: &'static str,
@@ -124,6 +132,7 @@ impl FieldFormatter<'_> {
     /// Materialize one borrowed text field through the native formatter.
     /// # Errors
     /// The first original native/caller stop.
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     pub fn text(&mut self, name: &'static str, value: &str) -> Result<(), ProjectionFailure> {
         self.field(name, &mut |out| out.text(value))
     }
@@ -138,6 +147,7 @@ pub struct NativeFormatter<'a> {
     stop: &'a mut Option<ProjectionFailure>,
 }
 impl NativeFormatter<'_> {
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     fn admitted<T>(
         &mut self,
         result: Result<T, FundingFailure<ReservationDenied>>,
@@ -151,6 +161,7 @@ impl NativeFormatter<'_> {
             failure
         })
     }
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     fn append(&mut self, text: &str) -> Result<(), FundingFailure<ReservationDenied>> {
         let needed = self
             .text
@@ -182,6 +193,7 @@ impl NativeFormatter<'_> {
     /// Append the exact borrowed UTF-8 text after its original native grants.
     /// # Errors
     /// Original first stop; an already failed formatter performs no action.
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     pub fn text(&mut self, text: &str) -> Result<(), ProjectionFailure> {
         if let Some(stop) = self.stop.as_ref() {
             return Err(stop.clone());
@@ -193,6 +205,7 @@ impl NativeFormatter<'_> {
     /// No semantic Meter or replacement integer evaluator is introduced.
     /// # Errors
     /// Original caller or native decimal allocation/capacity failure.
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     pub fn integer(&mut self, value: &Integer) -> Result<(), ProjectionFailure> {
         if let Some(stop) = self.stop.as_ref() {
             return Err(stop.clone());
@@ -223,6 +236,7 @@ impl NativeFormatter<'_> {
     /// at most39 digits and no hidden scalar heap or unbounded native loop.
     /// # Errors
     /// Original first funding/storage stop.
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     pub fn unsigned(&mut self, value: u128) -> Result<(), ProjectionFailure> {
         if let Some(stop) = self.stop.as_ref() {
             return Err(stop.clone());
@@ -232,6 +246,7 @@ impl NativeFormatter<'_> {
         let result = write!(self, "{value}");
         self.formatted(result)
     }
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     fn formatted(&self, result: fmt::Result) -> Result<(), ProjectionFailure> {
         match self.stop.as_ref() {
             Some(stop) => Err(stop.clone()),
@@ -246,6 +261,7 @@ impl NativeFormatter<'_> {
     /// each input-byte visit has prior admission, including invalid prefixes.
     /// # Errors
     /// Original first native/caller stop.
+    #[implements("FR-126-AC-6", "FR-138-AC-3", "FR-138-AC-4")]
     pub fn identity(&mut self, identity: &[u8]) -> Result<(), ProjectionFailure> {
         if let Some(stop) = self.stop.as_ref() {
             return Err(stop.clone());
@@ -279,6 +295,7 @@ impl NativeFormatter<'_> {
         }
         Ok(())
     }
+    #[implements("FR-126-AC-6", "FR-138-AC-3", "FR-138-AC-4")]
     fn identity_scalar(
         &mut self,
         bytes: &[u8],
@@ -300,6 +317,7 @@ impl NativeFormatter<'_> {
         }
         Ok(None)
     }
+    #[implements("FR-126-AC-6", "FR-138-AC-3", "FR-138-AC-4")]
     fn valid_identity(&mut self, bytes: &[u8]) -> Result<bool, ProjectionFailure> {
         let mut at = 0;
         while at < bytes.len() {
@@ -312,11 +330,13 @@ impl NativeFormatter<'_> {
     }
 }
 impl Write for NativeFormatter<'_> {
+    #[implements("FR-138-AC-3", "FR-138-AC-4")]
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.text(text).map_err(|_| fmt::Error)
     }
 }
 
+#[implements("FR-138-AC-3", "FR-138-AC-4")]
 fn run<E, T>(
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
     operation: impl FnOnce(&mut FieldFormatter<'_>) -> Result<T, ProjectionFailure>,
@@ -368,6 +388,7 @@ fn run<E, T>(
 /// Project an opaque native refusal without invoking an unadmitted legacy map.
 /// # Errors
 /// Original caller/native storage error, or typed missing native capability.
+#[implements("FR-138-AC-3", "FR-138-AC-4")]
 pub fn catalog_fields_with_funding<E>(
     cause: &dyn CatalogCoded,
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
@@ -379,6 +400,7 @@ pub fn catalog_fields_with_funding<E>(
 /// Project the original opaque undefined reason and its native fields.
 /// # Errors
 /// Original caller/native storage error, or typed missing native capability.
+#[implements("FR-138-AC-3", "FR-138-AC-4")]
 pub fn undefined_record_with_funding<E>(
     cause: &dyn UndefinedCoded,
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
@@ -391,6 +413,7 @@ pub fn undefined_record_with_funding<E>(
 /// prefix/reason spelling, under the same original caller prefix.
 /// # Errors
 /// Original caller/native storage error, or typed missing native capability.
+#[implements("FR-138-AC-3", "FR-138-AC-4")]
 pub fn undefined_catalog_code_with_funding<E>(
     cause: &dyn UndefinedCoded,
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
@@ -437,6 +460,7 @@ pub fn undefined_catalog_code_with_funding<E>(
         }
     }
 }
+#[implements("FR-138-AC-3", "FR-138-AC-4")]
 fn code_into(
     output: &mut NativeFormatter<'_>,
     prefix: Option<&str>,
@@ -449,12 +473,15 @@ fn code_into(
     output.text(reason.as_str())
 }
 
+#[implements("FR-138-AC-3")]
 pub(super) fn legacy_identity(identity: &[u8]) -> String {
     legacy_text(|output| output.identity(identity))
 }
+#[implements("FR-138-AC-3")]
 pub(super) fn legacy_code(prefix: Option<&str>, reason: UndefinedReason) -> String {
     legacy_text(|output| code_into(output, prefix, reason))
 }
+#[implements("FR-138-AC-3")]
 fn legacy_text(
     write: impl FnOnce(&mut NativeFormatter<'_>) -> Result<(), ProjectionFailure>,
 ) -> String {

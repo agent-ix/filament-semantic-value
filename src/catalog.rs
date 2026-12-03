@@ -13,6 +13,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::hash::Hash;
+use ix_trace_rs::implements;
 
 /// The catalog code prefix of the `StateModel` family (ADR-012 §5.1 S1): the
 /// string `FamilyKind::StateModel.catalog_code_prefix()` returns, and the
@@ -25,6 +26,7 @@ pub const STATE_MODEL_CATALOG_PREFIX: &str = "state-model";
 /// `identity bytes 0x<lowercase hex> (not UTF-8)`: two distinct malformed
 /// identities never render alike, and a malformed identity never renders as
 /// a lossy decoding that could equal a real member's.
+#[implements("FR-126-AC-6", "FR-138-AC-3")]
 pub fn render_identity(identity: &[u8]) -> String {
     projection::legacy_identity(identity)
 }
@@ -333,6 +335,7 @@ pub trait CatalogCoded: core::fmt::Debug + Send + Sync + 'static {
     /// allocating method or inventing successful missing/empty fields.
     /// # Errors
     /// Original native/caller stop, or typed absent controlled capability.
+    #[implements("FR-138-AC-3")]
     fn project_catalog_fields(
         &self,
         _output: &mut projection::FieldFormatter<'_>,
@@ -355,6 +358,7 @@ pub trait UndefinedCoded: core::fmt::Debug + Send + Sync + 'static {
     /// input-dependent formatting belongs in this controlled projection.
     /// # Errors
     /// Original native/caller stop, or typed absent controlled capability.
+    #[implements("FR-138-AC-3")]
     fn project_undefined_record(
         &self,
         _output: &mut projection::FieldFormatter<'_>,
@@ -368,6 +372,7 @@ pub trait UndefinedCoded: core::fmt::Debug + Send + Sync + 'static {
     }
 
     /// Render ownership and the unchanged catalog reason together.
+    #[implements("FR-138-AC-3")]
     fn catalog_code(&self) -> String {
         let record = self.undefined_record();
         projection::legacy_code(self.catalog_prefix(), record.reason)

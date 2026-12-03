@@ -513,6 +513,7 @@ impl<'a> UnitScope<'a> {
     /// # Errors
     /// Returns the first original caller error, capacity overflow or native
     /// allocator refusal. Borrowed rows and the package table remain unchanged.
+    #[implements("FR-138-AC-1", "FR-138-AC-2")]
     pub fn seed_with_funding<'u, E>(
         mut self,
         units: impl IntoIterator<Item = &'u IdentifiedUnit>,
