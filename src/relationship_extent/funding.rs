@@ -112,9 +112,11 @@ impl<R: ReservationPolicy> ReservationPolicy for Legacy<'_, R> {
 }
 impl<K: Ord, R: ReservationPolicy> Policy<K> for Legacy<'_, R> {}
 
+type KeyComparison<'a, K, E> = &'a mut dyn FnMut(&K, &K) -> Result<Ordering, E>;
+
 pub(super) struct Controlled<'a, K, E> {
     funding: NativeFunding<'a, E>,
-    compare: RefCell<&'a mut dyn FnMut(&K, &K) -> Result<Ordering, E>>,
+    compare: RefCell<KeyComparison<'a, K, E>>,
     failure: RefCell<Option<FundingFailure<E>>>,
 }
 impl<'a, K, E> Controlled<'a, K, E> {

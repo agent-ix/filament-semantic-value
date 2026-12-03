@@ -16,6 +16,10 @@ mod funding;
 use crate::native_funding::{FundingFailure, NativeFunding};
 use funding::{Controlled, Legacy, Policy};
 
+/// Original native materialization outcome, with caller/storage funding failure
+/// outside the unchanged semantic refusal channel.
+pub type Materialization<T, S, E> = Result<Result<T, S>, filament_exact::ValueFundingError<E>>;
+
 /// The side of a navigation relationship.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EndSide {
@@ -1053,10 +1057,7 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
         row_limit: usize,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
-    ) -> Result<
-        Result<ManifestOutcome<'t, P, N::Error>, ManifestFailure<P>>,
-        filament_exact::ValueFundingError<E>,
-    > {
+    ) -> Materialization<ManifestOutcome<'t, P, N::Error>, ManifestFailure<P>, E> {
         let policy = Controlled::new(before, compare);
         policy.finish(Self::admit(
             CatalogTypes::Borrowed(types),
@@ -1167,10 +1168,7 @@ impl<P: Ord + Clone> ClosedPopulationManifest<'static, P> {
         row_limit: usize,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
-    ) -> Result<
-        Result<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>>,
-        filament_exact::ValueFundingError<E>,
-    > {
+    ) -> Materialization<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>, E> {
         Self::from_retained_enumerator_with_funding(types, enumerator, row_limit, before, compare)
     }
 
@@ -1185,10 +1183,7 @@ impl<P: Ord + Clone> ClosedPopulationManifest<'static, P> {
         row_limit: usize,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
-    ) -> Result<
-        Result<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>>,
-        filament_exact::ValueFundingError<E>,
-    > {
+    ) -> Materialization<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>, E> {
         let policy = Controlled::new(before, compare);
         policy.finish(Self::admit(
             CatalogTypes::Shared(owner),
@@ -1588,10 +1583,7 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
         self,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), F>,
         compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, F>,
-    ) -> Result<
-        Result<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>>,
-        filament_exact::ValueFundingError<F>,
-    > {
+    ) -> Materialization<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>, F> {
         let policy = Controlled::new(before, compare);
         let result = match self.state {
             OutcomeState::Closed(closed) => {
