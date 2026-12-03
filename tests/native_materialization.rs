@@ -1633,7 +1633,8 @@ fn projection_default_undefined_code_preserves_every_stop_and_native_block() {
     let events = budget.borrow().events.clone();
     let record_budget = ledger();
     undefined_record_with_funding(&cause, &mut |e| record_budget.borrow_mut().event(e))
-        .unwrap().unwrap();
+        .unwrap()
+        .unwrap();
     let prefix_dispatch = record_budget.borrow().events.len();
     for denied in 0..events.len() {
         let budget = ledger();
@@ -1646,8 +1647,11 @@ fn projection_default_undefined_code_preserves_every_stop_and_native_block() {
         let result =
             undefined_catalog_code_with_funding(&cause, &mut |e| budget.borrow_mut().event(e));
         assert_eq!(fsv_failing_allocator::disarm(), None);
-        assert_eq!(cause.prefix_calls.load(Ordering::Relaxed), usize::from(denied > prefix_dispatch),
-            "native prefix accessor stops before a declined dispatch");
+        assert_eq!(
+            cause.prefix_calls.load(Ordering::Relaxed),
+            usize::from(denied > prefix_dispatch),
+            "native prefix accessor stops before a declined dispatch"
+        );
         assert_eq!(
             result,
             Err(ValueFundingError::Policy(Stop {
