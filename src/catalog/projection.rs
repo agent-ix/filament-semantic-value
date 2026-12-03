@@ -413,7 +413,11 @@ pub fn undefined_catalog_code_with_funding<E>(
             text: String::new(),
             stop: &mut stop,
         };
-        let result = code_into(&mut output, cause.catalog_prefix(), reason);
+        let result = (|| {
+            let work = output.funding.work(1);
+            output.admitted(work)?;
+            code_into(&mut output, cause.catalog_prefix(), reason)
+        })();
         result.map(|()| output.text)
     };
     if let Some(error) = original {
