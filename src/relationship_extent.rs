@@ -1566,11 +1566,14 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
     #[implements("FR-119-AC-25")]
     pub fn into_catalog(self) -> Result<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>> {
         match self.state {
-            OutcomeState::Closed(closed) => PopulationCatalog::from_rows_with_types(
-                closed.types,
-                closed.rows,
-                &Legacy(&GlobalReservations),
-            )
+            OutcomeState::Closed(closed) => match closed.types {
+                CatalogTypes::Borrowed(types) => PopulationCatalog::from_rows(types, closed.rows),
+                types => PopulationCatalog::from_rows_with_types(
+                    types,
+                    closed.rows,
+                    &Legacy(&GlobalReservations),
+                ),
+            }
             .map(Some),
             OutcomeState::Partial(_) => Ok(None),
         }
