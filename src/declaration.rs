@@ -2403,7 +2403,8 @@ impl From<StorageFailure> for EnvironmentFailure {
 }
 
 #[implements("FR-106-AC-16", "FR-106-AC-17")]
-pub(crate) fn reserve_elements<T, R: ReservationPolicy>(
+#[implements("FR-138-AC-6")]
+pub(crate) fn reserve_elements<T, R: ReservationPolicy + ?Sized>(
     values: &mut Vec<T>,
     additional: usize,
     policy: &R,
@@ -2952,7 +2953,8 @@ fn binary_search_with_work<Error>(
 // comparison owner can decline inside a variable-sized key before returning
 // its ordering, without a second lookup or an owned key wrapper.
 #[implements("FR-106-AC-17")]
-fn ordered_position<E>(
+#[implements("FR-138-AC-6")]
+pub(crate) fn ordered_position<E>(
     len: usize,
     mut compare: impl FnMut(usize) -> Result<core::cmp::Ordering, E>,
 ) -> Result<Result<usize, usize>, E> {

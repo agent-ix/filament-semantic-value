@@ -12,6 +12,14 @@ use crate::declaration::{
     StorageRequest, StorageUnit, TypeEnvironment,
 };
 
+mod funding;
+use crate::native_funding::{FundingFailure, NativeFunding};
+use funding::{Controlled, Legacy, Policy};
+
+/// Original native materialization outcome, with caller/storage funding failure
+/// outside the unchanged semantic refusal channel.
+pub type Materialization<T, S, E> = Result<Result<T, S>, filament_exact::ValueFundingError<E>>;
+
 /// The side of a navigation relationship.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EndSide {
@@ -84,32 +92,71 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
         Self::with_reservation(types, declarations, &GlobalReservations)
     }
 
+    #[implements("FR-138-AC-5")]
     fn with_reservation<R: ReservationPolicy>(
         types: &TypeEnvironment,
         declarations: impl IntoIterator<Item = NavigationRelationship<K>>,
         reservation: &R,
     ) -> Result<Self, TableRefusal<K>> {
+        Self::admit(types, declarations, &Legacy(reservation))
+    }
+
+    /// Admit this table through the original mechanical policy and key owner.
+    /// `compare` must preserve the native key order and fund its actual key work.
+    /// # Errors
+    /// Original caller/native funding failure, or the unchanged table refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn new_with_funding<E>(
+        types: &TypeEnvironment,
+        declarations: impl IntoIterator<Item = NavigationRelationship<K>>,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+        compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Result<Self, TableRefusal<K>>, filament_exact::ValueFundingError<E>> {
+        let policy = Controlled::new(before, compare);
+        policy.finish(Self::admit(types, declarations, &policy))
+    }
+
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn admit<R: Policy<K>>(
+        types: &TypeEnvironment,
+        declarations: impl IntoIterator<Item = NavigationRelationship<K>>,
+        reservation: &R,
+    ) -> Result<Self, TableRefusal<K>> {
         let mut entries = OrderedIndex::default();
-        for declaration in declarations {
+        let mut declarations = reservation.begin(declarations).map_err(table_storage)?;
+        while let Some(declaration) = reservation.next(&mut declarations).map_err(table_storage)? {
             let NavigationRelationship {
                 key,
                 source,
                 target,
             } = declaration;
-            if entries.contains_key(&key) {
+            if reservation
+                .get(&entries, &key)
+                .map_err(table_storage)?
+                .is_some()
+            {
                 return Err(TableRefusal::DuplicateRelationshipKey(key));
             }
-            for (side, end) in [(EndSide::Source, &source), (EndSide::Target, &target)] {
-                if types.object_type(end.object_type.clone()).is_none() {
+            let mut ends = reservation
+                .begin([(EndSide::Source, &source), (EndSide::Target, &target)])
+                .map_err(table_storage)?;
+            while let Some((side, end)) = reservation.next(&mut ends).map_err(table_storage)? {
+                if !reservation
+                    .known(types, &end.object_type)
+                    .map_err(table_storage)?
+                {
                     return Err(TableRefusal::UnknownEndType {
                         relationship: key,
                         side,
-                        object_type: end.object_type.clone(),
+                        object_type: reservation
+                            .copy_effective(&end.object_type)
+                            .map_err(table_storage)?,
                     });
                 }
             }
-            entries
-                .try_insert(key, (source, target), reservation)
+            drop(ends);
+            reservation
+                .insert(&mut entries, key, (source, target))
                 .map_err(table_storage)?;
         }
         Ok(Self { entries })
@@ -118,6 +165,26 @@ impl<K: Ord + Clone> NavigationRelationshipTable<K> {
     /// The source and target declarations for `key`.
     pub fn ends(&self, key: &K) -> Option<(RelationshipEnd, RelationshipEnd)> {
         self.entries.get(key).cloned()
+    }
+
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn ends_with<R: Policy<K>>(
+        &self,
+        key: &K,
+        policy: &R,
+    ) -> Result<Option<(RelationshipEnd, RelationshipEnd)>, StorageFailure> {
+        let Some((source, target)) = policy.get(&self.entries, key)? else {
+            return Ok(None);
+        };
+        let copy = |end: &RelationshipEnd| -> Result<RelationshipEnd, StorageFailure> {
+            Ok(RelationshipEnd {
+                object_type: policy.copy_effective(&end.object_type)?,
+                unique: end.unique,
+                ordered: end.ordered,
+                multi_valued: end.multi_valued,
+            })
+        };
+        Ok(Some((copy(source)?, copy(target)?)))
     }
 }
 
@@ -293,73 +360,147 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
         Self::with_reservation(types, table, extents, &GlobalReservations)
     }
 
+    #[implements("FR-138-AC-5")]
     fn with_reservation<R: ReservationPolicy>(
         types: &TypeEnvironment,
         table: &NavigationRelationshipTable<K>,
         extents: impl IntoIterator<Item = RelationshipExtent<K>>,
         reservation: &R,
     ) -> Result<Self, ExtentRefusal<K>> {
+        Self::admit(types, table, extents, &Legacy(reservation))
+    }
+
+    /// Materialize the original extent store through caller-controlled native actions.
+    /// `compare` retains the original relationship-key order and actual key funding.
+    /// # Errors
+    /// Original funding denial remains distinct from the ordered extent refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn new_with_funding<E>(
+        types: &TypeEnvironment,
+        table: &NavigationRelationshipTable<K>,
+        extents: impl IntoIterator<Item = RelationshipExtent<K>>,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+        compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<Result<Self, ExtentRefusal<K>>, filament_exact::ValueFundingError<E>> {
+        let policy = Controlled::new(before, compare);
+        policy.finish(Self::admit(types, table, extents, &policy))
+    }
+
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn admit<R: Policy<K>>(
+        types: &TypeEnvironment,
+        table: &NavigationRelationshipTable<K>,
+        extents: impl IntoIterator<Item = RelationshipExtent<K>>,
+        reservation: &R,
+    ) -> Result<Self, ExtentRefusal<K>> {
         let mut admitted = OrderedIndex::default();
-        for (extent_index, extent) in extents.into_iter().enumerate() {
+        let mut extents = reservation
+            .begin(extents)
+            .map_err(extent_storage)?
+            .enumerate();
+        while let Some((extent_index, extent)) =
+            reservation.next(&mut extents).map_err(extent_storage)?
+        {
             let RelationshipExtent {
                 relationship,
                 complete,
                 instances,
             } = extent;
-            let Some((source_end, target_end)) = table.ends(&relationship) else {
+            let Some((source_end, target_end)) = table
+                .ends_with(&relationship, reservation)
+                .map_err(extent_storage)?
+            else {
                 return Err(ExtentRefusal::NotNavigationRelationship {
                     relationship,
                     extent_index,
                 });
             };
-            if admitted.contains_key(&relationship) {
+            if reservation
+                .get(&admitted, &relationship)
+                .map_err(extent_storage)?
+                .is_some()
+            {
                 return Err(ExtentRefusal::DuplicateExtent {
                     relationship,
                     extent_index,
                 });
             }
-            for (instance_index, instance) in instances.iter().enumerate() {
-                for (side, actual, declared) in [
-                    (
-                        EndSide::Source,
-                        instance.source.object_type(),
-                        source_end.object_type.clone(),
-                    ),
-                    (
-                        EndSide::Target,
-                        instance.target.object_type(),
-                        target_end.object_type.clone(),
-                    ),
-                ] {
-                    if types.object_type(actual.clone()).is_none()
-                        || !types.conforms(actual.clone(), declared.clone())
+            let mut original = reservation
+                .begin(instances.iter())
+                .map_err(extent_storage)?
+                .enumerate();
+            while let Some((instance_index, instance)) =
+                reservation.next(&mut original).map_err(extent_storage)?
+            {
+                let mut ends = reservation
+                    .begin([
+                        (
+                            EndSide::Source,
+                            instance.source.object_type(),
+                            &source_end.object_type,
+                        ),
+                        (
+                            EndSide::Target,
+                            instance.target.object_type(),
+                            &target_end.object_type,
+                        ),
+                    ])
+                    .map_err(extent_storage)?;
+                while let Some((side, actual, declared)) =
+                    reservation.next(&mut ends).map_err(extent_storage)?
+                {
+                    if !reservation.known(types, actual).map_err(extent_storage)?
+                        || !reservation
+                            .conforms(types, actual, declared)
+                            .map_err(extent_storage)?
                     {
                         return Err(ExtentRefusal::EndTypeMismatch {
                             relationship,
                             extent_index,
                             instance_index,
                             side,
-                            actual_type: actual.clone(),
-                            declared_type: declared,
+                            actual_type: reservation
+                                .copy_effective(actual)
+                                .map_err(extent_storage)?,
+                            declared_type: reservation
+                                .copy_effective(declared)
+                                .map_err(extent_storage)?,
                         });
                     }
                 }
-                if (source_end.unique || target_end.unique)
-                    && instances.iter().take(instance_index).any(|prior| {
-                        prior.source == instance.source && prior.target == instance.target
-                    })
-                {
-                    return Err(ExtentRefusal::DuplicateTriple {
-                        relationship,
-                        extent_index,
-                        instance_index,
-                    });
+                if source_end.unique || target_end.unique {
+                    let mut earlier = reservation
+                        .begin(instances[..instance_index].iter())
+                        .map_err(extent_storage)?;
+                    while let Some(prior) =
+                        reservation.next(&mut earlier).map_err(extent_storage)?
+                    {
+                        if reservation
+                            .references(&prior.source, &instance.source)
+                            .map_err(extent_storage)?
+                            .is_eq()
+                            && reservation
+                                .references(&prior.target, &instance.target)
+                                .map_err(extent_storage)?
+                                .is_eq()
+                        {
+                            return Err(ExtentRefusal::DuplicateTriple {
+                                relationship,
+                                extent_index,
+                                instance_index,
+                            });
+                        }
+                    }
                 }
-
-                for (side, end, position) in [
-                    (EndSide::Source, &source_end, instance.positions.source),
-                    (EndSide::Target, &target_end, instance.positions.target),
-                ] {
+                let mut ends = reservation
+                    .begin([
+                        (EndSide::Source, &source_end, instance.positions.source),
+                        (EndSide::Target, &target_end, instance.positions.target),
+                    ])
+                    .map_err(extent_storage)?;
+                while let Some((side, end, position)) =
+                    reservation.next(&mut ends).map_err(extent_storage)?
+                {
                     if end.ordered && end.multi_valued {
                         let Some(position) = position else {
                             return Err(ExtentRefusal::MissingPosition {
@@ -369,27 +510,38 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
                                 side,
                             });
                         };
-                        let earlier_instance_index = instances
-                            .iter()
-                            .take(instance_index)
-                            .position(|prior| match side {
+                        let mut earlier = reservation
+                            .begin(instances[..instance_index].iter())
+                            .map_err(extent_storage)?
+                            .enumerate();
+                        while let Some((earlier_instance_index, prior)) =
+                            reservation.next(&mut earlier).map_err(extent_storage)?
+                        {
+                            let repeated = match side {
                                 EndSide::Source => {
-                                    prior.target == instance.target
+                                    reservation
+                                        .references(&prior.target, &instance.target)
+                                        .map_err(extent_storage)?
+                                        .is_eq()
                                         && prior.positions.source == Some(position)
                                 }
                                 EndSide::Target => {
-                                    prior.source == instance.source
+                                    reservation
+                                        .references(&prior.source, &instance.source)
+                                        .map_err(extent_storage)?
+                                        .is_eq()
                                         && prior.positions.target == Some(position)
                                 }
-                            });
-                        if let Some(earlier_instance_index) = earlier_instance_index {
-                            return Err(ExtentRefusal::DuplicatePosition {
-                                relationship,
-                                extent_index,
-                                instance_index,
-                                side,
-                                earlier_instance_index,
-                            });
+                            };
+                            if repeated {
+                                return Err(ExtentRefusal::DuplicatePosition {
+                                    relationship,
+                                    extent_index,
+                                    instance_index,
+                                    side,
+                                    earlier_instance_index,
+                                });
+                            }
                         }
                     } else if position.is_some() {
                         return Err(ExtentRefusal::UnexpectedPosition {
@@ -403,46 +555,99 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
             }
             let mut links = Vec::new();
             reserve_elements(&mut links, instances.len(), reservation).map_err(extent_storage)?;
-            links.extend(instances.into_iter().map(|instance| StoredLink {
-                source: instance.source,
-                target: instance.target,
-                positions: instance.positions,
-            }));
-            links.sort_unstable_by(|a, b| (&a.source, &a.target).cmp(&(&b.source, &b.target)));
+            let mut original = reservation.begin(instances).map_err(extent_storage)?;
+            while let Some(instance) = reservation.next(&mut original).map_err(extent_storage)? {
+                reservation
+                    .push(
+                        &mut links,
+                        StoredLink {
+                            source: instance.source,
+                            target: instance.target,
+                            positions: instance.positions,
+                        },
+                    )
+                    .map_err(extent_storage)?;
+            }
+            funding::sort(
+                &mut links,
+                &mut |units| reservation.work(units),
+                &mut |left, right| {
+                    let order = reservation.references(&left.source, &right.source)?;
+                    if order.is_eq() {
+                        reservation.references(&left.target, &right.target)
+                    } else {
+                        Ok(order)
+                    }
+                },
+            )
+            .map_err(extent_storage)?;
             let mut targets = Vec::new();
             reserve_elements(&mut targets, links.len(), reservation).map_err(extent_storage)?;
-            targets.extend(0..links.len());
-            targets.sort_unstable_by(|&a, &b| {
-                let left = &links[a];
-                let right = &links[b];
-                if target_end.ordered && target_end.multi_valued {
-                    (&left.source, left.positions.target, a).cmp(&(
-                        &right.source,
-                        right.positions.target,
-                        b,
-                    ))
-                } else {
-                    (&left.source, &left.target, a).cmp(&(&right.source, &right.target, b))
-                }
-            });
+            let mut source = reservation.begin(0..links.len()).map_err(extent_storage)?;
+            while let Some(index) = reservation.next(&mut source).map_err(extent_storage)? {
+                reservation
+                    .push(&mut targets, index)
+                    .map_err(extent_storage)?;
+            }
+            funding::sort(
+                &mut targets,
+                &mut |units| reservation.work(units),
+                &mut |&a, &b| {
+                    let left = &links[a];
+                    let right = &links[b];
+                    let order = reservation.references(&left.source, &right.source)?;
+                    if !order.is_eq() {
+                        return Ok(order);
+                    }
+                    let order = if target_end.ordered && target_end.multi_valued {
+                        reservation.work(1)?;
+                        left.positions.target.cmp(&right.positions.target)
+                    } else {
+                        reservation.references(&left.target, &right.target)?
+                    };
+                    if !order.is_eq() {
+                        return Ok(order);
+                    }
+                    reservation.work(1)?;
+                    Ok(a.cmp(&b))
+                },
+            )
+            .map_err(extent_storage)?;
             let mut sources = Vec::new();
             reserve_elements(&mut sources, links.len(), reservation).map_err(extent_storage)?;
-            sources.extend(0..links.len());
-            sources.sort_unstable_by(|&a, &b| {
-                let left = &links[a];
-                let right = &links[b];
-                if source_end.ordered && source_end.multi_valued {
-                    (&left.target, left.positions.source, a).cmp(&(
-                        &right.target,
-                        right.positions.source,
-                        b,
-                    ))
-                } else {
-                    (&left.target, &left.source, a).cmp(&(&right.target, &right.source, b))
-                }
-            });
-            admitted
-                .try_insert(
+            let mut source = reservation.begin(0..links.len()).map_err(extent_storage)?;
+            while let Some(index) = reservation.next(&mut source).map_err(extent_storage)? {
+                reservation
+                    .push(&mut sources, index)
+                    .map_err(extent_storage)?;
+            }
+            funding::sort(
+                &mut sources,
+                &mut |units| reservation.work(units),
+                &mut |&a, &b| {
+                    let left = &links[a];
+                    let right = &links[b];
+                    let order = reservation.references(&left.target, &right.target)?;
+                    if !order.is_eq() {
+                        return Ok(order);
+                    }
+                    let order = if source_end.ordered && source_end.multi_valued {
+                        reservation.work(1)?;
+                        left.positions.source.cmp(&right.positions.source)
+                    } else {
+                        reservation.references(&left.source, &right.source)?
+                    };
+                    if !order.is_eq() {
+                        return Ok(order);
+                    }
+                    reservation.work(1)?;
+                    Ok(a.cmp(&b))
+                },
+            )
+            .map_err(extent_storage)?;
+            reservation
+                .insert(
+                    &mut admitted,
                     relationship,
                     StoredExtent {
                         complete,
@@ -450,7 +655,6 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
                         targets,
                         sources,
                     },
-                    reservation,
                 )
                 .map_err(extent_storage)?;
         }
@@ -556,19 +760,55 @@ impl<P: Ord> PopulationEntry<P> {
         Self::with_reservation(population, covered_types, complete, &GlobalReservations)
     }
 
+    #[implements("FR-138-AC-5")]
     fn with_reservation<R: ReservationPolicy>(
         population: P,
         covered_types: impl IntoIterator<Item = EffectiveId>,
         complete: bool,
         reservation: &R,
     ) -> Result<Self, PopulationEntryFailure> {
+        Self::admit(population, covered_types, complete, &Legacy(reservation))
+    }
+
+    /// Retain the original population row through actual native admission.
+    /// The supplied population identity moves without a copy or adoption fee.
+    /// # Errors
+    /// Original funding failure or the unchanged population-entry refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn try_new_with_funding<E>(
+        population: P,
+        covered_types: impl IntoIterator<Item = EffectiveId>,
+        complete: bool,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<Result<Self, PopulationEntryFailure>, filament_exact::ValueFundingError<E>> {
+        let mut compare = |_: &(), _: &()| Ok(core::cmp::Ordering::Equal);
+        let policy = Controlled::new(before, &mut compare);
+        policy.finish(Self::admit(population, covered_types, complete, &policy))
+    }
+
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn admit<R: Policy<()>>(
+        population: P,
+        covered_types: impl IntoIterator<Item = EffectiveId>,
+        complete: bool,
+        reservation: &R,
+    ) -> Result<Self, PopulationEntryFailure> {
         let mut covered = Vec::new();
-        for object_type in covered_types {
-            if covered.contains(&object_type) {
-                return Err(PopulationEntryFailure::DuplicateCoveredType(object_type));
+        let mut source = reservation.begin(covered_types).map_err(entry_storage)?;
+        while let Some(object_type) = reservation.next(&mut source).map_err(entry_storage)? {
+            let mut earlier = reservation.begin(covered.iter()).map_err(entry_storage)?;
+            while let Some(prior) = reservation.next(&mut earlier).map_err(entry_storage)? {
+                if reservation
+                    .effective(prior, &object_type)
+                    .map_err(entry_storage)?
+                    .is_eq()
+                {
+                    return Err(PopulationEntryFailure::DuplicateCoveredType(object_type));
+                }
             }
-            reserve_elements(&mut covered, 1, reservation).map_err(entry_storage)?;
-            covered.push(object_type);
+            reservation
+                .push(&mut covered, object_type)
+                .map_err(entry_storage)?;
         }
         if covered.is_empty() {
             return Err(PopulationEntryFailure::EmptyCoveredTypes);
@@ -577,6 +817,44 @@ impl<P: Ord> PopulationEntry<P> {
             population,
             covered_types: covered,
             complete,
+        })
+    }
+
+    /// Copy an admitted row using its original population-key owner.
+    /// The supplied callback funds and preserves that actual key's copy.
+    /// # Errors
+    /// Original caller, capacity or native allocation failure.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn try_clone_with_funding<E>(
+        &self,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+        copy_population: &mut impl FnMut(&P) -> Result<P, E>,
+    ) -> Result<Self, filament_exact::ValueFundingError<E>> {
+        self.copy_native(&NativeFunding::new(before), copy_population)
+            .map_err(FundingFailure::into_value)
+    }
+
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn copy_native<E>(
+        &self,
+        funding: &NativeFunding<'_, E>,
+        copy_population: &mut impl FnMut(&P) -> Result<P, E>,
+    ) -> Result<Self, FundingFailure<E>> {
+        funding.work(1)?;
+        let population = copy_population(&self.population).map_err(FundingFailure::Caller)?;
+        let mut covered_types = funding.vector(self.covered_types.len())?;
+        funding.work(1)?;
+        let mut source = self.covered_types.iter();
+        loop {
+            funding.work(1)?;
+            let Some(value) = source.next() else { break };
+            let value = funding.effective(value)?;
+            funding.push(&mut covered_types, value)?;
+        }
+        Ok(Self {
+            population,
+            covered_types,
+            complete: self.complete,
         })
     }
 
@@ -660,7 +938,7 @@ pub struct ClosedPopulationManifest<'t, P: Ord + Clone> {
     rows: Vec<PopulationEntry<P>>,
     coverage: Vec<(EffectiveId, bool)>,
     source_rows: usize,
-    types: &'t TypeEnvironment,
+    types: CatalogTypes<'t>,
 }
 
 /// Immutable, validated package population declarations shared by state views.
@@ -675,13 +953,34 @@ pub struct PopulationCatalog<'t, P: Ord + Clone> {
 enum CatalogTypes<'t> {
     Borrowed(&'t TypeEnvironment),
     Owned(Box<TypeEnvironment>),
+    Shared(alloc::sync::Arc<dyn TypeEnvironmentOwner>),
+}
+
+/// A genuine retained native owner of an admitted type environment.
+///
+/// The projection must be a stable direct borrow of that owner's original
+/// field, without allocation, traversal, cloning or a replacement environment.
+/// This permits a broader checked/package owner to retain its actual field;
+/// it does not require an Arc alias to an interior TypeEnvironment.
+pub trait TypeEnvironmentOwner: core::fmt::Debug + Send + Sync {
+    /// Borrow the original admitted environment retained by this owner.
+    fn type_environment(&self) -> &TypeEnvironment;
+}
+
+impl TypeEnvironmentOwner for TypeEnvironment {
+    #[implements("FR-138-AC-5")]
+    fn type_environment(&self) -> &TypeEnvironment {
+        self
+    }
 }
 
 impl CatalogTypes<'_> {
+    #[implements("FR-138-AC-5")]
     fn get(&self) -> &TypeEnvironment {
         match self {
             Self::Borrowed(types) => types,
             Self::Owned(types) => types.as_ref(),
+            Self::Shared(types) => types.type_environment(),
         }
     }
 }
@@ -722,7 +1021,7 @@ pub struct PartialPopulationRows<'t, P: Ord + Clone, E> {
     rows: Vec<PopulationEntry<P>>,
     source_rows: usize,
     stop: StopReason<E>,
-    types: &'t TypeEnvironment,
+    types: CatalogTypes<'t>,
 }
 
 /// Closed or partial population enumeration, with no caller controlled state constructor.
@@ -747,18 +1046,57 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
         Self::with_reservation(types, enumerator, row_limit, &GlobalReservations)
     }
 
+    #[implements("FR-138-AC-5")]
     fn with_reservation<E: PopulationEnumerator<P>, R: ReservationPolicy>(
         types: &'t TypeEnvironment,
         enumerator: &mut E,
         row_limit: usize,
         reservation: &R,
     ) -> Result<ManifestOutcome<'t, P, E::Error>, ManifestFailure<P>> {
+        Self::admit(
+            CatalogTypes::Borrowed(types),
+            enumerator,
+            row_limit,
+            &Legacy(reservation),
+        )
+    }
+
+    /// Pull original population rows under the caller's native policy.
+    /// The enumerator owns formation of each returned row; a caller refusal
+    /// is distinct from its original partial enumeration outcome.
+    /// # Errors
+    /// Original funding failure or the unchanged manifest refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn from_enumerator_with_funding<N: PopulationEnumerator<P>, E>(
+        types: &'t TypeEnvironment,
+        enumerator: &mut N,
+        row_limit: usize,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+        compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
+    ) -> Materialization<ManifestOutcome<'t, P, N::Error>, ManifestFailure<P>, E> {
+        let policy = Controlled::new(before, compare);
+        policy.finish(Self::admit(
+            CatalogTypes::Borrowed(types),
+            enumerator,
+            row_limit,
+            &policy,
+        ))
+    }
+
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn admit<N: PopulationEnumerator<P>, R: Policy<P>>(
+        types: CatalogTypes<'t>,
+        enumerator: &mut N,
+        row_limit: usize,
+        reservation: &R,
+    ) -> Result<ManifestOutcome<'t, P, N::Error>, ManifestFailure<P>> {
         let mut rows: Vec<PopulationEntry<P>> = Vec::new();
         let mut source_rows = 0usize;
         loop {
+            reservation.work(1).map_err(manifest_storage)?;
             match enumerator.next_row() {
                 Ok(None) => {
-                    let coverage = build_coverage(types, &rows, reservation)?;
+                    let coverage = build_coverage(types.get(), &rows, reservation)?;
                     return Ok(ManifestOutcome {
                         state: OutcomeState::Closed(Self {
                             rows,
@@ -795,25 +1133,83 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
                             }),
                         });
                     }
-                    let position = match rows
-                        .binary_search_by(|held| held.population.cmp(&row.population))
-                    {
+                    let position = crate::declaration::ordered_position(rows.len(), |index| {
+                        reservation.keys(&rows[index].population, &row.population)
+                    })
+                    .map_err(manifest_storage)?;
+                    let position = match position {
                         Ok(_) => return Err(ManifestFailure::DuplicatePopulation(row.population)),
                         Err(position) => position,
                     };
-                    for covered_type in &row.covered_types {
-                        if types.object_type(covered_type.clone()).is_none() {
+                    let mut covered = reservation
+                        .begin(row.covered_types.iter())
+                        .map_err(manifest_storage)?;
+                    while let Some(covered_type) =
+                        reservation.next(&mut covered).map_err(manifest_storage)?
+                    {
+                        if !reservation
+                            .known(types.get(), covered_type)
+                            .map_err(manifest_storage)?
+                        {
+                            let covered_type = reservation
+                                .copy_effective(covered_type)
+                                .map_err(manifest_storage)?;
                             return Err(ManifestFailure::UnknownCoveredType {
                                 population: row.population,
-                                covered_type: covered_type.clone(),
+                                covered_type,
                             });
                         }
                     }
+                    reservation
+                        .initialize(core::mem::size_of::<PopulationEntry<P>>())
+                        .map_err(manifest_storage)?;
                     reserve_elements(&mut rows, 1, reservation).map_err(manifest_storage)?;
+                    reservation
+                        .work(rows.len() - position)
+                        .map_err(manifest_storage)?;
                     rows.insert(position, row);
                 }
             }
         }
+    }
+}
+
+impl<P: Ord + Clone> ClosedPopulationManifest<'static, P> {
+    /// Retain the caller's genuine already-owned type root without cloning its
+    /// descriptor graph. Moving the Arc does not acquire another reference.
+    /// # Errors
+    /// Original funding failure or the unchanged manifest refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn from_shared_enumerator_with_funding<N: PopulationEnumerator<P>, E>(
+        types: alloc::sync::Arc<TypeEnvironment>,
+        enumerator: &mut N,
+        row_limit: usize,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+        compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
+    ) -> Materialization<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>, E> {
+        Self::from_retained_enumerator_with_funding(types, enumerator, row_limit, before, compare)
+    }
+
+    /// Retain an actual broader checked/package root and its original type
+    /// environment projection. The already owned Arc moves without a new pin.
+    /// Consumer preparation must supply that genuine original native owner.
+    /// # Errors
+    /// Original funding failure or the unchanged manifest refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn from_retained_enumerator_with_funding<N: PopulationEnumerator<P>, E>(
+        owner: alloc::sync::Arc<dyn TypeEnvironmentOwner>,
+        enumerator: &mut N,
+        row_limit: usize,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+        compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
+    ) -> Materialization<ManifestOutcome<'static, P, N::Error>, ManifestFailure<P>, E> {
+        let policy = Controlled::new(before, compare);
+        policy.finish(Self::admit(
+            CatalogTypes::Shared(owner),
+            enumerator,
+            row_limit,
+            &policy,
+        ))
     }
 }
 
@@ -824,32 +1220,51 @@ fn manifest_storage<P>(failure: StorageFailure) -> ManifestFailure<P> {
     }
 }
 
-fn build_coverage<P: Ord, R: ReservationPolicy>(
+#[implements("FR-138-AC-5", "FR-138-AC-6")]
+fn build_coverage<P: Ord, R: Policy<P>>(
     types: &TypeEnvironment,
     rows: &[PopulationEntry<P>],
     reservation: &R,
 ) -> Result<Vec<(EffectiveId, bool)>, ManifestFailure<P>> {
     let mut coverage = Vec::new();
-    for declared in types.object_types() {
-        let actual = declared.key();
+    let mut declared = reservation
+        .begin(types.object_types())
+        .map_err(manifest_storage)?;
+    while let Some(declared) = reservation.next(&mut declared).map_err(manifest_storage)? {
+        let actual = declared.key_ref();
         let mut any = false;
         let mut all_complete = true;
-        for row in rows {
-            if row
-                .covered_types
-                .iter()
-                .any(|member| types.conforms(actual.clone(), member.clone()))
-            {
-                any = true;
-                all_complete &= row.complete;
+        let mut source = reservation.begin(rows.iter()).map_err(manifest_storage)?;
+        while let Some(row) = reservation.next(&mut source).map_err(manifest_storage)? {
+            let mut members = reservation
+                .begin(row.covered_types.iter())
+                .map_err(manifest_storage)?;
+            while let Some(member) = reservation.next(&mut members).map_err(manifest_storage)? {
+                if reservation
+                    .conforms(types, actual, member)
+                    .map_err(manifest_storage)?
+                {
+                    any = true;
+                    all_complete &= row.complete;
+                    break;
+                }
             }
         }
         if any {
-            reserve_elements(&mut coverage, 1, reservation).map_err(manifest_storage)?;
-            coverage.push((actual, all_complete));
+            let actual = reservation
+                .copy_effective(actual)
+                .map_err(manifest_storage)?;
+            reservation
+                .push(&mut coverage, (actual, all_complete))
+                .map_err(manifest_storage)?;
         }
     }
-    coverage.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    funding::sort(
+        &mut coverage,
+        &mut |units| reservation.work(units),
+        &mut |(a, _), (b, _)| reservation.effective(a, b),
+    )
+    .map_err(manifest_storage)?;
     Ok(coverage)
 }
 
@@ -866,50 +1281,84 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
 
 impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
     #[implements("FR-119-AC-25")]
+    #[implements("FR-138-AC-5")]
     fn from_rows(
         types: &'t TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,
     ) -> Result<Self, ManifestFailure<P>> {
-        Self::from_rows_with_types(CatalogTypes::Borrowed(types), rows)
+        Self::from_rows_with_types(
+            CatalogTypes::Borrowed(types),
+            rows,
+            &Legacy(&GlobalReservations),
+        )
     }
 
-    fn from_rows_with_types(
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn from_rows_with_types<R: Policy<P>>(
         types: CatalogTypes<'t>,
         rows: Vec<PopulationEntry<P>>,
+        reservation: &R,
     ) -> Result<Self, ManifestFailure<P>> {
         let environment = types.get();
         let mut declarations = Vec::new();
-        for row in rows {
-            reserve_elements(&mut declarations, 1, &GlobalReservations)
+        let mut source = reservation.begin(rows).map_err(manifest_storage)?;
+        while let Some(row) = reservation.next(&mut source).map_err(manifest_storage)? {
+            reservation
+                .push(
+                    &mut declarations,
+                    PopulationDeclaration {
+                        population: row.population,
+                        covered_types: row.covered_types,
+                    },
+                )
                 .map_err(manifest_storage)?;
-            declarations.push(PopulationDeclaration {
-                population: row.population,
-                covered_types: row.covered_types,
-            });
         }
         let rows = declarations;
         let mut coverage: Vec<(EffectiveId, Vec<usize>)> = Vec::new();
-        for declared in environment.object_types() {
-            let actual = declared.key();
+        let mut source = reservation
+            .begin(environment.object_types())
+            .map_err(manifest_storage)?;
+        while let Some(declared) = reservation.next(&mut source).map_err(manifest_storage)? {
+            let actual = declared.key_ref();
             let mut row_indices = Vec::new();
-            for (index, row) in rows.iter().enumerate() {
-                if row
-                    .covered_types
-                    .iter()
-                    .any(|member| environment.conforms(actual.clone(), member.clone()))
-                {
-                    reserve_elements(&mut row_indices, 1, &GlobalReservations)
-                        .map_err(manifest_storage)?;
-                    row_indices.push(index);
+            let mut source = reservation
+                .begin(rows.iter())
+                .map_err(manifest_storage)?
+                .enumerate();
+            while let Some((index, row)) =
+                reservation.next(&mut source).map_err(manifest_storage)?
+            {
+                let mut members = reservation
+                    .begin(row.covered_types.iter())
+                    .map_err(manifest_storage)?;
+                while let Some(member) = reservation.next(&mut members).map_err(manifest_storage)? {
+                    if reservation
+                        .conforms(environment, actual, member)
+                        .map_err(manifest_storage)?
+                    {
+                        reservation
+                            .push(&mut row_indices, index)
+                            .map_err(manifest_storage)?;
+                        break;
+                    }
                 }
             }
             if !row_indices.is_empty() {
-                reserve_elements(&mut coverage, 1, &GlobalReservations)
+                let actual = reservation
+                    .copy_effective(actual)
                     .map_err(manifest_storage)?;
-                coverage.push((actual, row_indices));
+                reservation
+                    .push(&mut coverage, (actual, row_indices))
+                    .map_err(manifest_storage)?;
             }
         }
-        coverage.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        drop(source);
+        funding::sort(
+            &mut coverage,
+            &mut |units| reservation.work(units),
+            &mut |(a, _), (b, _)| reservation.effective(a, b),
+        )
+        .map_err(manifest_storage)?;
         Ok(Self {
             rows,
             coverage,
@@ -919,43 +1368,78 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
 
     /// The exact environment used to validate and index this catalog.
     #[implements("FR-119-AC-26")]
+    #[implements("FR-138-AC-5")]
     pub fn types(&self) -> &TypeEnvironment {
         self.types.get()
     }
 
     /// Admit state-specific complete population identities in caller order.
     #[implements("FR-119-AC-25")]
+    #[implements("FR-138-AC-5")]
     pub fn state_view(
         &self,
         complete_populations: impl IntoIterator<Item = P>,
     ) -> Result<PopulationStateView<'_, 't, P>, PopulationStateRefusal<P>> {
+        self.state_view_native(complete_populations, &Legacy(&GlobalReservations))
+    }
+
+    /// Build a state-specific completeness view under original caller funding.
+    /// The immutable catalog and its actual validation root remain borrowed.
+    /// # Errors
+    /// Original funding failure or the unchanged completeness refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn state_view_with_funding<E>(
+        &self,
+        complete_populations: impl IntoIterator<Item = P>,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+        compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, E>,
+    ) -> Result<
+        Result<PopulationStateView<'_, 't, P>, PopulationStateRefusal<P>>,
+        filament_exact::ValueFundingError<E>,
+    > {
+        let policy = Controlled::new(before, compare);
+        policy.finish(self.state_view_native(complete_populations, &policy))
+    }
+
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn state_view_native<R: Policy<P>>(
+        &self,
+        complete_populations: impl IntoIterator<Item = P>,
+        policy: &R,
+    ) -> Result<PopulationStateView<'_, 't, P>, PopulationStateRefusal<P>> {
+        let storage = |failure| match failure {
+            StorageFailure::Allocation(request) => PopulationStateRefusal::Allocation(request),
+            StorageFailure::Capacity(request) => PopulationStateRefusal::Capacity(request),
+        };
         let mut complete = Vec::new();
-        for population in complete_populations {
-            if complete.contains(&population) {
-                return Err(PopulationStateRefusal::DuplicateCompletePopulation(
-                    population,
-                ));
+        let mut source = policy.begin(complete_populations).map_err(storage)?;
+        while let Some(population) = policy.next(&mut source).map_err(storage)? {
+            let mut earlier = policy.begin(complete.iter()).map_err(storage)?;
+            while let Some(prior) = policy.next(&mut earlier).map_err(storage)? {
+                if policy.keys(prior, &population).map_err(storage)?.is_eq() {
+                    return Err(PopulationStateRefusal::DuplicateCompletePopulation(
+                        population,
+                    ));
+                }
             }
-            if self
-                .rows
-                .binary_search_by(|row| row.population.cmp(&population))
-                .is_err()
+            if crate::declaration::ordered_position(self.rows.len(), |index| {
+                policy.keys(&self.rows[index].population, &population)
+            })
+            .map_err(storage)?
+            .is_err()
             {
                 return Err(PopulationStateRefusal::UnknownCompletePopulation(
                     population,
                 ));
             }
-            reserve_elements(&mut complete, 1, &GlobalReservations).map_err(
-                |failure| match failure {
-                    StorageFailure::Allocation(request) => {
-                        PopulationStateRefusal::Allocation(request)
-                    }
-                    StorageFailure::Capacity(request) => PopulationStateRefusal::Capacity(request),
-                },
-            )?;
-            complete.push(population);
+            policy.push(&mut complete, population).map_err(storage)?;
         }
-        complete.sort_unstable();
+        funding::sort(
+            &mut complete,
+            &mut |units| policy.work(units),
+            &mut |a, b| policy.keys(a, b),
+        )
+        .map_err(storage)?;
         Ok(PopulationStateView {
             catalog: self,
             complete,
@@ -978,17 +1462,23 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
 
 impl<P: Ord + Clone> PopulationCatalog<'static, P> {
     #[implements("FR-119-AC-26")]
+    #[implements("FR-138-AC-5")]
     fn from_rows_owned(
         types: TypeEnvironment,
         rows: Vec<PopulationEntry<P>>,
     ) -> Result<Self, ManifestFailure<P>> {
-        Self::from_rows_with_types(CatalogTypes::Owned(Box::new(types)), rows)
+        Self::from_rows_with_types(
+            CatalogTypes::Owned(Box::new(types)),
+            rows,
+            &Legacy(&GlobalReservations),
+        )
     }
 }
 
 impl<P: Ord + Clone> PopulationStateView<'_, '_, P> {
     /// Whether complete catalog rows cover `actual` under this state's choices.
     #[implements("FR-119-AC-25")]
+    #[implements("FR-138-AC-5")]
     pub fn closed_coverage(&self, types: &TypeEnvironment, actual: &EffectiveId) -> bool {
         if !ptr::eq(self.catalog.types(), types) {
             return false;
@@ -1027,6 +1517,35 @@ impl<'t, P: Ord + Clone, E> PartialPopulationRows<'t, P, E> {
 }
 
 impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
+    /// Retain the admitted source rows through their actual copy owners.
+    /// No cloned row or partially copied output is published after refusal.
+    /// # Errors
+    /// Original caller, capacity or native allocation failure.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn copy_rows_with_funding<F>(
+        &self,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), F>,
+        copy_population: &mut impl FnMut(&P) -> Result<P, F>,
+    ) -> Result<Vec<PopulationEntry<P>>, filament_exact::ValueFundingError<F>> {
+        let funding = NativeFunding::new(before);
+        let result = (|| {
+            let mut result = funding.vector(match &self.state {
+                OutcomeState::Closed(closed) => closed.rows.len(),
+                OutcomeState::Partial(partial) => partial.rows.len(),
+            })?;
+            funding.work(1)?;
+            let mut source = self.rows();
+            loop {
+                funding.work(1)?;
+                let Some(row) = source.next() else { break };
+                let row = row.copy_native(&funding, copy_population)?;
+                funding.push(&mut result, row)?;
+            }
+            Ok(result)
+        })();
+        result.map_err(FundingFailure::into_value)
+    }
+
     /// Whether enumeration exhausted normally.
     pub fn state(&self) -> ManifestState {
         match self.state {
@@ -1069,33 +1588,65 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
 
     /// Consume a normally exhausted outcome into a reusable population catalog.
     #[implements("FR-119-AC-25")]
+    #[implements("FR-138-AC-5")]
     pub fn into_catalog(self) -> Result<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>> {
         match self.state {
-            OutcomeState::Closed(closed) => {
-                PopulationCatalog::from_rows(closed.types, closed.rows).map(Some)
+            OutcomeState::Closed(closed) => match closed.types {
+                CatalogTypes::Borrowed(types) => PopulationCatalog::from_rows(types, closed.rows),
+                types => PopulationCatalog::from_rows_with_types(
+                    types,
+                    closed.rows,
+                    &Legacy(&GlobalReservations),
+                ),
             }
+            .map(Some),
             OutcomeState::Partial(_) => Ok(None),
         }
     }
 
+    /// Convert the admitted rows through the original native catalog owner.
+    /// A shared input root remains the exact same owner, making this catalog
+    /// static when the original manifest retained a static root.
+    /// # Errors
+    /// Original funding failure or the unchanged manifest refusal.
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    pub fn into_catalog_with_funding<F>(
+        self,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), F>,
+        compare: &mut impl FnMut(&P, &P) -> Result<core::cmp::Ordering, F>,
+    ) -> Materialization<Option<PopulationCatalog<'t, P>>, ManifestFailure<P>, F> {
+        let policy = Controlled::new(before, compare);
+        let result = match self.state {
+            OutcomeState::Closed(closed) => {
+                PopulationCatalog::from_rows_with_types(closed.types, closed.rows, &policy)
+                    .map(Some)
+            }
+            OutcomeState::Partial(_) => Ok(None),
+        };
+        policy.finish(result)
+    }
+
     /// Consume a normally exhausted outcome into a catalog that owns its validation environment.
     #[implements("FR-119-AC-26")]
+    #[implements("FR-138-AC-5")]
     pub fn into_owned_catalog(
         self,
     ) -> Result<Option<PopulationCatalog<'static, P>>, ManifestFailure<P>> {
         match self.state {
             OutcomeState::Closed(closed) => {
-                PopulationCatalog::from_rows_owned(closed.types.clone(), closed.rows).map(Some)
+                PopulationCatalog::from_rows_owned(closed.types.get().clone(), closed.rows)
+                    .map(Some)
             }
             OutcomeState::Partial(_) => Ok(None),
         }
     }
 
+    #[implements("FR-138-AC-5")]
     pub(crate) fn closed_coverage(&self, types: &TypeEnvironment, actual: &EffectiveId) -> bool {
         let OutcomeState::Closed(closed) = &self.state else {
             return false;
         };
-        if !ptr::eq(closed.types, types) {
+        if !ptr::eq(closed.types.get(), types) {
             return false;
         }
         closed
@@ -1108,16 +1659,18 @@ impl<'t, P: Ord + Clone, E> ManifestOutcome<'t, P, E> {
 }
 
 impl<'t, P: Ord + Clone + PartialEq> PartialEq for ClosedPopulationManifest<'t, P> {
+    #[implements("FR-138-AC-5")]
     fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self.types, other.types)
+        ptr::eq(self.types.get(), other.types.get())
             && self.source_rows == other.source_rows
             && self.rows == other.rows
     }
 }
 impl<'t, P: Ord + Clone + Eq> Eq for ClosedPopulationManifest<'t, P> {}
 impl<'t, P: Ord + Clone + PartialEq, E: PartialEq> PartialEq for PartialPopulationRows<'t, P, E> {
+    #[implements("FR-138-AC-5")]
     fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self.types, other.types)
+        ptr::eq(self.types.get(), other.types.get())
             && self.source_rows == other.source_rows
             && self.rows == other.rows
             && self.stop == other.stop
