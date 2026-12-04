@@ -94,6 +94,15 @@ declaration admission and semantic evaluation.
     This is separate from traversal-worklist storage denial and checked-size
     overflow. A scoped, nonescaping path walk SHALL use its reserved identifier
     without consuming the process counter or sharing tokens with issued arenas.
+11. When a supplied argument is walked, the supplied walk SHALL admit an
+    unavailable sequence occurrence (a position that was observed but carries
+    no value) as an element of a `Sequence` collection at any position without
+    comparison with the declared element type. In every other collection kind, in any other
+    position and at the root, the supplied walk SHALL refuse it with the
+    existing wrong-kind cause at that locus. Ordinary elements of a sequence are
+    still compared with the declared element type. This rule is limited to the
+    supplied-argument route; object-closure attribute admission still refuses
+    the marker (FR-106-AC-15).
 
 ### Helper qualification table
 
@@ -127,6 +136,7 @@ caller/admission input bound and the helper operation it constrains.
 | FR-109-AC-7 | Each claimed supported helper path has a source-backed input bound, finite comparison/arithmetic and temporary-storage bound, cancellation response boundary and fallible storage route where needed. Decimal caller qualification establishes admitted `B >= max(bits(c), bits(lo), bits(hi))` and `S >=` the actual alignment shift and uses the authoritative fallible kernel helper; the implemented union path still requires inspection of its helper premises. Logical-event totals alone do not establish helper premises. | Inspection |
 | FR-109-AC-8 | An integrated Decimal membership call at its owning value-visit event preserves one cumulative supplied budget and original cancellation handle. With source-backed `B,S`, reachable inclusive membership, nonmembership, N/N-1 and cancellation retain the owning phase/locus without a fifth helper event, per-limb debit or partial admission. A separate FSV projection test passes constructed typed kernel capacity and allocation failures through the same production error mapping and checks their distinct supplied-admission causes and rooted locus; actual kernel failure mechanisms are verified by exact-kernel TC-920, not claimed reachable through the public FSV call. A caller lacking either admitted bound does not claim Decimal support or choose a numeric default. | Test |
 | FR-109-AC-9 | At the process arena-ID boundary, the last issuable identifier creates one ordinary arena and the next and later requests return the same one-unit `ArenaIdentifiers` capacity error without reusing an ID. The supplied-run constructor maps that error to admission phase with zero consumed work and no parameter, event or locus; no run, arena or token escapes. An internal counter-controlled test exercises the production construction and mapping paths without mutating the process counter or claiming a public exhaustion trigger. | Test |
+| FR-109-AC-10 | A supplied argument whose `Sequence` holds an unavailable occurrence at the first, a middle, the last or several positions, or only that occurrence, is admitted. The same occurrence as an element of a Set, as an Option payload or as the root value is refused with the wrong-kind cause at its locus. A sequence also holding an element of the wrong kind is refused at that element. Walked as an object-closure attribute, the same sequence is still refused. | Test |
 
 ## Dependencies
 

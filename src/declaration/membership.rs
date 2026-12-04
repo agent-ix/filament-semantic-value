@@ -16,8 +16,8 @@ use core::cell::{Cell, RefCell};
 use ix_trace_rs::implements;
 
 use filament_exact::{
-    Cancel, DecimalMembershipFailure, NumericMembershipFailure, NumericTypeEqualityFailure,
-    QuantityCarrier, Value, ValueType,
+    Cancel, CollectionKind, DecimalMembershipFailure, NumericMembershipFailure,
+    NumericTypeEqualityFailure, QuantityCarrier, Value, ValueType,
 };
 
 use super::{
@@ -110,11 +110,23 @@ struct BoundedNumericControls<'a, R> {
 /// A pending occurrence: its expected type, the value, and its rooted path.
 type Pending<'a> = (&'a ValueType, &'a Value, PathToken);
 
+/// Whether a walk admits an unavailable sequence occurrence as a sequence
+/// element. Only the supplied-argument route does; object-closure attribute
+/// admission refuses it (FR-106-AC-15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SequenceOccurrences {
+    /// An unavailable occurrence is a wrong-kind value everywhere.
+    Refuse,
+    /// An unavailable occurrence is admitted as an element of a sequence.
+    Admit,
+}
+
 /// The worklist and path arena of one walk, whose every growth is checked.
 struct Frontier<'w, 'a, R> {
     arena: &'w mut MembershipPathArena,
     pending: Vec<Pending<'a>>,
     reservation: &'w R,
+    occurrences: SequenceOccurrences,
 }
 
 impl<'a, R: ReservationPolicy> Frontier<'_, 'a, R> {
@@ -835,6 +847,7 @@ impl TypeEnvironment {
                 },
             },
             reservation,
+            SequenceOccurrences::Admit,
         )
     }
 
@@ -853,6 +866,7 @@ impl TypeEnvironment {
             MembershipLocus,
         ) -> Result<(), SuppliedAdmissionError<Cause>>,
         reservation: &impl ReservationPolicy,
+        occurrences: SequenceOccurrences,
     ) -> Result<(), SuppliedAdmissionError<Cause>> {
         self.admits_walk_observed(
             expected,
@@ -866,6 +880,7 @@ impl TypeEnvironment {
                 | MembershipBoundary::NativeWork(_) => Ok(()),
             },
             reservation,
+            occurrences,
         )
     }
 
@@ -884,6 +899,7 @@ impl TypeEnvironment {
         at: MembershipLocus,
         on_boundary: &mut impl FnMut(MembershipBoundary) -> Result<(), Error>,
         reservation: &impl ReservationPolicy,
+        occurrences: SequenceOccurrences,
     ) -> Result<(), Error> {
         self.admits_walk_core(
             expected,
@@ -898,6 +914,7 @@ impl TypeEnvironment {
                 type_link: &mut |_, _, _| Ok(None),
             },
             reservation,
+            occurrences,
         )
     }
 
@@ -967,6 +984,7 @@ impl TypeEnvironment {
                 cause: |_, _| InvalidMembershipCause::Kind,
             },
             reservation,
+            SequenceOccurrences::Refuse,
         )
     }
 
@@ -983,6 +1001,7 @@ impl TypeEnvironment {
         on_boundary: &mut impl FnMut(MembershipBoundary) -> Result<(), Error>,
         numeric: &mut NumericChecks<'_, Error>,
         reservation: &impl ReservationPolicy,
+        occurrences: SequenceOccurrences,
     ) -> Result<(), Error> {
         if arena.resolve(at).is_none() {
             return Err(invalid(InvalidMembershipCause::ForeignPath, at).into());
@@ -991,6 +1010,7 @@ impl TypeEnvironment {
             arena,
             pending: Vec::new(),
             reservation,
+            occurrences,
         };
         let mut next = Some((expected, value, at.path));
         loop {
@@ -1293,6 +1313,16 @@ impl TypeEnvironment {
                     )?;
                 }
                 for (index, element) in elements.iter().enumerate().rev() {
+                    // An unavailable occurrence carries a position and no value, so
+                    // only a sequence has a slot to hold one; it has no element type
+                    // to compare. Every other kind and position refuses it as a
+                    // wrong-kind value through the ordinary comparison.
+                    if frontier.occurrences == SequenceOccurrences::Admit
+                        && declared.kind() == CollectionKind::Sequence
+                        && matches!(element, Value::UnavailableSequenceOccurrence)
+                    {
+                        continue;
+                    }
                     frontier.schedule::<Cause, Error>(
                         path,
                         PathStep::CollectionElement(index),
@@ -1673,6 +1703,22 @@ mod tests {
         stop_at: Option<usize>,
         reservation: &impl ReservationPolicy,
     ) -> Run {
+        run_mode(
+            expected,
+            value,
+            stop_at,
+            reservation,
+            SequenceOccurrences::Admit,
+        )
+    }
+
+    fn run_mode(
+        expected: &ValueType,
+        value: &Value,
+        stop_at: Option<usize>,
+        reservation: &impl ReservationPolicy,
+        occurrences: SequenceOccurrences,
+    ) -> Run {
         let mut arena = MembershipPathArena::new().expect("a fresh arena id");
         let at = MembershipLocus {
             path: arena.root(0),
@@ -1697,6 +1743,7 @@ mod tests {
                 Ok(())
             },
             reservation,
+            occurrences,
         );
         Run { result, raw, arena }
     }
@@ -1912,6 +1959,7 @@ mod tests {
                 Ok(())
             },
             &GlobalReservations,
+            SequenceOccurrences::Refuse,
         );
         assert_eq!(
             result,
@@ -2016,6 +2064,108 @@ mod tests {
         );
     }
 
+    const OCCURRENCE: Value = Value::UnavailableSequenceOccurrence;
+
+    /// Provenance: QSL-2806
+    #[trace("FR-109-AC-10")]
+    #[test]
+    fn sequence_admits_unavailable_occurrence_at_any_position() {
+        let sequence = sequence_of(ValueType::Integer);
+        let expected = ValueType::collection(sequence.clone());
+        for elements in [
+            vec![OCCURRENCE, integer(1), integer(2)],
+            vec![integer(1), OCCURRENCE, integer(2)],
+            vec![integer(1), integer(2), OCCURRENCE],
+            vec![OCCURRENCE, integer(1), OCCURRENCE, OCCURRENCE],
+            vec![OCCURRENCE],
+        ] {
+            let value = from_admitted(sequence.clone(), elements);
+            assert_eq!(run(&expected, &value).result, Ok(()));
+        }
+    }
+
+    /// Provenance: QSL-2806
+    #[trace("FR-109-AC-10")]
+    #[test]
+    fn unavailable_occurrence_is_refused_outside_a_sequence() {
+        let set = CollectionType::new(CollectionKind::Set, ValueType::Integer, None);
+        let in_set = run(
+            &ValueType::collection(set.clone()),
+            &from_admitted(set, vec![integer(1), OCCURRENCE]),
+        );
+        assert_eq!(
+            invalid(&in_set),
+            (
+                InvalidMembershipCause::Kind,
+                Occurrence,
+                vec![CollectionElement(1)]
+            )
+        );
+        let root = run(&ValueType::Integer, &OCCURRENCE);
+        assert_eq!(
+            invalid(&root),
+            (InvalidMembershipCause::Kind, Occurrence, vec![])
+        );
+        let sequence = sequence_of(ValueType::Integer);
+        let nested = run(
+            &ValueType::option(ValueType::collection(sequence.clone())),
+            &OptionValue::from_admitted(ValueType::collection(sequence), Some(OCCURRENCE)),
+        );
+        assert_eq!(
+            invalid(&nested),
+            (
+                InvalidMembershipCause::Kind,
+                Occurrence,
+                vec![OptionPayload]
+            )
+        );
+    }
+
+    /// The closure-attribute route walks with `Refuse`: a sequence holding an
+    /// unavailable occurrence is a wrong-kind element there.
+    /// Provenance: QSL-2806
+    #[trace("FR-109-AC-10", "FR-106-AC-15")]
+    #[test]
+    fn refusing_walk_does_not_admit_unavailable_occurrence_in_a_sequence() {
+        let sequence = sequence_of(ValueType::Integer);
+        let value = from_admitted(sequence.clone(), vec![integer(1), OCCURRENCE]);
+        let refused = run_mode(
+            &ValueType::collection(sequence),
+            &value,
+            None,
+            &GlobalReservations,
+            SequenceOccurrences::Refuse,
+        );
+        assert_eq!(
+            invalid(&refused),
+            (
+                InvalidMembershipCause::Kind,
+                Occurrence,
+                vec![CollectionElement(1)]
+            )
+        );
+    }
+
+    /// Provenance: QSL-2806
+    #[trace("FR-109-AC-10")]
+    #[test]
+    fn sequence_still_refuses_mismatched_ordinary_elements() {
+        let sequence = sequence_of(ValueType::Integer);
+        let value = from_admitted(
+            sequence.clone(),
+            vec![OCCURRENCE, integer(1), Value::Boolean(true)],
+        );
+        let mismatch = run(&ValueType::collection(sequence), &value);
+        assert_eq!(
+            invalid(&mismatch),
+            (
+                InvalidMembershipCause::Kind,
+                Occurrence,
+                vec![CollectionElement(2)]
+            )
+        );
+    }
+
     struct DenyAll {
         seen: Cell<Option<StorageRequest>>,
     }
@@ -2099,6 +2249,7 @@ mod tests {
                 Ok(())
             },
             &policy,
+            SequenceOccurrences::Refuse,
         );
         let Err(Stop::Allocation { request, locus }) = result else {
             panic!("expected union worklist allocation denial: {result:?}");
@@ -2117,6 +2268,7 @@ mod tests {
                 at,
                 &mut |_, _| Ok(()),
                 &GlobalReservations,
+                SequenceOccurrences::Refuse,
             ),
             Ok(())
         );
@@ -2141,6 +2293,7 @@ mod tests {
             arena: &mut arena,
             pending,
             reservation: &policy,
+            occurrences: SequenceOccurrences::Refuse,
         };
         let mut after_reservation = false;
         let result = frontier.reserve::<InvalidMembershipCause, Stop>(
@@ -2190,6 +2343,7 @@ mod tests {
                 Ok(())
             },
             &GlobalReservations,
+            SequenceOccurrences::Refuse,
         );
         assert_eq!(
             result,

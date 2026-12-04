@@ -4603,6 +4603,7 @@ impl TypeEnvironment {
                 membership::MembershipBoundary::NativeWork(_) => Ok(()),
             },
             reservation,
+            membership::SequenceOccurrences::Admit,
         )
     }
 
@@ -4750,6 +4751,7 @@ impl TypeEnvironment {
             at,
             &mut |_, _| Ok(()),
             reservation,
+            membership::SequenceOccurrences::Refuse,
         ) {
             Ok(()) => Ok(true),
             Err(SuppliedAdmissionError::Invalid { .. }) => Ok(false),
@@ -10541,6 +10543,7 @@ mod nested_conformance_tests {
                 Ok(())
             },
             &GlobalReservations,
+            membership::SequenceOccurrences::Refuse,
         );
         let part = match &result {
             Err(SuppliedAdmissionError::Invalid { locus, .. }) => {
