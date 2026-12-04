@@ -372,7 +372,7 @@ fn growth_refusal_keeps_allocation_distinct_and_a_latched_error_blocks_later_act
 /// allocations performed between consecutive events. The trace holds the
 /// observed class of each event and one `Allocate` for every group of real
 /// allocations that follows an event.
-fn observed_trace(family: &MapFamily) -> Vec<StepClass> {
+fn observed_trace(family: &MapFamily) -> (Vec<StepClass>, Vec<ValueFundingRequest>) {
     let mut trace = Vec::new();
     let mut events: Vec<ValueFundingRequest> = Vec::new();
     fsv_failing_allocator::begin_counting();
@@ -405,14 +405,28 @@ fn observed_trace(family: &MapFamily) -> Vec<StepClass> {
             .filter(|event| matches!(event, ValueFundingRequest::Reserve { .. }))
             .count()
     );
-    trace
+    (trace, events)
 }
 
 #[trace("FR-139-AC-5")]
 #[test]
 fn observed_allocations_follow_retain_and_capacity_in_the_exact_step_order() {
     let family = MapFamily::new(&[("a", "雪雪雪雪"), ("b", "native text")]);
-    let trace = observed_trace(&family);
+    let (trace, events) = observed_trace(&family);
+    // Three caller Work{1} (dispatch, iterator, first advance), then the
+    // first text append: copy Work, Retain, growth Work, Capacity.
+    assert_eq!(
+        events[3..7],
+        [
+            ValueFundingRequest::Work { units: 12 },
+            ValueFundingRequest::InitializePayload {
+                initialized_bytes: 12
+            },
+            ValueFundingRequest::Work { units: 0 },
+            ValueFundingRequest::Reserve { bytes: 12 },
+        ]
+    );
+    assert_eq!(events[..3], [ValueFundingRequest::Work { units: 1 }; 3]);
     assert!(trace.contains(&StepClass::Work));
     assert!(trace.contains(&StepClass::Retain));
     assert!(trace.contains(&StepClass::Capacity));
