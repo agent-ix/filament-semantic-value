@@ -129,6 +129,23 @@ impl FieldFormatter<'_> {
         Ok(())
     }
 
+    /// Admit `units` of the family's own traversal work, such as acquiring an
+    /// iterator or advancing it, through the original caller before the step.
+    /// # Errors
+    /// The first original native/caller stop; later calls perform no action.
+    #[implements("FR-139-AC-1", "FR-139-AC-2", "FR-139-AC-3", "FR-139-AC-4")]
+    pub fn work(&mut self, units: usize) -> Result<(), ProjectionFailure> {
+        if let Some(stop) = &self.stop {
+            return Err(stop.clone());
+        }
+        let admitted = NativeFunding::new(&mut *self.before).work(units);
+        admitted.map_err(|failure| {
+            let failure = ProjectionFailure::from(failure);
+            self.stop.get_or_insert(failure.clone());
+            failure
+        })
+    }
+
     /// Materialize one borrowed text field through the native formatter.
     /// # Errors
     /// The first original native/caller stop.
@@ -190,6 +207,19 @@ impl NativeFormatter<'_> {
         self.text.push_str(text);
         Ok(())
     }
+    /// Admit `units` of the family's own traversal work, such as one path step,
+    /// through the original caller before the step.
+    /// # Errors
+    /// Original first stop; an already failed formatter performs no action.
+    #[implements("FR-139-AC-1", "FR-139-AC-2", "FR-139-AC-3", "FR-139-AC-4")]
+    pub fn work(&mut self, units: usize) -> Result<(), ProjectionFailure> {
+        if let Some(stop) = self.stop.as_ref() {
+            return Err(stop.clone());
+        }
+        let result = self.funding.work(units);
+        self.admitted(result)
+    }
+
     /// Append the exact borrowed UTF-8 text after its original native grants.
     /// # Errors
     /// Original first stop; an already failed formatter performs no action.
