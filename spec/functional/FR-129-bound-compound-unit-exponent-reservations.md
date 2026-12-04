@@ -26,7 +26,7 @@ governs the upstream encoder's allocation classification.
 ## Inputs
 
 - Ordered, admitted `(root NodeKey, Integer exponent)` terms.
-- The caller's `quire_canonical::Limits` byte bound.
+- The caller's `filament_canonical::Limits` byte bound.
 
 ## Outputs
 
@@ -43,7 +43,7 @@ governs the upstream encoder's allocation classification.
 2. If the canonical term preimage exceeds the caller's byte bound, then FSV SHALL
    return `IdentityRefusal::InputBytes { bound, required }`, where
    `bound` is that limit and `required` is the reached output byte count of
-   `quire-canonical` at refusal, including the emitted structural context
+   `filament-canonical` at refusal, including the emitted structural context
    before the over-limit exponent bytes. `required` SHALL be greater than
    `bound`; it need not equal the length of the complete final preimage when
    the encoder refuses early. No partial id is returned.
@@ -84,7 +84,7 @@ governs the upstream encoder's allocation classification.
   `Integer::try_to_decimal_string`. Its
   [FR-390](ix://agent-ix/filament-exact/FR-390) AC-1/4 injected-denial test
   establishes the requested-byte provenance for both APIs.
-  `quire-canonical` owns RFC 8785 encoding and the caller's byte limit.
+  `filament-canonical` owns RFC 8785 encoding and the caller's byte limit.
 
 ## Status
 

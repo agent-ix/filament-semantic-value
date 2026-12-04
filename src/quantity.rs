@@ -17,6 +17,7 @@ use crate::semantic_node::{IdentityRefusal, IDENTITY_LIMITS};
 use crate::stop::{outcome_from_stop, Stop};
 use crate::unit::{identity_permitting, identity_result, IdentityFailure};
 use crate::unit::{CompoundUnit, Dimension, NominalUnitNode, Unit, UnitEdge, UnitGraph};
+use filament_canonical::Limits;
 use filament_exact::{rational_arithmetic_bits_with_funding, Rational, RationalArithmetic};
 use filament_exact::{
     sbits_with_funding, sdigits_with_funding, DecimalLoss, DecimalResult, DecimalType, Placed,
@@ -31,7 +32,6 @@ use filament_exact::{
 };
 use filament_exact::{ComparisonOperator, IllTyped, IllTypedCause};
 use ix_trace_rs::implements;
-use quire_canonical::Limits;
 
 /// The unit of a quantity: an admitted declared unit or a compound unit
 /// produced by multiplication, division or power.

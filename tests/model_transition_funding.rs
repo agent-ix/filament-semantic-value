@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The actual SV-owned output allocation block, distinct from logical copies.
 
+use filament_canonical::Limits;
 use filament_semantic_value::model_transition::{ModelTransition, TransitionFundingRefusal};
 use filament_semantic_value::semantic_node::IdentityRefusal;
 use ix_trace_rs::trace;
-use quire_canonical::Limits;
 
 #[global_allocator]
 static ALLOCATOR: fsv_failing_allocator::FailingAllocator = fsv_failing_allocator::FailingAllocator;

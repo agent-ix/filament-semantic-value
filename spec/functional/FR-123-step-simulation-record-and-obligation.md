@@ -49,7 +49,7 @@ record by the refinement node and the obligation.
 
 - A caller-minted `NodeKey` for the refinement and one per hypothesis.
 - A `StepObligation`: `Initial`, or `Step` with a `StepRowRef`.
-- A `quire_canonical::Limits` when encoding a value.
+- A `filament_canonical::Limits` when encoding a value.
 
 ## Outputs
 
@@ -86,7 +86,7 @@ impl StepSimulationRecord {
 
 Each value implements `Clone`, `Debug`, `Eq`, `PartialEq`, `Hash`, `Ord` and
 `PartialOrd`; `StepRowRef` and `StepObligation` also implement `Copy`. All
-three implement `quire_canonical::Encode`; that encoding is the wire form.
+three implement `filament_canonical::Encode`; that encoding is the wire form.
 There is no `Serialize`, as `NodeKey` has none; the crate's wire form for
 identity-bearing values is `Encode` (FR-121).
 
@@ -113,7 +113,7 @@ identity-bearing values is `Encode` (FR-121).
    `fsv-test:[Text("00000000000000000000")]:0`; the JSON string contains
    `Text(\"00000000000000000000\")`.
    Each `Encode` SHALL bound the whole output by the caller's `Limits` and
-   report an excess through `quire-canonical`'s typed error path.
+   report an excess through `filament-canonical`'s typed error path.
 4. The module SHALL use only `core`, `alloc` and the crate's existing
    dependencies, call no identity-minting method and add no re-export.
 
@@ -124,8 +124,8 @@ identity-bearing values is `Encode` (FR-121).
 | FR-123-AC-1 | Construction retains the refinement, both obligation forms, row position and hypotheses in supplied order (including a repeated key and an empty list). | Test (TC-922) |
 | FR-123-AC-2 | Records differing in refinement, obligation form, row position or any hypothesis are unequal; equal records hash equally; all distinct fixtures stay distinct in a `HashSet`. | Test (TC-922) |
 | FR-123-AC-3 | `Ord` agrees with `Eq`; `Initial` orders before `Step`, steps by position; a reversed fixture list sorts to the specified order. | Test (TC-922) |
-| FR-123-AC-4 | `quire_canonical::to_vec` yields the exact structural-key JSON bytes of Behavior 3 for an `Initial` record with no hypotheses, a `Step` record with two hypotheses, an obligation alone and the maximum row position; changing refinement, row or hypothesis order or count changes the bytes. | Test (TC-922) |
-| FR-123-AC-5 | A limit one byte below the encoding returns `quire_canonical::Error::Limit`; the exact length succeeds. | Test (TC-922) |
+| FR-123-AC-4 | `filament_canonical::to_vec` yields the exact structural-key JSON bytes of Behavior 3 for an `Initial` record with no hypotheses, a `Step` record with two hypotheses, an obligation alone and the maximum row position; changing refinement, row or hypothesis order or count changes the bytes. | Test (TC-922) |
+| FR-123-AC-5 | A limit one byte below the encoding returns `filament_canonical::Error::Limit`; the exact length succeeds. | Test (TC-922) |
 | FR-123-AC-6 | The change adds no normal dependency, changes no existing public item, calls no `NodeKey::from_digest` in production, and passes `make build-no-std`, `make lint` and `cargo build --locked`. | Inspection and Analysis (TC-922) |
 
 ## Status

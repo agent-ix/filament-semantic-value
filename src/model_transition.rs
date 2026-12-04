@@ -6,10 +6,10 @@
 //! one canonical RFC 8785 document in FSL's typed canonical form. The crate
 //! interprets none of them (FR-060): it checks that each text is canonical,
 //! yields the transition identity of QSpec FR-181 as RFC 8785 bytes, encodes
-//! itself through [`quire_canonical::Encode`] and orders by those bytes.
+//! itself through [`filament_canonical::Encode`] and orders by those bytes.
 //!
 //! Nothing here recurses once per nesting level of an operation, receiver or
-//! argument: texts are read and embedded by `quire-canonical`'s arena reader
+//! argument: texts are read and embedded by `filament-canonical`'s arena reader
 //! and its explicit-stack document encoder, and comparison walks the identity
 //! bytes without building them.
 
@@ -19,7 +19,7 @@ use core::cell::RefCell;
 use core::cmp::Ordering;
 use ix_trace_rs::implements;
 
-use quire_canonical::{
+use filament_canonical::{
     encode_with_reservation, read_with_reservation, to_vec, Encode, Error, InitializedKind, Limits,
     ReadError, Reservation, ReservationDenied, ReservationRequest, Sink, WorkKind, Writer,
 };
@@ -609,7 +609,7 @@ enum EncodeFailure<E> {
 #[implements("FR-120-AC-18")]
 #[implements("FR-120-AC-20", "FR-120-AC-21", "FR-120-AC-23")]
 fn encode_document_with_funding<E>(
-    document: &quire_canonical::Document,
+    document: &filament_canonical::Document,
     limits: Limits,
     funding: &TransitionFunding<'_, E>,
 ) -> Result<Vec<u8>, CheckFailure<E>> {
@@ -722,7 +722,7 @@ fn embed<S: Sink + ?Sized>(writer: &mut Writer<'_, S>, text: &str) -> Result<(),
 
 impl Encode for ModelTransition {
     /// Push the identity as events. The shape above the stored texts is fixed
-    /// (object, array, texts); each text is embedded by `quire-canonical`'s
+    /// (object, array, texts); each text is embedded by `filament-canonical`'s
     /// own explicit-stack encoding, so no step follows a text's nesting.
     #[implements("FR-120-AC-22", "FR-120-AC-23")]
     fn encode_into<S: Sink + ?Sized>(&self, writer: &mut Writer<'_, S>) -> Result<(), Error> {

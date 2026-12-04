@@ -3,8 +3,8 @@
 
 use alloc::string::String;
 
+use filament_canonical::{Encode, Error, Sink, Writer};
 use filament_exact::EffectiveId;
-use quire_canonical::{Encode, Error, Sink, Writer};
 
 /// The checked temporal property classification selected by FSL.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -206,9 +206,9 @@ mod tests {
     use std::string::String;
     use std::vec;
 
+    use filament_canonical::{to_vec, Error, Limits};
     use filament_exact::EffectiveId;
     use ix_trace_rs::trace;
-    use quire_canonical::{to_vec, Error, Limits};
 
     use super::{
         FairnessConstraint, FairnessGranularity, FairnessKind, FairnessOperation, PropertyForm,
