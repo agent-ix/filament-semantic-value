@@ -170,7 +170,7 @@ fn permitting_admission_matches_the_ordinary_getter_for_empty_one_and_many() {
 #[trace("FR-139-AC-1")]
 #[test]
 fn a_path_family_matches_its_ordinary_record_through_native_formatter_admission() {
-    for path in [vec![], vec!["a"], vec!["a", "雪", "c"]] {
+    for path in [vec![], vec!["雪"], vec!["雪", "ab", "cde"]] {
         let family = PathFamily {
             path,
             legacy: AtomicUsize::new(0),
@@ -187,7 +187,12 @@ fn a_path_family_matches_its_ordinary_record_through_native_formatter_admission(
             .iter()
             .filter(|u| **u == 1)
             .count();
-        assert!(steps >= family.path.len());
+        // One dispatch, one field slot insertion, one admitted step per path
+        // element and one unit-sized
+        // separator copy between elements; every step is multi-byte, so a
+        // missing `work(1)` changes this count.
+        let k = family.path.len();
+        assert_eq!(steps, 2 + k + k.saturating_sub(1));
     }
 }
 
@@ -363,38 +368,120 @@ fn growth_refusal_keeps_allocation_distinct_and_a_latched_error_blocks_later_act
     assert_eq!(events, 2, "no event after the first stop");
 }
 
+/// Run the family with every event permitted, counting the real native
+/// allocations performed between consecutive events. The trace holds the
+/// observed class of each event and one `Allocate` for every group of real
+/// allocations that follows an event.
+fn observed_trace(family: &MapFamily) -> Vec<StepClass> {
+    let mut trace = Vec::new();
+    let mut events: Vec<ValueFundingRequest> = Vec::new();
+    fsv_failing_allocator::begin_counting();
+    let result = project(family, &mut |request| {
+        let allocated = fsv_failing_allocator::end_counting();
+        if allocated > 0 {
+            trace.push(StepClass::Allocate);
+        }
+        trace.push(match request {
+            ValueFundingRequest::Work { .. } => StepClass::Work,
+            ValueFundingRequest::InitializePayload { .. }
+            | ValueFundingRequest::InitializeInteger { .. } => StepClass::Retain,
+            ValueFundingRequest::Reserve { .. } => StepClass::Capacity,
+        });
+        events.push(request);
+        fsv_failing_allocator::begin_counting();
+        Ok(())
+    });
+    if fsv_failing_allocator::end_counting() > 0 {
+        trace.push(StepClass::Allocate);
+    }
+    result.unwrap().unwrap().unwrap();
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|class| **class == StepClass::Capacity)
+            .count(),
+        events
+            .iter()
+            .filter(|event| matches!(event, ValueFundingRequest::Reserve { .. }))
+            .count()
+    );
+    trace
+}
+
 #[trace("FR-139-AC-5")]
 #[test]
-fn recorded_steps_satisfy_the_exact_step_order_with_work_retain_capacity() {
+fn observed_allocations_follow_retain_and_capacity_in_the_exact_step_order() {
     let family = MapFamily::new(&[("a", "雪雪雪雪"), ("b", "native text")]);
-    let recorded = record_all_permit(|gate| project(&family, gate));
-    // Lower the admission trace to the rule's classes. A physical block grant
-    // is followed by its allocation; a step ends at its write.
-    let events = &recorded.events;
-    let mut trace = Vec::new();
-    for (at, event) in events.iter().enumerate() {
-        match event {
-            ValueFundingRequest::Work { .. } => trace.push(StepClass::Work),
-            ValueFundingRequest::InitializePayload { .. }
-            | ValueFundingRequest::InitializeInteger { .. } => {
-                trace.push(StepClass::Retain);
-                let grows = matches!(
-                    events[at + 1..]
-                        .iter()
-                        .find(|next| !matches!(next, ValueFundingRequest::Work { .. })),
-                    Some(ValueFundingRequest::Reserve { .. })
-                );
-                if !grows {
-                    trace.push(StepClass::Write);
-                }
-            }
-            ValueFundingRequest::Reserve { .. } => {
-                trace.extend([StepClass::Capacity, StepClass::Allocate, StepClass::Write]);
-            }
-        }
-    }
+    let trace = observed_trace(&family);
     assert!(trace.contains(&StepClass::Work));
     assert!(trace.contains(&StepClass::Retain));
     assert!(trace.contains(&StepClass::Capacity));
+    assert!(trace.contains(&StepClass::Allocate));
     assert_step_order(&trace, |class| Some(*class));
+    // Every real allocation follows a Capacity grant and is not first.
+    assert_ne!(trace.first(), Some(&StepClass::Allocate));
+}
+
+#[trace("FR-139-AC-3")]
+#[test]
+fn initialized_and_reserved_byte_limits_deny_below_and_permit_at_the_measured_total() {
+    let family = MapFamily::new(&[("a", "雪雪"), ("b", "native text"), ("c", "")]);
+    let recorded = record_all_permit(|gate| project(&family, gate));
+    let expected = recorded.outcome.unwrap().unwrap().unwrap();
+    let initialized: u64 = recorded
+        .events
+        .iter()
+        .map(|event| match event {
+            ValueFundingRequest::InitializePayload { initialized_bytes } => {
+                *initialized_bytes as u64
+            }
+            _ => 0,
+        })
+        .sum();
+    let reserved: u64 = recorded
+        .events
+        .iter()
+        .map(|event| match event {
+            ValueFundingRequest::Reserve { bytes } => *bytes as u64,
+            _ => 0,
+        })
+        .sum();
+    assert!(initialized > 0 && reserved > 0);
+    for (total, pick) in [
+        (
+            initialized,
+            (|event: &ValueFundingRequest| match event {
+                ValueFundingRequest::InitializePayload { initialized_bytes } => {
+                    Some(*initialized_bytes as u64)
+                }
+                _ => None,
+            }) as fn(&ValueFundingRequest) -> Option<u64>,
+        ),
+        (reserved, |event| match event {
+            ValueFundingRequest::Reserve { bytes } => Some(*bytes as u64),
+            _ => None,
+        }),
+    ] {
+        let run = |limit: u64| {
+            let mut spent = 0_u64;
+            let result = catalog_fields_with_funding(&family, &mut |request| {
+                if let Some(bytes) = pick(&request) {
+                    if spent + bytes > limit {
+                        return Err(Cancelled("bytes"));
+                    }
+                    spent += bytes;
+                }
+                Ok(())
+            });
+            match result {
+                Ok(Ok(Some(fields))) => Ok(fields),
+                Err(ValueFundingError::Policy(error)) => {
+                    assert!(spent <= limit, "usage stays within the grant");
+                    Err(error)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_limit_sweep(total, run, |error| *error == Cancelled("bytes"), &expected);
+    }
 }

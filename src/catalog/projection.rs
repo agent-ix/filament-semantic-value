@@ -539,3 +539,22 @@ fn legacy_text(
         ) => unreachable!("legacy native formatter has no caller refusal or family dispatch"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ix_trace_rs::trace;
+
+    /// Capacity refusal is computed before any admission event of a step.
+    #[trace("FR-139-AC-4")]
+    #[test]
+    fn native_growth_refuses_capacity_before_any_event() {
+        let request = StorageRequest::new(usize::MAX, StorageUnit::Bytes);
+        for length in [usize::MAX, isize::MAX as usize] {
+            assert_eq!(
+                crate::declaration::native_growth::<u8>(length, length, 1, request),
+                Err(StorageFailure::Capacity(request))
+            );
+        }
+    }
+}

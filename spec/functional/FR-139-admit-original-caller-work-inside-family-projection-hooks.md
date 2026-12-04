@@ -54,9 +54,9 @@ second meter, quota, bulk prepayment or replacement formatter is introduced.
 | --- | --- | --- |
 | FR-139-AC-1 | A family that owns a variable borrowed map and admits its iterator acquisition and each advance produces, under a permitting caller, the same reason, code, field names, order, bytes and presence as its ordinary getter, for empty, one-element and multi-element inputs. | Test |
 | FR-139-AC-2 | Denying each admission event in turn, including the one before iterator acquisition and each advance or path step, returns the exact original caller error, with no later admission, formatter or native allocation action and no successful product. | Test |
-| FR-139-AC-3 | Zero, independently measured N-1, N and N+1 Work grants and cancellation at distinct prefixes leave usage equal to the completed prefix. Unread entries are not charged ahead of their steps and no new meter or quota is added. | Test |
-| FR-139-AC-4 | Genuine native growth failure and capacity refusal inside a family field keep Allocation, Capacity and caller denial distinct, grant initialized length before its native action, and after any latched error later admission and output perform no action. | Test |
-| FR-139-AC-5 | The recorded step classes of a projection with admitted caller steps satisfy Exact FR-419: caller step admission is Work, the initialized-length grant is Retain, and the physical block grant is Capacity. A storage or reservation request boundary has no Retain step. | Test |
+| FR-139-AC-3 | Zero, independently measured N-1, N and N+1 grants of Work, of initialized bytes and of reserved bytes, and cancellation at distinct prefixes, leave usage equal to the completed prefix. Unread entries are not charged ahead of their steps and no new meter or quota is added. | Test |
+| FR-139-AC-4 | A genuine allocator refusal inside a family field reports Allocation with the original requested bytes, distinct from caller denial; a capacity overflow is refused as Capacity before any admission event of its step; after any latched error later admission and output perform no action. | Test |
+| FR-139-AC-5 | In the observed trace of a projection with admitted caller steps, caller step admission is Work, the initialized-length grant is Retain and the physical block grant is Capacity. Native text append requests the Work of the copy first, then Retain, then Capacity, and each real allocation follows its Capacity event; no allocation precedes it. | Test |
 
 ## Dependencies
 
