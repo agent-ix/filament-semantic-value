@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "filament-canonical"
 version = "0.3.3"
-source = "git+https://github.com/agent-ix/quire-canonical?rev=6f636b267b6795ca5fa0a035f68b0cd95d30e029#6f636b267b6795ca5fa0a035f68b0cd95d30e029"
+source = "git+https://github.com/agent-ix/filament-canonical?tag=filament-canonical-v0.3.3#e30d9c2ae1f1168940bb25f731b8ee55bb1e896d"
 dependencies = [
  "filament-canonical-derive",
  "ryu-js",
@@ -85,7 +85,7 @@ dependencies = [
 [[package]]
 name = "filament-canonical-derive"
 version = "0.3.0"
-source = "git+https://github.com/agent-ix/quire-canonical?rev=6f636b267b6795ca5fa0a035f68b0cd95d30e029#6f636b267b6795ca5fa0a035f68b0cd95d30e029"
+source = "git+https://github.com/agent-ix/filament-canonical?tag=filament-canonical-v0.3.3#e30d9c2ae1f1168940bb25f731b8ee55bb1e896d"
 dependencies = [
  "proc-macro2",
  "quote",
