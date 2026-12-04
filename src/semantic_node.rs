@@ -7,8 +7,8 @@
 //! caller; this module holds only what a backend handed admitted keys raises.
 
 use alloc::collections::BTreeSet;
+use filament_canonical::Limits;
 use filament_exact::Integer;
-use quire_canonical::Limits;
 
 /// The strict reader's `refused { code: invalid_semantic_graph }`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
@@ -122,14 +122,14 @@ pub enum IdentityRefusal {
     NonCanonical,
 }
 
-impl From<quire_canonical::Error> for IdentityRefusal {
-    fn from(error: quire_canonical::Error) -> Self {
+impl From<filament_canonical::Error> for IdentityRefusal {
+    fn from(error: filament_canonical::Error) -> Self {
         match error {
-            quire_canonical::Error::Limit(limit) => Self::InputBytes {
+            filament_canonical::Error::Limit(limit) => Self::InputBytes {
                 bound: limit.bound,
                 required: limit.required,
             },
-            quire_canonical::Error::Allocation { requested } => Self::Allocation { requested },
+            filament_canonical::Error::Allocation { requested } => Self::Allocation { requested },
             _ => Self::NonCanonical,
         }
     }

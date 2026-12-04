@@ -20,7 +20,7 @@ filament-exact = { git = "https://github.com/agent-ix/filament-exact", rev = "ce
 ix-trace-rs = { version = "0.1", git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2" }
 # The one RFC 8785 encoder, without `std`, for bounded measurement of
 # structural compound-unit terms.
-quire-canonical = { version = "0.3", git = "https://github.com/agent-ix/quire-canonical", rev = "cfa18d4abcd14bf944d7c99e8eec8be5ccf0c860", default-features = false }
+filament-canonical = { version = "0.3", git = "https://github.com/agent-ix/quire-canonical", rev = "d03e0b632ba7bccbcc5765ab74687ec21cac1649", default-features = false }
 thiserror = { version = "2.0.20", default-features = false }
 # Native shared enum owners, including fallible sized construction.
 triomphe = { version = "=0.1.17", default-features = false }

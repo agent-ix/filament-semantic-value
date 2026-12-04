@@ -297,9 +297,9 @@ impl<'a, E> NativeFunding<'a, E> {
     pub(crate) fn canonical<T>(
         &self,
         operation: impl FnOnce(
-            &mut dyn quire_canonical::Reservation,
-        ) -> Result<T, quire_canonical::Error>,
-    ) -> Result<Result<T, quire_canonical::Error>, FundingFailure<E>> {
+            &mut dyn filament_canonical::Reservation,
+        ) -> Result<T, filament_canonical::Error>,
+    ) -> Result<Result<T, filament_canonical::Error>, FundingFailure<E>> {
         let mut reservation = CanonicalReservation {
             funding: self,
             failure: None,
@@ -587,32 +587,32 @@ struct CanonicalReservation<'f, 'a, E> {
     funding: &'f NativeFunding<'a, E>,
     failure: Option<FundingFailure<E>>,
 }
-impl<E> quire_canonical::Reservation for CanonicalReservation<'_, '_, E> {
+impl<E> filament_canonical::Reservation for CanonicalReservation<'_, '_, E> {
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
-    fn reserve(&mut self, bytes: usize) -> Result<(), quire_canonical::ReservationDenied> {
-        self.request(quire_canonical::ReservationRequest::Capacity { bytes })
+    fn reserve(&mut self, bytes: usize) -> Result<(), filament_canonical::ReservationDenied> {
+        self.request(filament_canonical::ReservationRequest::Capacity { bytes })
     }
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
     fn request(
         &mut self,
-        request: quire_canonical::ReservationRequest,
-    ) -> Result<(), quire_canonical::ReservationDenied> {
+        request: filament_canonical::ReservationRequest,
+    ) -> Result<(), filament_canonical::ReservationDenied> {
         if self.failure.is_some() {
-            return Err(quire_canonical::ReservationDenied);
+            return Err(filament_canonical::ReservationDenied);
         }
         let result = match request {
-            quire_canonical::ReservationRequest::Capacity { bytes } => {
+            filament_canonical::ReservationRequest::Capacity { bytes } => {
                 self.funding.allocation(bytes)
             }
-            quire_canonical::ReservationRequest::Work { units, .. } => self.funding.work(units),
-            quire_canonical::ReservationRequest::Initialized { bytes, .. } => {
+            filament_canonical::ReservationRequest::Work { units, .. } => self.funding.work(units),
+            filament_canonical::ReservationRequest::Initialized { bytes, .. } => {
                 self.funding.initialize(bytes)
             }
-            _ => return Err(quire_canonical::ReservationDenied),
+            _ => return Err(filament_canonical::ReservationDenied),
         };
         result.map_err(|error| {
             self.failure = Some(error);
-            quire_canonical::ReservationDenied
+            filament_canonical::ReservationDenied
         })
     }
 }

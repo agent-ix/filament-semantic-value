@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::hash::{Hash, Hasher};
 
-use quire_canonical::{
+use filament_canonical::{
     encode_with_reservation, Encode, Error, InitializedKind, LimitExceeded, LimitKind, Limits,
     Sink, WorkKind, Writer,
 };
@@ -1089,7 +1089,7 @@ fn reserve_identity<T, E>(
         .map_err(|_| refused(requested))
 }
 
-// RFC 8785 JCS: `quire-canonical` orders members itself, so field
+// RFC 8785 JCS: `filament-canonical` orders members itself, so field
 // declaration order carries no meaning.
 /// The compound-arm [`UnitId`] of exactly these structural root terms.
 /// Their FR-201 `terms` arm is encoded under `limits` solely to bound the
@@ -1839,7 +1839,7 @@ mod tests {
         for (spelling, exponent_member) in spellings {
             let exponent: Integer = spelling.parse().unwrap();
             let terms = [(&root, &exponent)];
-            let canonical = quire_canonical::to_vec(
+            let canonical = filament_canonical::to_vec(
                 &StructuralTerms::new(
                     &terms,
                     IDENTITY_LIMITS.max_bytes(),
@@ -1903,7 +1903,7 @@ mod tests {
                 (second.try_clone().unwrap(), large.try_clone().unwrap(),)
             ]))
         );
-        let canonical = quire_canonical::to_vec(
+        let canonical = filament_canonical::to_vec(
             &StructuralTerms::new(
                 &terms,
                 IDENTITY_LIMITS.max_bytes(),

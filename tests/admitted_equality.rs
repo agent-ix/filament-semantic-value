@@ -1542,9 +1542,9 @@ fn funded_stage_unit_publication_keeps_first_error_and_never_leaves_a_partial_en
 #[test]
 fn native_compound_identity_funds_nested_codec_decimal_probe_and_every_real_block() {
     use core::cell::Cell;
+    use filament_canonical::Limits;
     use filament_exact::{ValueFundingError, ValueFundingRequest};
     use filament_semantic_value::unit::{compound_unit_id, compound_unit_id_with_funding};
-    use quire_canonical::Limits;
     let root = common::nested_node();
     let exponent: Integer = "680564733841876926926749214863536422913".parse().unwrap();
     let expected = UnitId::compound(vec![(root.clone(), exponent.clone())]);
@@ -1652,13 +1652,13 @@ fn native_compound_identity_funds_nested_codec_decimal_probe_and_every_real_bloc
 )]
 #[test]
 fn native_exact_handoff_preserves_unit_identity_and_stricter_bound_before_publication() {
+    use filament_canonical::Limits;
     use filament_exact::{Outcome, ValueFundingError, ValueFundingRequest};
     use filament_semantic_value::quantity::{
         convert_quantity, evaluate_quantity_unit, HandoffRefusal, QuantityOperation,
         QuantityTarget, UnitScope,
     };
     use filament_semantic_value::semantic_node::IdentityRefusal;
-    use quire_canonical::Limits;
     let decision =
         mint_admitted_equality_decision(ReaderSeal, affine_descriptor(), &mut meter(1_000_000))
             .unwrap();
@@ -1828,11 +1828,11 @@ fn assert_native_admission<T: core::fmt::Debug + PartialEq>(
 #[trace("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 #[test]
 fn native_quantity_arithmetic_keeps_original_unit_schedule_and_each_first_stop() {
+    use filament_canonical::Limits;
     use filament_exact::{Charge, ChargePoint, Outcome};
     use filament_semantic_value::quantity::{
         evaluate_quantity_unit, evaluate_quantity_unit_with_funding, QuantityOperation,
     };
-    use quire_canonical::Limits;
     let decision =
         mint_admitted_equality_decision(ReaderSeal, affine_descriptor(), &mut meter(1_000_000))
             .unwrap();

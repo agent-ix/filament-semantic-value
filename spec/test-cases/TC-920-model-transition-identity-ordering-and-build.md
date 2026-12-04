@@ -40,7 +40,7 @@ analysis, and its evidence is recorded in the FR-120 Status section.
    receiver and arguments; compare the values, their bytes and the raw operation
    strings. Build arguments `[1]` and `[1,2]` over equal operation and receiver
    and compare.
-7. Encode each AC-4 value with `quire_canonical::to_vec` and compare to
+7. Encode each AC-4 value with `filament_canonical::to_vec` and compare to
    `canonical_bytes`; repeat under a limit one byte short.
 8. Call `new` with a limit smaller than the operation, then the receiver, then
    argument 1, each other text within it; then with every text within the limit

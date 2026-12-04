@@ -9,8 +9,8 @@
 
 use alloc::vec::Vec;
 
+use filament_canonical::{Encode, Error, Sink, Writer};
 use filament_exact::NodeKey;
-use quire_canonical::{Encode, Error, Sink, Writer};
 
 /// One step row of a refinement declaration, named by its zero-based position
 /// in the declaration node's `steps` order, which is declaration order
@@ -126,9 +126,9 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
+    use filament_canonical::{to_vec, Error, Limits};
     use filament_exact::NodeKey;
     use ix_trace_rs::trace;
-    use quire_canonical::{to_vec, Error, Limits};
 
     use super::{StepObligation, StepRowRef, StepSimulationRecord};
 
