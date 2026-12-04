@@ -158,7 +158,7 @@ fn permitting_admission_matches_the_ordinary_getter_for_empty_one_and_many() {
             .filter(|u| **u == 1)
             .count();
         assert!(
-            ones >= 1 + rows.len() + 1,
+            ones > 1 + rows.len(),
             "{} rows, {ones} unit steps",
             rows.len()
         );
