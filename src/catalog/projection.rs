@@ -10,6 +10,7 @@ use ix_trace_rs::implements;
 
 use super::{CatalogCoded, UndefinedCoded, UndefinedReason};
 use crate::declaration::{OrderedIndex, StorageFailure, StorageRequest, StorageUnit};
+use crate::incomplete::IncompleteCoded;
 use crate::native_funding::{FundingFailure, NativeFunding};
 
 /// The family has not supplied a native controlled projection implementation.
@@ -394,6 +395,19 @@ pub fn catalog_fields_with_funding<E>(
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
 ) -> Result<Result<Option<ProjectedFields>, ProjectionUnavailable>, ValueFundingError<E>> {
     run(before, |out| cause.project_catalog_fields(out))
+        .map(|result| result.map(|(present, fields)| present.map(|()| fields)))
+}
+
+/// Project semantic-incomplete catalog fields under the original diagnostic
+/// owner's work and retained-byte policy.
+/// # Errors
+/// Original caller/native storage error, or typed missing projection capability.
+#[implements("FSpec-FR-331-AC-87")]
+pub fn incomplete_fields_with_funding<E>(
+    cause: &dyn IncompleteCoded,
+    before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
+) -> Result<Result<Option<ProjectedFields>, ProjectionUnavailable>, ValueFundingError<E>> {
+    run(before, |out| cause.project_incomplete_fields(out))
         .map(|result| result.map(|(present, fields)| present.map(|()| fields)))
 }
 

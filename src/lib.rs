@@ -45,6 +45,7 @@ pub mod supplied_membership;
 pub mod supplied_stop;
 pub mod temporal;
 pub mod unit;
+pub mod value_path;
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
