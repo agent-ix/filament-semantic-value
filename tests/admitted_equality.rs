@@ -33,6 +33,7 @@ fn meter(work: u64) -> Meter {
         value_occurrences: 1_000_000,
         work_units: work,
         result_units: 1_000_000,
+        projection_bytes: 0,
     })
 }
 fn rational(n: i64) -> Rational {

@@ -1113,6 +1113,7 @@ mod funding_tests {
             value_occurrences: 16,
             work_units: 4,
             result_units: 16,
+            projection_bytes: 0,
         };
         let scope = WorkScope::new(limits);
         scope

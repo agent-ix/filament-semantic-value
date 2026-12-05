@@ -1930,6 +1930,7 @@ mod checked_invariant_tests {
             value_occurrences: 1024,
             work_units: 1024,
             result_units: 1024,
+            projection_bytes: 0,
         })
     }
 
@@ -2249,6 +2250,7 @@ mod checked_invariant_tests {
             value_occurrences: 1024,
             work_units: 1024,
             result_units: 1024,
+            projection_bytes: 0,
         });
         assert!(matches!(
             convert(

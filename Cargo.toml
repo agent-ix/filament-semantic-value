@@ -14,7 +14,7 @@ name = "filament_semantic_value"
 path = "src/lib.rs"
 
 [dependencies]
-filament-exact = { git = "https://github.com/agent-ix/filament-exact", rev = "2c22cfdc71c7506c6f1a75019cb1240281dd642c" }
+filament-exact = { git = "https://github.com/agent-ix/filament-exact", rev = "e4bc5a43401261c286e2bd1fe338ee0246b087cb" }
 # Procedural macros are used only while compiling requirement markers; this
 # contributes no runtime or `no_std` API dependency.
 ix-trace-rs = { version = "0.1", git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2" }
@@ -35,7 +35,7 @@ test-support = []
 
 [dev-dependencies]
 # Step-order replay helpers (Exact FR-419), enabled for tests only.
-filament-exact = { git = "https://github.com/agent-ix/filament-exact", rev = "2c22cfdc71c7506c6f1a75019cb1240281dd642c", features = ["funding-replay"] }
+filament-exact = { git = "https://github.com/agent-ix/filament-exact", rev = "e4bc5a43401261c286e2bd1fe338ee0246b087cb", features = ["funding-replay"] }
 fsv-failing-allocator = { path = "tests/failing-allocator" }
 allocation-counter = "0.8"
 syn = { version = "3.0.6", features = ["full"] }

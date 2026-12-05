@@ -37,6 +37,7 @@ fn meter() -> Meter {
         value_occurrences: 1024,
         work_units: 1024,
         result_units: 1024,
+        projection_bytes: 0,
     })
 }
 
@@ -57,6 +58,7 @@ fn tight_meter(
         value_occurrences,
         work_units,
         result_units,
+        projection_bytes: 0,
     })
 }
 

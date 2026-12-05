@@ -753,6 +753,7 @@ fn same_slots(left: &[FieldValue], right: &[FieldValue]) -> bool {
 }
 
 /// Compare maps with the kernel's order-independent relation.
+#[implements("FR-106-AC-14")]
 fn same_map_value(left: &Value, right: &Value) -> bool {
     let mut meter = Meter::new(ScalarLimits {
         integer_bits: u64::MAX,
@@ -765,6 +766,7 @@ fn same_map_value(left: &Value, right: &Value) -> bool {
         value_occurrences: u64::MAX,
         work_units: u64::MAX,
         result_units: u64::MAX,
+        projection_bytes: 0,
     });
     matches!(
         planned_equality(left, right, &mut meter),
@@ -1087,6 +1089,7 @@ mod tests {
             value_occurrences: 16,
             work_units: 4,
             result_units: 16,
+            projection_bytes: 0,
         };
         let scope = WorkScope::new(limits);
         let mut prefix = scope.meter();
@@ -1215,6 +1218,7 @@ mod tests {
             value_occurrences: 1024,
             work_units,
             result_units: 1024,
+            projection_bytes: 0,
         }
     }
 

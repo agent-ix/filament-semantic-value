@@ -1250,6 +1250,7 @@ mod tests {
             value_occurrences: 1024,
             work_units: 1024,
             result_units: 1024,
+            projection_bytes: 0,
         });
         assert_eq!(
             compare_enum(ComparisonOperator::Equal, &left, &right, &mut meter),
@@ -1297,6 +1298,7 @@ mod tests {
             value_occurrences: 1024,
             work_units: 1024,
             result_units: 1024,
+            projection_bytes: 0,
         });
 
         for declaration in [&changed, &reordered, &other_owner, &unordered] {
