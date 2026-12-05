@@ -6,8 +6,9 @@ use filament_exact::{
     Integer, ObjectId, ObjectReference, Rational, ValueFundingError, ValueFundingRequest,
 };
 use filament_semantic_value::catalog::projection::{
-    catalog_fields_with_funding, undefined_catalog_code_with_funding,
-    undefined_record_with_funding, FieldFormatter, ProjectionFailure, ProjectionUnavailable,
+    catalog_fields_with_funding, incomplete_fields_with_funding,
+    undefined_catalog_code_with_funding, undefined_record_with_funding, FieldFormatter,
+    ProjectionFailure, ProjectionUnavailable,
 };
 use filament_semantic_value::catalog::{
     CatalogCode, CatalogCoded, UndefinedCoded, UndefinedReason, UndefinedRecord,
@@ -396,7 +397,7 @@ fn every_projection_stop_precedes_later_actions_and_real_allocations() {
     );
 }
 
-#[trace("FR-138-AC-3", "FR-138-AC-4")]
+#[trace("FR-138-AC-3", "FR-138-AC-4", "FSpec-FR-331-AC-87")]
 #[test]
 fn native_projection_latches_ignored_errors_and_preserves_missing_empty_and_incomplete() {
     #[derive(Debug)]
@@ -470,7 +471,10 @@ fn native_projection_latches_ignored_errors_and_preserves_missing_empty_and_inco
     );
     let cause: &dyn IncompleteCoded = &UnavailableObservation::new(37);
     fsv_failing_allocator::begin_counting();
-    assert_eq!(cause.catalog_fields(), None);
+    assert_eq!(
+        incomplete_fields_with_funding(cause, &mut |_| Ok::<_, Stop>(())),
+        Ok(Ok(None))
+    );
     assert_eq!(cause.occurrence_index(), Some(37));
     assert_eq!(fsv_failing_allocator::end_counting(), 0);
     assert_eq!(
