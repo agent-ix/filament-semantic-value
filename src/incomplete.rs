@@ -94,7 +94,7 @@ impl UnavailableObservation {
                 error: IdentityCopyError::Capacity { requested },
             });
         };
-        let mut funding = NativeFunding::new(before);
+        let funding = NativeFunding::new(before);
         if let Err(error) = funding.push(&mut prefix.steps, ValuePathStep::Index(index)) {
             return Err(IncompletePathFailure {
                 cause: self,
@@ -170,6 +170,7 @@ impl<E> IncompletePathFailure<E> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
     use filament_exact::{IdentityCopyError, ValueFundingRequest};
@@ -211,6 +212,56 @@ mod tests {
             Some(ValuePathStep::Index(index))
                 if *index == u64::try_from(source_position).expect("fixture index fits u64")
         ));
+    }
+
+    fn assert_rich_prefix_preserved(path: &RuntimeValuePath) {
+        use crate::value_path::{InvocationBinding, InvocationDocumentRef, InvocationIdentity};
+
+        assert!(matches!(
+            &path.subject,
+            ValuePathSubject::Invocation {
+                invocation: InvocationIdentity::Document(document),
+                binding: InvocationBinding::Result,
+            } if document.authority == "authority"
+                && document.identity == "document"
+                && document.revision_namespace == "revision-space"
+                && document.revision == "revision"
+        ));
+        assert!(matches!(path.steps.first(), Some(ValuePathStep::Index(2))));
+        assert!(matches!(
+            path.steps.get(1),
+            Some(ValuePathStep::MapKey(filament_exact::Value::Boolean(true)))
+        ));
+        assert!(matches!(
+            path.steps.get(2),
+            Some(ValuePathStep::Member(name)) if name == "items"
+        ));
+        assert!(matches!(path.steps.get(3), Some(ValuePathStep::Index(3))));
+    }
+
+    fn rich_path() -> RuntimeValuePath {
+        use crate::value_path::{InvocationBinding, InvocationDocumentRef, InvocationIdentity};
+
+        RuntimeValuePath {
+            observation: crate::value_path::ObservationIdentity {
+                authority: String::from("native"),
+                identity: String::from("run-1"),
+            },
+            subject: ValuePathSubject::Invocation {
+                invocation: InvocationIdentity::Document(InvocationDocumentRef {
+                    authority: String::from("authority"),
+                    identity: String::from("document"),
+                    revision_namespace: String::from("revision-space"),
+                    revision: String::from("revision"),
+                }),
+                binding: InvocationBinding::Result,
+            },
+            steps: vec![
+                ValuePathStep::Index(2),
+                ValuePathStep::MapKey(filament_exact::Value::Boolean(true)),
+                ValuePathStep::Member(String::from("items")),
+            ],
+        }
     }
 
     /// Trace: FSpec-FR-145-AC-15.
@@ -284,6 +335,17 @@ mod tests {
             .expect("the already-capacious append needs one work unit");
         assert_eq!(work_units, 1);
         assert_attached_path(incomplete.value_path().expect("path was attached"), 0);
+    }
+
+    /// Trace: FSpec-FR-145-AC-15, FSpec-FR-331-AC-87.
+    #[trace("FSpec-FR-145-AC-15", "FSpec-FR-331-AC-87")]
+    #[test]
+    fn funded_path_append_preserves_typed_key_index_and_four_label_root() {
+        let incomplete = UnavailableObservation::new(1)
+            .attach_value_path(rich_path(), 3, &mut |_| Ok::<(), ()>(()))
+            .expect("owner funds terminal path step");
+        assert_eq!(incomplete.index(), 1);
+        assert_rich_prefix_preserved(incomplete.value_path().expect("path attached"));
     }
 
     /// Trace: FSpec-FR-145-AC-15, FSpec-FR-331-AC-87.
