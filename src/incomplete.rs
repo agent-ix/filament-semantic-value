@@ -215,7 +215,7 @@ mod tests {
     }
 
     fn assert_rich_prefix_preserved(path: &RuntimeValuePath) {
-        use crate::value_path::{InvocationBinding, InvocationDocumentRef, InvocationIdentity};
+        use crate::value_path::{InvocationBinding, InvocationIdentity};
 
         assert!(matches!(
             &path.subject,
