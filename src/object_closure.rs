@@ -753,6 +753,7 @@ fn same_slots(left: &[FieldValue], right: &[FieldValue]) -> bool {
 }
 
 /// Compare maps with the kernel's order-independent relation.
+#[implements("FR-106-AC-14")]
 fn same_map_value(left: &Value, right: &Value) -> bool {
     let mut meter = Meter::new(ScalarLimits {
         integer_bits: u64::MAX,
