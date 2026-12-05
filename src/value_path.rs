@@ -4,7 +4,7 @@
 use crate::provenance::OccurrenceKey;
 use alloc::string::String;
 use alloc::vec::Vec;
-use filament_exact::{ObjectReference, Value};
+use filament_exact::{ObjectReference, UniverseId, Value};
 use ix_trace_rs::implements;
 
 /// FSpec FR-207's selected observation identity.
@@ -74,7 +74,7 @@ pub enum ValuePathSubject {
         binding: InvocationBinding,
     },
     /// A population in the named universe.
-    Population(String),
+    Population(UniverseId),
     /// A collection built at this expression occurrence.
     Built(OccurrenceKey),
 }

@@ -5,13 +5,12 @@
 //! charge. Evaluation families also preserve semantic incompleteness with its
 //! original cause, source path, and owner-funded catalog projection.
 
-use core::alloc::Layout;
-
-use filament_exact::{length_amount, IdentityCopyError, ValueFundingError, ValueFundingRequest};
+use filament_exact::{IdentityCopyError, ValueFundingError, ValueFundingRequest};
 use ix_trace_rs::implements;
 
 use crate::catalog::projection::{FieldFormatter, ProjectionFailure, ProjectionUnavailable};
 use crate::catalog::{CatalogCode, Category};
+use crate::native_funding::NativeFunding;
 use crate::value_path::{RuntimeValuePath, ValuePathStep};
 
 /// A family-owned incomplete cause (ADR-013 O-16/O-17).
@@ -95,71 +94,14 @@ impl UnavailableObservation {
                 error: IdentityCopyError::Capacity { requested },
             });
         };
-        let Some(next_len) = prefix.steps.len().checked_add(1) else {
+        let mut funding = NativeFunding::new(before);
+        if let Err(error) = funding.push(&mut prefix.steps, ValuePathStep::Index(index)) {
             return Err(IncompletePathFailure {
                 cause: self,
                 path_prefix: prefix,
-                error: IdentityCopyError::Capacity {
-                    requested: usize::MAX,
-                },
-            });
-        };
-        let Ok(required) = Layout::array::<ValuePathStep>(next_len) else {
-            return Err(IncompletePathFailure {
-                cause: self,
-                path_prefix: prefix,
-                error: IdentityCopyError::Capacity {
-                    requested: usize::MAX,
-                },
-            });
-        };
-        if let Err(error) = before(ValueFundingRequest::Work {
-            units: length_amount(next_len),
-        }) {
-            return Err(IncompletePathFailure {
-                cause: self,
-                path_prefix: prefix,
-                error: IdentityCopyError::Policy(error),
+                error: error.into_value(),
             });
         }
-        if let Err(error) = before(ValueFundingRequest::InitializePayload {
-            initialized_bytes: core::mem::size_of::<ValuePathStep>(),
-        }) {
-            return Err(IncompletePathFailure {
-                cause: self,
-                path_prefix: prefix,
-                error: IdentityCopyError::Policy(error),
-            });
-        }
-        if next_len > prefix.steps.capacity() {
-            let capacity = prefix.steps.capacity().saturating_mul(2).max(next_len);
-            let Ok(allocation) = Layout::array::<ValuePathStep>(capacity) else {
-                return Err(IncompletePathFailure {
-                    cause: self,
-                    path_prefix: prefix,
-                    error: IdentityCopyError::Capacity {
-                        requested: usize::MAX,
-                    },
-                });
-            };
-            let bytes = allocation.size().max(required.size());
-            if let Err(error) = before(ValueFundingRequest::Reserve { bytes }) {
-                return Err(IncompletePathFailure {
-                    cause: self,
-                    path_prefix: prefix,
-                    error: IdentityCopyError::Policy(error),
-                });
-            }
-            let additional = capacity - prefix.steps.len();
-            if prefix.steps.try_reserve_exact(additional).is_err() {
-                return Err(IncompletePathFailure {
-                    cause: self,
-                    path_prefix: prefix,
-                    error: IdentityCopyError::Allocation { requested: bytes },
-                });
-            }
-        }
-        prefix.steps.push(ValuePathStep::Index(index));
         self.value_path = Some(prefix);
         Ok(self)
     }
@@ -228,7 +170,6 @@ impl<E> IncompletePathFailure<E> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
     use filament_exact::{IdentityCopyError, ValueFundingRequest};
@@ -247,9 +188,29 @@ mod tests {
                 authority: String::from("native"),
                 identity: String::from("run-1"),
             },
-            subject: ValuePathSubject::Population(String::from("Senders")),
+            subject: ValuePathSubject::Population(crate::test_identity::universe(1)),
             steps: vec![ValuePathStep::Member(String::from("items"))],
         }
+    }
+
+    fn assert_attached_path(path: &RuntimeValuePath, source_position: usize) {
+        assert_eq!(path.observation.authority, "native");
+        assert_eq!(path.observation.identity, "run-1");
+        assert!(matches!(
+            &path.subject,
+            ValuePathSubject::Population(universe)
+                if universe == &crate::test_identity::universe(1)
+        ));
+        assert_eq!(path.steps.len(), 2);
+        assert!(matches!(
+            path.steps.first(),
+            Some(ValuePathStep::Member(name)) if name == "items"
+        ));
+        assert!(matches!(
+            path.steps.last(),
+            Some(ValuePathStep::Index(index))
+                if *index == u64::try_from(source_position).expect("fixture index fits u64")
+        ));
     }
 
     /// Trace: FSpec-FR-145-AC-15.
@@ -284,9 +245,7 @@ mod tests {
                 .expect("owner funds terminal path step");
             assert_eq!(incomplete.index(), index);
             let value_path = incomplete.value_path().expect("path was attached");
-            assert!(
-                matches!(value_path.steps.last(), Some(ValuePathStep::Index(position)) if *position == u64::try_from(index).unwrap())
-            );
+            assert_attached_path(value_path, index);
             assert!(matches!(
                 events.first(),
                 Some(ValueFundingRequest::Work { .. })
@@ -299,10 +258,32 @@ mod tests {
             .attach_value_path(path(), 3, &mut |_| Ok::<(), ()>(()))
             .expect("owner funds mapped source position");
         assert_eq!(mapped.index(), 1);
-        assert!(matches!(
-            mapped.value_path().and_then(|path| path.steps.last()),
-            Some(ValuePathStep::Index(3))
-        ));
+        assert_attached_path(mapped.value_path().expect("mapped path retained"), 3);
+    }
+
+    /// Trace: FSpec-FR-145-AC-15, FSpec-FR-331-AC-87.
+    #[trace("FSpec-FR-145-AC-15", "FSpec-FR-331-AC-87")]
+    #[test]
+    fn funded_path_append_uses_one_work_unit_when_capacity_is_already_admitted() {
+        let mut prefix = path();
+        prefix.steps.reserve(1);
+        let mut work_units = 0_u64;
+        let mut fund = |event| match event {
+            ValueFundingRequest::Work { units } => {
+                work_units += units;
+                if work_units > 1 {
+                    Err("unneeded-work")
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        };
+        let incomplete = UnavailableObservation::new(0)
+            .attach_value_path(prefix, 0, &mut fund)
+            .expect("the already-capacious append needs one work unit");
+        assert_eq!(work_units, 1);
+        assert_attached_path(incomplete.value_path().expect("path was attached"), 0);
     }
 
     /// Trace: FSpec-FR-145-AC-15, FSpec-FR-331-AC-87.
