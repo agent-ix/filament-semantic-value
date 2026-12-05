@@ -36,6 +36,7 @@ fn limits() -> ScalarLimits {
         value_occurrences: 1024,
         work_units: 1024,
         result_units: 1024,
+        projection_bytes: 0,
     }
 }
 fn meter() -> Meter {

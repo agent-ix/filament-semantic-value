@@ -7487,6 +7487,7 @@ mod native_type_tests {
             value_occurrences: u64::MAX,
             work_units: u64::MAX,
             result_units: u64::MAX,
+            projection_bytes: 0,
         });
         assert!(matches!(
             equality.evaluate(
@@ -7869,6 +7870,7 @@ mod native_type_tests {
             value_occurrences: u64::MAX,
             work_units: u64::MAX,
             result_units: u64::MAX,
+            projection_bytes: 0,
         });
         match filament_exact::admit_text(&payload, &text_type(), &mut meter) {
             Outcome::Completed(text) => Value::Text(text),
@@ -8267,6 +8269,7 @@ mod checked_invariant_tests {
             value_occurrences: 1024,
             work_units: 1024,
             result_units: 1024,
+            projection_bytes: 0,
         })
     }
 
@@ -8339,6 +8342,7 @@ mod checked_invariant_tests {
             value_occurrences: 1024,
             work_units: 1024,
             result_units: 0,
+            projection_bytes: 0,
         });
         let prior_stop = exhausted
             .charge(Charge::new(ChargePoint::CompositeResultRetain).results(1))
@@ -9995,6 +9999,7 @@ mod nested_conformance_tests {
             value_occurrences: 1024,
             work_units: 1024,
             result_units: 1024,
+            projection_bytes: 0,
         })
     }
 

@@ -121,7 +121,8 @@ fn native_union_positions_preserve_released_leaf_kinds_and_equality() {
                 unit_edges: u64::MAX,
                 value_occurrences: u64::MAX,
                 work_units: u64::MAX,
-                result_units: u64::MAX
+                result_units: u64::MAX,
+                projection_bytes: 0,
             })
         ),
         filament_exact::Outcome::Completed(true)
@@ -711,6 +712,7 @@ fn registry_binding_drives_identifier_key_order_and_checked_equality() {
         value_occurrences: u64::MAX,
         work_units: u64::MAX,
         result_units: u64::MAX,
+        projection_bytes: 0,
     });
     assert!(matches!(
         equality.evaluate(&env, &rect, &same, &mut meter),
@@ -826,6 +828,7 @@ fn registry_evaluation_orders_payloads_and_propagates_first_stop() {
             value_occurrences: u64::MAX,
             work_units: u64::MAX,
             result_units: u64::MAX,
+            projection_bytes: 0,
         })
     };
     let visits = RefCell::new(Vec::new());
