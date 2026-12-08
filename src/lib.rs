@@ -30,6 +30,7 @@ pub mod loss;
 pub mod memory;
 pub mod model_transition;
 mod native_funding;
+pub mod node_table;
 pub mod object_closure;
 pub mod protocol;
 pub mod provenance;

@@ -63,3 +63,12 @@ pub fn nested_node() -> NodeKey {
 pub fn effective_child(owner: EffectiveId, n: u64) -> EffectiveId {
     fixture_effective(Some(owner), "fsv-test", format!("Member{n:03}"))
 }
+
+/// A node of `package` whose path is `text` and then the node `child`.
+pub fn node_over(package: &str, text: &str, child: NodeKey, ordinal: u64) -> NodeKey {
+    fixture_node(
+        package,
+        vec![PathSegment::Text(text.into()), PathSegment::Node(child)],
+        ordinal,
+    )
+}
