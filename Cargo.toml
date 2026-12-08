@@ -28,6 +28,10 @@ triomphe = { version = "=0.1.17", default-features = false }
 trybox = { version = "=0.1.2", default-features = false }
 
 [features]
+default = ["std"]
+# Shares one node table across a `node_table::scoped` call (FR-140). It links
+# no `std` item; without it every key is written in full.
+std = []
 json-object = ["filament-exact/json-object"]
 # The test-only reservation permit of `SuppliedRun`. Only a `[dev-dependencies]`
 # entry enables it.

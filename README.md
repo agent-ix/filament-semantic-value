@@ -85,6 +85,7 @@ more storage; it cannot provide a declaration result or inject an
 | `fairness`, `model_transition` | checked property and fairness values, and the applied operation a transition system steps by, in canonical RFC 8785 form |
 | `stop`, `loss`, `location` | how a computation ends, what it dropped, and where |
 | `call`, `checking`, `definition`, `semantic_node` | refusal vocabularies and admission limits that callers and backends share |
+| `node_table` | shared `Debug` text that writes each structural node once; the `std` feature, on by default, turns sharing on |
 
 ## Filament ecosystem
 

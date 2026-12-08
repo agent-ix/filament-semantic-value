@@ -3,6 +3,9 @@
 
 use core::fmt;
 use filament_exact::{NodeKey, Origin, Role};
+use ix_trace_rs::implements;
+
+use crate::node_table::{DebugTable, DebugWith, NodeKeyDebug};
 
 /// An occurrence key: structural node identity plus role and ordinal.
 /// filament:canonical
@@ -32,6 +35,19 @@ impl OccurrenceKey {
     /// Role and ordinal.
     pub fn origin(&self) -> &Origin {
         &self.origin
+    }
+}
+
+/// The node is written through [`NodeKeyDebug`]: as its position in the
+/// enclosing [`scoped`](crate::node_table::scoped) table, or as its complete
+/// identity on its own.
+impl DebugWith for OccurrenceKey {
+    #[implements("FR-140-AC-9")]
+    fn fmt_with(&self, f: &mut fmt::Formatter<'_>, table: &DebugTable) -> fmt::Result {
+        f.debug_struct("OccurrenceKey")
+            .field("node", &NodeKeyDebug(self.node(), table))
+            .field("origin", self.origin())
+            .finish()
     }
 }
 
