@@ -99,7 +99,7 @@ source = "git+https://github.com/agent-ix/filament-exact?rev=126fb3e343d1f54243a
 dependencies = [
  "allocator-api2",
  "arrayvec",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "num-bigint",
  "num-integer",
  "num-traits",
@@ -122,7 +122,7 @@ dependencies = [
  "filament-canonical",
  "filament-exact",
  "fsv-failing-allocator",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.3",
  "syn",
  "thiserror",
  "triomphe",
@@ -153,6 +153,11 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "ix-trace-rs"
 version = "0.1.2"
 source = "git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.2#e29cc07f70394ff018884d12406c1e150bded5f4"
+
+[[package]]
+name = "ix-trace-rs"
+version = "0.1.3"
+source = "git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.3#9eef9db8656726039e56b185b4905a9b832e290d"
 
 [[package]]
 name = "libc"
