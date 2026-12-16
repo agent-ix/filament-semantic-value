@@ -2,7 +2,7 @@
 name = "filament-semantic-value"
 version = "0.1.6"
 edition = "2021"
-rust-version = "1.98"
+rust-version = "1.98.1"
 description = "The shared no_std semantic-value leaf: runtime semantic values over the filament-exact kernel."
 authors = ["Agent IX <peter@agent-ix.ai>"]
 license = "AGPL-3.0-or-later"
