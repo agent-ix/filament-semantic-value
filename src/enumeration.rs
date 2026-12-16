@@ -513,7 +513,7 @@ impl EnumMemberIndex {
                 &mut |amount| funding.work(amount),
                 compare,
                 (|entries| funding.reserve(entries, 1), &mut |bytes| {
-                    funding.initialize(bytes)
+                    funding.initialize(filament_exact::ValueRetention::Kept, bytes)
                 }),
                 build,
                 crate::declaration::ExistingEntry::Replace,
@@ -543,7 +543,7 @@ impl EnumMemberIndex {
             },
             (
                 |entries, additional| funding.reserve(entries, additional),
-                &mut |bytes| funding.initialize(bytes),
+                &mut |bytes| funding.initialize(filament_exact::ValueRetention::Kept, bytes),
             ),
         )?;
         detached.insert_candidate(
@@ -551,7 +551,7 @@ impl EnumMemberIndex {
             &mut |amount| funding.work(amount),
             compare,
             (|entries| funding.reserve(entries, 1), &mut |bytes| {
-                funding.initialize(bytes)
+                funding.initialize(filament_exact::ValueRetention::Kept, bytes)
             }),
             build,
             crate::declaration::ExistingEntry::Replace,

@@ -86,7 +86,7 @@ impl Ledger {
                         None
                     }
                 }
-                ValueFundingRequest::InitializePayload { initialized_bytes } => {
+                ValueFundingRequest::InitializePayload { initialized_bytes, .. } => {
                     if initialized_bytes > self.max_init - self.init {
                         Some(Stop {
                             channel: "init",
@@ -724,7 +724,7 @@ fn borrowed_seed_denials_preserve_original_prefix_and_never_return_partial_succe
                 < 17 + events
                     .iter()
                     .filter_map(|e| {
-                        if let ValueFundingRequest::InitializePayload { initialized_bytes } = e {
+                        if let ValueFundingRequest::InitializePayload { initialized_bytes, .. } = e {
                             Some(*initialized_bytes)
                         } else if let ValueFundingRequest::InitializeInteger {
                             previous_limbs32,
@@ -1519,7 +1519,7 @@ fn row_copy_admits_actual_children_before_each_written_slot_and_reuses_capacity(
         17 + 3 * (one_budget.borrow().init - 17)
     );
     let matching = |events: &[ValueFundingRequest]| {
-        events.iter().filter(|event| matches!(event, ValueFundingRequest::InitializePayload { initialized_bytes } if *initialized_bytes == slot)).count()
+        events.iter().filter(|event| matches!(event, ValueFundingRequest::InitializePayload { initialized_bytes, .. } if *initialized_bytes == slot)).count()
     };
     assert_eq!(matching(&budget.borrow().events), 3 * matching(&one_budget.borrow().events), "each real row and child cell, including equal-size cells, repeats independently of outer capacity");
 }

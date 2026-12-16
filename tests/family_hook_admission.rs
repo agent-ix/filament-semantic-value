@@ -420,6 +420,7 @@ fn observed_allocations_follow_retain_and_capacity_in_the_exact_step_order() {
         [
             ValueFundingRequest::Work { units: 12 },
             ValueFundingRequest::InitializePayload {
+                retention: filament_exact::ValueRetention::Kept,
                 initialized_bytes: 12
             },
             ValueFundingRequest::Work { units: 0 },
@@ -446,7 +447,7 @@ fn initialized_and_reserved_byte_limits_deny_below_and_permit_at_the_measured_to
         .events
         .iter()
         .map(|event| match event {
-            ValueFundingRequest::InitializePayload { initialized_bytes } => {
+            ValueFundingRequest::InitializePayload { initialized_bytes, .. } => {
                 *initialized_bytes as u64
             }
             _ => 0,
@@ -465,7 +466,7 @@ fn initialized_and_reserved_byte_limits_deny_below_and_permit_at_the_measured_to
         (
             initialized,
             (|event: &ValueFundingRequest| match event {
-                ValueFundingRequest::InitializePayload { initialized_bytes } => {
+                ValueFundingRequest::InitializePayload { initialized_bytes, .. } => {
                     Some(*initialized_bytes as u64)
                 }
                 _ => None,

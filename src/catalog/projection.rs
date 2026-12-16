@@ -196,7 +196,8 @@ impl NativeFormatter<'_> {
             StorageRequest::new(usize::MAX, StorageUnit::Bytes),
         )?;
         self.funding.work(text.len())?;
-        self.funding.initialize(text.len())?;
+        self.funding
+            .initialize(filament_exact::ValueRetention::Kept, text.len())?;
         if let Some((additional, bytes)) = growth {
             self.funding.work(self.text.len())?;
             self.funding.allocation(bytes)?;

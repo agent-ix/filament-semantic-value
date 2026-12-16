@@ -343,7 +343,11 @@ fn terms<E: core::error::Error>(
             .map_err(|failure| control.native(failure))?;
         control
             .funding
-            .push(&mut values, (key, exponent))
+            .push_with_retention(
+                &mut values,
+                (key, exponent),
+                filament_exact::ValueRetention::Temporary,
+            )
             .map_err(|failure| control.native(failure))?;
     }
     Ok(values)
@@ -487,7 +491,7 @@ fn unit<E: core::error::Error>(
                 )?;
                 control.at(locus);
                 control
-                    .funding
+                .funding
                     .push(&mut native_path, native)
                     .map_err(|failure| control.native(failure))?;
             }

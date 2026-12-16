@@ -1090,7 +1090,7 @@ fn match_names<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>, T>
     let mut fields = Vec::new();
     for field in declared {
         funding
-            .push(&mut fields, field)
+            .push_with_retention(&mut fields, field, filament_exact::ValueRetention::Temporary)
             .map_err(slot_storage_refusal)?;
     }
     match_names_with_funding(&fields, supplied, &funding).map_err(legacy_slot_refusal)
@@ -1226,7 +1226,7 @@ pub fn fill_slots<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>>
     let mut fields = Vec::new();
     for field in declared {
         funding
-            .push(&mut fields, field)
+            .push_with_retention(&mut fields, field, filament_exact::ValueRetention::Temporary)
             .map_err(slot_storage_refusal)?;
     }
     fill_slots_with_funding(types, &fields, supplied, &funding)
@@ -2335,6 +2335,14 @@ pub(crate) trait ReservationPolicy {
 
     fn initialize(&self, _bytes: usize) -> Result<(), StorageFailure> {
         Ok(())
+    }
+
+    fn initialize_payload(
+        &self,
+        _retention: filament_exact::ValueRetention,
+        bytes: usize,
+    ) -> Result<(), StorageFailure> {
+        self.initialize(bytes)
     }
 
     fn phase(&self, _phase: StoragePhase) {}
@@ -4678,7 +4686,20 @@ impl TypeEnvironment {
         }
         impl<E> ReservationPolicy for Reservations<'_, '_, E> {
             fn initialize(&self, bytes: usize) -> Result<(), StorageFailure> {
-                self.funding.initialize(bytes).map_err(|error| {
+                self.funding
+                    .initialize(filament_exact::ValueRetention::Kept, bytes)
+                    .map_err(|error| {
+                    *self.refusal.borrow_mut() = Some(error);
+                    StorageFailure::Allocation(StorageRequest::new(bytes, StorageUnit::Bytes))
+                })
+            }
+
+            fn initialize_payload(
+                &self,
+                retention: filament_exact::ValueRetention,
+                bytes: usize,
+            ) -> Result<(), StorageFailure> {
+                self.funding.initialize(retention, bytes).map_err(|error| {
                     *self.refusal.borrow_mut() = Some(error);
                     StorageFailure::Allocation(StorageRequest::new(bytes, StorageUnit::Bytes))
                 })

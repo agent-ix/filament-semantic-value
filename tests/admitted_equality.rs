@@ -911,7 +911,7 @@ fn native_mint_late_child_denial_initializes_only_the_written_declaration_prefix
         declaration_prefix_descriptor(),
         &mut scalar,
         &mut |locus, request| {
-            if let ValueFundingRequest::InitializePayload { initialized_bytes } = request {
+            if let ValueFundingRequest::InitializePayload { initialized_bytes, .. } = request {
                 initialized += initialized_bytes;
                 slots.push((locus, initialized_bytes));
             }
@@ -973,7 +973,7 @@ fn native_mint_failed_capacity_block_initializes_no_declaration_slots() {
         input,
         &mut scalar,
         &mut |_, request| {
-            if let ValueFundingRequest::InitializePayload { initialized_bytes } = request {
+            if let ValueFundingRequest::InitializePayload { initialized_bytes, .. } = request {
                 initialized += initialized_bytes;
             }
             Ok::<_, NativeCancelled>(())

@@ -4,7 +4,9 @@
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::cmp::Ordering;
-use filament_exact::{EffectiveId, ObjectReference, ValueFundingError, ValueFundingRequest};
+use filament_exact::{
+    EffectiveId, ObjectReference, ValueFundingError, ValueFundingRequest, ValueRetention,
+};
 use ix_trace_rs::implements;
 
 use crate::declaration::{
@@ -87,16 +89,21 @@ pub(super) trait Policy<K: Ord>: ReservationPolicy {
             &mut |a, b| self.keys(a, b),
             (
                 |entries| crate::declaration::reserve_elements(entries, 1, self),
-                &mut |bytes| self.initialize(bytes),
+                &mut |bytes| self.initialize_payload(ValueRetention::Kept, bytes),
             ),
             crate::declaration::ExistingEntry::Replace,
         )?;
         Ok(())
     }
     #[implements("FR-138-AC-5", "FR-138-AC-6")]
-    fn push<T>(&self, values: &mut Vec<T>, value: T) -> Result<(), StorageFailure> {
+    fn push<T>(
+        &self,
+        values: &mut Vec<T>,
+        value: T,
+        retention: ValueRetention,
+    ) -> Result<(), StorageFailure> {
         self.work(1)?;
-        self.initialize(core::mem::size_of::<T>())?;
+        self.initialize_payload(retention, core::mem::size_of::<T>())?;
         crate::declaration::reserve_elements(values, 1, self)?;
         values.push(value);
         Ok(())
@@ -125,6 +132,14 @@ impl<R: ReservationPolicy> ReservationPolicy for Legacy<'_, R> {
     #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn initialize(&self, bytes: usize) -> Result<(), StorageFailure> {
         self.0.initialize(bytes)
+    }
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn initialize_payload(
+        &self,
+        retention: ValueRetention,
+        bytes: usize,
+    ) -> Result<(), StorageFailure> {
+        self.0.initialize_payload(retention, bytes)
     }
 }
 impl<K: Ord, R: ReservationPolicy> Policy<K> for Legacy<'_, R> {}
@@ -201,7 +216,15 @@ impl<K, E> ReservationPolicy for Controlled<'_, K, E> {
     }
     #[implements("FR-138-AC-5", "FR-138-AC-6")]
     fn initialize(&self, bytes: usize) -> Result<(), StorageFailure> {
-        self.admitted(self.funding.initialize(bytes))
+        self.initialize_payload(ValueRetention::Kept, bytes)
+    }
+    #[implements("FR-138-AC-5", "FR-138-AC-6")]
+    fn initialize_payload(
+        &self,
+        retention: ValueRetention,
+        bytes: usize,
+    ) -> Result<(), StorageFailure> {
+        self.admitted(self.funding.initialize(retention, bytes))
     }
 }
 impl<K: Ord, E> Policy<K> for Controlled<'_, K, E> {

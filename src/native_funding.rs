@@ -12,8 +12,8 @@ use core::cell::RefCell;
 use core::sync::atomic::AtomicUsize;
 use filament_exact::{
     compare_bytes_with_funding, compare_keys_with_funding, length_amount, EffectiveId,
-    IdentityCopyError, NodeKey, ObjectReference, UnitId, Value, ValueFundingRequest, ValueType,
-    VariantId,
+    IdentityCopyError, NodeKey, ObjectReference, UnitId, Value, ValueFundingRequest, ValueRetention,
+    ValueType, VariantId,
 };
 use ix_trace_rs::implements;
 use triomphe::Arc;
@@ -148,8 +148,15 @@ impl<'a, E> NativeFunding<'a, E> {
     }
 
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn initialize(&self, initialized_bytes: usize) -> Result<(), FundingFailure<E>> {
-        self.request(ValueFundingRequest::InitializePayload { initialized_bytes })
+    pub(crate) fn initialize(
+        &self,
+        retention: ValueRetention,
+        initialized_bytes: usize,
+    ) -> Result<(), FundingFailure<E>> {
+        self.request(ValueFundingRequest::InitializePayload {
+            retention,
+            initialized_bytes,
+        })
     }
 
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
@@ -168,10 +175,19 @@ impl<'a, E> NativeFunding<'a, E> {
 
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn prepare_push<T>(&self, values: &mut Vec<T>) -> Result<(), FundingFailure<E>> {
+        self.prepare_push_with_retention(values, ValueRetention::Kept)
+    }
+
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub(crate) fn prepare_push_with_retention<T>(
+        &self,
+        values: &mut Vec<T>,
+        retention: ValueRetention,
+    ) -> Result<(), FundingFailure<E>> {
         self.work(1)?;
         // The native request contract grants initialization before associated
         // growth; a refused reserve retains that granted caller prefix.
-        self.initialize(core::mem::size_of::<T>())?;
+        self.initialize(retention, core::mem::size_of::<T>())?;
         self.reserve(values, 1)
     }
 
@@ -480,6 +496,18 @@ impl<'a, E> NativeFunding<'a, E> {
         Ok(())
     }
 
+    #[implements("FR-106-AC-17")]
+    pub(crate) fn push_with_retention<T>(
+        &self,
+        values: &mut Vec<T>,
+        value: T,
+        retention: ValueRetention,
+    ) -> Result<(), FundingFailure<E>> {
+        self.prepare_push_with_retention(values, retention)?;
+        values.push(value);
+        Ok(())
+    }
+
     #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub(crate) fn shared<T>(&self, value: T) -> Result<Arc<T>, FundingFailure<E>> {
         let bytes = Layout::new::<AtomicUsize>()
@@ -529,7 +557,7 @@ impl<'a, E> NativeFunding<'a, E> {
             let request = StorageRequest::new(text.len(), StorageUnit::Bytes);
             Layout::array::<u8>(text.len()).map_err(|_| StorageFailure::Capacity(request))?;
             self.work(text.len())?;
-            self.initialize(text.len())?;
+            self.initialize(ValueRetention::Kept, text.len())?;
             self.allocation(text.len())?;
             copy.try_reserve_exact(text.len())
                 .map_err(|_| StorageFailure::Allocation(request))?;
@@ -576,7 +604,7 @@ impl<'a, E> NativeFunding<'a, E> {
             &mut |amount| self.work(amount),
             &mut |left, right| self.compare(left, right),
             (|entries| self.reserve(entries, 1), &mut |bytes| {
-                self.initialize(bytes)
+                self.initialize(ValueRetention::Kept, bytes)
             }),
             ExistingEntry::Replace,
         )
@@ -606,7 +634,7 @@ impl<E> filament_canonical::Reservation for CanonicalReservation<'_, '_, E> {
             }
             filament_canonical::ReservationRequest::Work { units, .. } => self.funding.work(units),
             filament_canonical::ReservationRequest::Initialized { bytes, .. } => {
-                self.funding.initialize(bytes)
+                self.funding.initialize(ValueRetention::Kept, bytes)
             }
             _ => return Err(filament_canonical::ReservationDenied),
         };
@@ -659,9 +687,13 @@ impl<E> filament_exact::Reservation for NumericReservation<'_, '_, E> {
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
     fn initialize_payload(
         &mut self,
+        retention: ValueRetention,
         initialized_bytes: usize,
     ) -> Result<(), filament_exact::ReservationDenied> {
-        self.admit(ValueFundingRequest::InitializePayload { initialized_bytes })
+        self.admit(ValueFundingRequest::InitializePayload {
+            retention,
+            initialized_bytes,
+        })
     }
 }
 impl<E> filament_exact::IntegerDecimalBudget for NumericReservation<'_, '_, E> {
@@ -839,7 +871,7 @@ mod tests {
         let mut events = Vec::with_capacity(32);
         let mut before = |request| {
             events.push(request);
-            if let ValueFundingRequest::InitializePayload { initialized_bytes } = request {
+            if let ValueFundingRequest::InitializePayload { initialized_bytes, .. } = request {
                 if consumed + initialized_bytes > 24 {
                     return Err(Stop(consumed));
                 }
@@ -885,6 +917,7 @@ mod tests {
                 .filter(|event| matches!(
                     event,
                     ValueFundingRequest::InitializePayload {
+                        retention: ValueRetention::Kept,
                         initialized_bytes: 8
                     }
                 ))
@@ -933,8 +966,36 @@ mod tests {
         ));
         assert!(values.is_empty());
         assert_eq!(values.capacity(), 0);
-        assert_eq!(events, [ValueFundingRequest::Work { units: 1 }, ValueFundingRequest::InitializePayload { initialized_bytes: 8 }, ValueFundingRequest::Reserve { bytes: 8 }],
+        assert_eq!(events, [ValueFundingRequest::Work { units: 1 }, ValueFundingRequest::InitializePayload { retention: ValueRetention::Kept, initialized_bytes: 8 }, ValueFundingRequest::Reserve { bytes: 8 }],
             "the native push contract admits its one slot before associated allocation; a later denial does not refund that grant");
+    }
+
+    #[trace("FR-137-AC-4", "FR-137-AC-5")]
+    #[test]
+    fn temporary_push_preserves_its_retention_role_in_the_funding_request() {
+        let mut events = Vec::with_capacity(3);
+        let mut before = |request| {
+            events.push(request);
+            Ok::<_, Stop>(())
+        };
+        let funding = NativeFunding::new(&mut before);
+        let mut values = Vec::new();
+        funding
+            .push_with_retention(&mut values, 9_u64, ValueRetention::Temporary)
+            .ok()
+            .unwrap();
+        assert_eq!(values, [9]);
+        assert_eq!(
+            events,
+            [
+                ValueFundingRequest::Work { units: 1 },
+                ValueFundingRequest::InitializePayload {
+                    retention: ValueRetention::Temporary,
+                    initialized_bytes: 8,
+                },
+                ValueFundingRequest::Reserve { bytes: 8 },
+            ]
+        );
     }
 
     #[trace("FR-137-AC-4", "FR-137-AC-5")]
