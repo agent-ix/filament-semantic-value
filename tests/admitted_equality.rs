@@ -911,7 +911,7 @@ fn native_mint_late_child_denial_initializes_only_the_written_declaration_prefix
         declaration_prefix_descriptor(),
         &mut scalar,
         &mut |locus, request| {
-            if let ValueFundingRequest::InitializePayload { initialized_bytes } = request {
+            if let ValueFundingRequest::InitializePayload { initialized_bytes, .. } = request {
                 initialized += initialized_bytes;
                 slots.push((locus, initialized_bytes));
             }
@@ -973,7 +973,7 @@ fn native_mint_failed_capacity_block_initializes_no_declaration_slots() {
         input,
         &mut scalar,
         &mut |_, request| {
-            if let ValueFundingRequest::InitializePayload { initialized_bytes } = request {
+            if let ValueFundingRequest::InitializePayload { initialized_bytes, .. } = request {
                 initialized += initialized_bytes;
             }
             Ok::<_, NativeCancelled>(())
@@ -1576,6 +1576,13 @@ fn native_compound_identity_funds_nested_codec_decimal_probe_and_every_real_bloc
         });
         let physical = fsv_failing_allocator::end_counting();
         assert_eq!(funded, Ok(ordinary));
+        assert!(trace.iter().any(|request| matches!(
+            request,
+            ValueFundingRequest::InitializePayload {
+                retention: filament_exact::ValueRetention::Temporary,
+                ..
+            }
+        )), "canonical encoder workspace is temporary");
         assert_eq!(
             physical, blocks,
             "every actual codec and copy allocation has one physical request"

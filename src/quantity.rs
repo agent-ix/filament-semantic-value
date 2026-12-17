@@ -352,7 +352,7 @@ impl UnitTable {
             &mut |amount| funding.work(amount),
             &mut |left, right| funding.compare(left, right),
             (|entries| funding.reserve(entries, 1), &mut |bytes| {
-                funding.initialize(bytes)
+                funding.initialize(filament_exact::ValueRetention::Kept, bytes)
             }),
             crate::declaration::ExistingEntry::Keep,
         )?;
@@ -373,7 +373,11 @@ impl UnitTable {
             &mut |left, right| funding.compare(left, *right).map_err(map),
             (
                 |entries| funding.reserve(entries, 1).map_err(map),
-                &mut |bytes| funding.initialize(bytes).map_err(map),
+                &mut |bytes| {
+                    funding
+                        .initialize(filament_exact::ValueRetention::Kept, bytes)
+                        .map_err(map)
+                },
             ),
             |id| {
                 let id = funding.unit_id(id).map_err(map)?;

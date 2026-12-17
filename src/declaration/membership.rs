@@ -160,7 +160,7 @@ impl<'a, R: ReservationPolicy> Frontier<'_, 'a, R> {
             .size();
         if bytes != 0 {
             self.reservation
-                .initialize(bytes)
+                .initialize_payload(filament_exact::ValueRetention::Temporary, bytes)
                 .map_err(|failure| Error::from(storage(failure, locus)))?;
         }
         reserve_elements(&mut self.pending, additional, self.reservation)

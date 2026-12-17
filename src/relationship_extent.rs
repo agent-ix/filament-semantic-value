@@ -565,6 +565,7 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
                             target: instance.target,
                             positions: instance.positions,
                         },
+                        filament_exact::ValueRetention::Kept,
                     )
                     .map_err(extent_storage)?;
             }
@@ -586,7 +587,7 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
             let mut source = reservation.begin(0..links.len()).map_err(extent_storage)?;
             while let Some(index) = reservation.next(&mut source).map_err(extent_storage)? {
                 reservation
-                    .push(&mut targets, index)
+                    .push(&mut targets, index, filament_exact::ValueRetention::Kept)
                     .map_err(extent_storage)?;
             }
             funding::sort(
@@ -618,7 +619,7 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
             let mut source = reservation.begin(0..links.len()).map_err(extent_storage)?;
             while let Some(index) = reservation.next(&mut source).map_err(extent_storage)? {
                 reservation
-                    .push(&mut sources, index)
+                    .push(&mut sources, index, filament_exact::ValueRetention::Kept)
                     .map_err(extent_storage)?;
             }
             funding::sort(
@@ -807,7 +808,7 @@ impl<P: Ord> PopulationEntry<P> {
                 }
             }
             reservation
-                .push(&mut covered, object_type)
+                .push(&mut covered, object_type, filament_exact::ValueRetention::Kept)
                 .map_err(entry_storage)?;
         }
         if covered.is_empty() {
@@ -1161,7 +1162,10 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
                         }
                     }
                     reservation
-                        .initialize(core::mem::size_of::<PopulationEntry<P>>())
+                        .initialize_payload(
+                            filament_exact::ValueRetention::Kept,
+                            core::mem::size_of::<PopulationEntry<P>>(),
+                        )
                         .map_err(manifest_storage)?;
                     reserve_elements(&mut rows, 1, reservation).map_err(manifest_storage)?;
                     reservation
@@ -1255,7 +1259,11 @@ fn build_coverage<P: Ord, R: Policy<P>>(
                 .copy_effective(actual)
                 .map_err(manifest_storage)?;
             reservation
-                .push(&mut coverage, (actual, all_complete))
+                .push(
+                    &mut coverage,
+                    (actual, all_complete),
+                    filament_exact::ValueRetention::Kept,
+                )
                 .map_err(manifest_storage)?;
         }
     }
@@ -1310,6 +1318,7 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
                         population: row.population,
                         covered_types: row.covered_types,
                     },
+                    filament_exact::ValueRetention::Kept,
                 )
                 .map_err(manifest_storage)?;
         }
@@ -1337,7 +1346,7 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
                         .map_err(manifest_storage)?
                     {
                         reservation
-                            .push(&mut row_indices, index)
+                            .push(&mut row_indices, index, filament_exact::ValueRetention::Kept)
                             .map_err(manifest_storage)?;
                         break;
                     }
@@ -1348,7 +1357,11 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
                     .copy_effective(actual)
                     .map_err(manifest_storage)?;
                 reservation
-                    .push(&mut coverage, (actual, row_indices))
+                    .push(
+                        &mut coverage,
+                        (actual, row_indices),
+                        filament_exact::ValueRetention::Kept,
+                    )
                     .map_err(manifest_storage)?;
             }
         }
@@ -1432,7 +1445,9 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
                     population,
                 ));
             }
-            policy.push(&mut complete, population).map_err(storage)?;
+            policy
+                .push(&mut complete, population, filament_exact::ValueRetention::Kept)
+                .map_err(storage)?;
         }
         funding::sort(
             &mut complete,

@@ -86,7 +86,7 @@ impl Ledger {
                         None
                     }
                 }
-                ValueFundingRequest::InitializePayload { initialized_bytes } => {
+                ValueFundingRequest::InitializePayload { initialized_bytes, .. } => {
                     if initialized_bytes > self.max_init - self.init {
                         Some(Stop {
                             channel: "init",
@@ -724,7 +724,7 @@ fn borrowed_seed_denials_preserve_original_prefix_and_never_return_partial_succe
                 < 17 + events
                     .iter()
                     .filter_map(|e| {
-                        if let ValueFundingRequest::InitializePayload { initialized_bytes } = e {
+                        if let ValueFundingRequest::InitializePayload { initialized_bytes, .. } = e {
                             Some(*initialized_bytes)
                         } else if let ValueFundingRequest::InitializeInteger {
                             previous_limbs32,
@@ -899,6 +899,7 @@ fn native_relationships_preserve_order_empty_extents_and_refusal_precedence() {
     .unwrap();
     assert_eq!(table, ordinary);
     let ordinary = RelationshipExtentStore::new(&types, &table, extents()).unwrap();
+    let extent_event_start = budget.borrow().events.len();
     let store = RelationshipExtentStore::new_with_funding(
         &types,
         &table,
@@ -909,12 +910,36 @@ fn native_relationships_preserve_order_empty_extents_and_refusal_precedence() {
     .unwrap()
     .unwrap();
     assert_eq!(store, ordinary);
+    let extent_events = budget.borrow().events[extent_event_start..].to_vec();
+    assert!(extent_events.iter().any(|event| matches!(
+        event,
+        ValueFundingRequest::InitializePayload {
+            retention: filament_exact::ValueRetention::Kept,
+            ..
+        }
+    )));
+    assert!(
+        extent_events
+            .iter()
+            .filter_map(|event| match event {
+                ValueFundingRequest::InitializePayload { retention, .. } => Some(retention),
+                _ => None,
+            })
+            .all(|retention| *retention == filament_exact::ValueRetention::Kept)
+    );
     assert_eq!(
         store
             .targets(&"ordered", &reference(1, "source"))
             .cloned()
             .collect::<Vec<_>>(),
         vec![reference(2, "b"), reference(2, "a")]
+    );
+    assert_eq!(
+        store
+            .sources(&"ordered", &reference(2, "a"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![reference(1, "source")]
     );
     assert!(store.complete(&"empty"));
     assert!(store
@@ -1519,7 +1544,7 @@ fn row_copy_admits_actual_children_before_each_written_slot_and_reuses_capacity(
         17 + 3 * (one_budget.borrow().init - 17)
     );
     let matching = |events: &[ValueFundingRequest]| {
-        events.iter().filter(|event| matches!(event, ValueFundingRequest::InitializePayload { initialized_bytes } if *initialized_bytes == slot)).count()
+        events.iter().filter(|event| matches!(event, ValueFundingRequest::InitializePayload { initialized_bytes, .. } if *initialized_bytes == slot)).count()
     };
     assert_eq!(matching(&budget.borrow().events), 3 * matching(&one_budget.borrow().events), "each real row and child cell, including equal-size cells, repeats independently of outer capacity");
 }

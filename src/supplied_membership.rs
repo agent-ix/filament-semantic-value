@@ -305,7 +305,12 @@ impl MembershipPathArena {
             parent,
             step,
             locus,
-            &mut || reservation.initialize(core::mem::size_of::<PathNode>()),
+            &mut || {
+                reservation.initialize_payload(
+                    filament_exact::ValueRetention::Kept,
+                    core::mem::size_of::<PathNode>(),
+                )
+            },
             &mut |request, bytes, moved| reservation.check_reservation(request, bytes, moved),
         )
         .map_err(PathAppendError::Admission)

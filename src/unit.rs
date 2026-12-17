@@ -197,7 +197,7 @@ fn copy_terms<E>(
         &mut |key, value| Ok((funding.node(key)?, funding.integer(value)?)),
         (
             |values, count| funding.reserve(values, count),
-            &mut |bytes| funding.initialize(bytes),
+            &mut |bytes| funding.initialize(filament_exact::ValueRetention::Kept, bytes),
         ),
     )
 }
@@ -429,7 +429,10 @@ impl Unit {
         &self,
         funding: &NativeFunding<'_, E>,
     ) -> Result<Self, FundingFailure<E>> {
-        funding.initialize(core::mem::size_of::<Self>())?;
+        funding.initialize(
+            filament_exact::ValueRetention::Kept,
+            core::mem::size_of::<Self>(),
+        )?;
         Ok(Self {
             key: funding.node(&self.key)?,
             dimension_node: funding.node(&self.dimension_node)?,
@@ -533,7 +536,10 @@ impl Unit {
             crate::native_funding::FundingFailure<E>,
         >,
     ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
-        funding.initialize(core::mem::size_of::<Self>())?;
+        funding.initialize(
+            filament_exact::ValueRetention::Kept,
+            core::mem::size_of::<Self>(),
+        )?;
         let (key, dimension_node, dimension, root, path, canonical) = build()?;
         let conversion_class = funding.node(&dimension_node)?;
         let coherence = funding.constant_rational(1)?;
@@ -1262,7 +1268,10 @@ fn compound_unit_id_core<'a, E>(
     loop {
         funding.work(1)?;
         let Some(term) = terms.next() else { break };
-        funding.prepare_push(&mut retained)?;
+        funding.prepare_push_with_retention(
+            &mut retained,
+            filament_exact::ValueRetention::Temporary,
+        )?;
         retained.push(term);
     }
     funding
@@ -1298,7 +1307,11 @@ fn compound_unit_id_core<'a, E>(
         funding.work(1)?;
         let unit = unit.clone();
         let exponent = copy_exponent(exponent)?;
-        funding.push(&mut owned, (unit, exponent))?;
+        funding.push_with_retention(
+            &mut owned,
+            (unit, exponent),
+            filament_exact::ValueRetention::Kept,
+        )?;
     }
     funding.work(1)?;
     Ok(UnitId::compound(owned))
