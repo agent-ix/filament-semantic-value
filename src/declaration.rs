@@ -6847,6 +6847,12 @@ pub enum EqualityOperator {
 }
 
 impl EqualityOperator {
+    /// Apply the written operator to a completed equality relation. Callers
+    /// propagate stops before using this decision.
+    pub fn apply_to_equality(self, equal: bool) -> bool {
+        equal == (self == Self::Equal)
+    }
+
     fn comparison(self) -> ComparisonOperator {
         match self {
             Self::Equal => ComparisonOperator::Equal,
@@ -7221,7 +7227,7 @@ impl CheckedEquality {
                 )
                 .map_err(NativeFunding::native_failure)?;
                 let equal = outcome_into_stop(outcome)?.equal();
-                return Ok(equal == (self.operator == EqualityOperator::Equal));
+                return Ok(self.operator.apply_to_equality(equal));
             }
             (
                 EqualitySchedule::Float
@@ -7308,6 +7314,23 @@ fn bounded_read(value_type: &ValueType) -> Option<ValueType> {
 /// quantity pair, from the units `units` resolves; an unresolved unit admits
 /// no conversion.
 pub fn admits_equality_conversion(
+    source: &ValueType,
+    target: &ValueType,
+    units: &UnitScope<'_>,
+) -> bool {
+    // Equal intervals already satisfy inclusion. Keep the other target
+    // families behind the general identity and conversion checks.
+    match (source, target) {
+        (ValueType::Integer, ValueType::Integer) => true,
+        (ValueType::Integer, ValueType::Int(_)) => false,
+        (ValueType::Int(from), ValueType::Integer) | (ValueType::Int(from), ValueType::Int(_)) => {
+            integer_source_admits(from.lower(), from.upper(), target)
+        }
+        _ => general_equality_conversion(source, target, units),
+    }
+}
+
+fn general_equality_conversion(
     source: &ValueType,
     target: &ValueType,
     units: &UnitScope<'_>,
@@ -7907,6 +7930,59 @@ mod native_type_tests {
 /// refuses a conforming child with `EqualityOperandSourceNotAdmitted`.
 #[implements("FR-137-AC-1", "FR-137-AC-6")]
 pub fn operand_value(
+    types: &TypeEnvironment,
+    operand: &EqualityOperand,
+    value: &Value,
+    units: &UnitScope<'_>,
+    meter: &mut Meter,
+) -> Result<Value, Stop> {
+    if let Some(result) = integer_operand(operand, value) {
+        return result.map(Value::Integer).map_err(invariant);
+    }
+    general_operand_value(types, operand, value, units, meter)
+}
+
+// The three consumers of standalone conversions share this decision. Neither
+// admission charges the semantic meter. The independently caller-funded
+// equality walk continues to use operand_value_native and its original grants.
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
+fn integer_operand(
+    operand: &EqualityOperand,
+    value: &Value,
+) -> Option<Result<Integer, CheckedInvariantCause>> {
+    let (Value::Integer(integer), Some(target)) = (value, operand.target()) else {
+        return None;
+    };
+    let integer_type = |ty: &ValueType| matches!(ty, ValueType::Integer | ValueType::Int(_));
+    if !integer_type(&operand.source) || !integer_type(target) {
+        return None;
+    }
+    if let ValueType::Int(source) = &operand.source {
+        if !integer_admitted(source, integer) {
+            return Some(Err(CheckedInvariantCause::EqualityOperandSourceNotAdmitted));
+        }
+    }
+    if let ValueType::Int(bound) = target {
+        if !integer_admitted(bound, integer) {
+            return Some(Err(CheckedInvariantCause::EqualityOperandTargetNotAdmitted));
+        }
+    }
+    Some(Ok(integer.clone()))
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
+fn integer_admitted(interval: &filament_exact::IntegerInterval, value: &Integer) -> bool {
+    interval.admit(value.clone()).is_ok()
+}
+
+#[cfg(any(test, kani))]
+mod integer_conversion;
+
+#[cfg(kani)]
+mod scalar_equality;
+
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
+fn general_operand_value(
     types: &TypeEnvironment,
     operand: &EqualityOperand,
     value: &Value,
