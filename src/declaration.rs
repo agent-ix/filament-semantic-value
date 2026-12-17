@@ -7312,6 +7312,23 @@ pub fn admits_equality_conversion(
     target: &ValueType,
     units: &UnitScope<'_>,
 ) -> bool {
+    // Equal intervals already satisfy inclusion. Keep the other target
+    // families behind the general identity and conversion checks.
+    match (source, target) {
+        (ValueType::Integer, ValueType::Integer) => true,
+        (ValueType::Integer, ValueType::Int(_)) => false,
+        (ValueType::Int(from), ValueType::Integer) | (ValueType::Int(from), ValueType::Int(_)) => {
+            integer_source_admits(from.lower(), from.upper(), target)
+        }
+        _ => general_equality_conversion(source, target, units),
+    }
+}
+
+fn general_equality_conversion(
+    source: &ValueType,
+    target: &ValueType,
+    units: &UnitScope<'_>,
+) -> bool {
     match (source, target) {
         (source, target) if source == target => true,
         // QSpec FR-154: a bounded quantity is read as `Quantity<u>`; its

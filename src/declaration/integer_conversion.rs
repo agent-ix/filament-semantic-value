@@ -191,3 +191,54 @@ mod dispatch {
         kani::cover!(source_ok && !target_ok);
     }
 }
+
+#[cfg(kani)]
+fn unexpected_general_conversion(_: &ValueType, _: &ValueType, _: &UnitScope<'_>) -> bool {
+    panic!("integer pair reached the general identity guard")
+}
+
+#[cfg(kani)]
+fn unexpected_decimal(_: &Integer, _: u64, _: &Integer) -> core::cmp::Ordering {
+    panic!("integer conversion entered decimal comparison")
+}
+
+// ValueType identity for two integer intervals compares both endpoints.
+// The old table first accepted identical types, then applied the integer
+// source inclusion rule. Compute this reference in the mathematical inputs
+// so the proof never has to traverse unrelated recursive ValueType variants.
+#[cfg(kani)]
+#[trace("FR-137-AC-1")]
+#[kani::proof]
+#[kani::stub(
+    crate::declaration::general_equality_conversion,
+    unexpected_general_conversion
+)]
+#[kani::stub(filament_exact::compare_shifted, unexpected_decimal)]
+fn integer_conversion_table() {
+    use core::mem::ManuallyDrop;
+
+    // Fix the type tags at each call site. Only the four arbitrary signed
+    // endpoints enter the solver. The old identity guard for Int compares
+    // lower and upper endpoints before the ordinary inclusion test.
+    let (a, b, c, d): (i128, i128, i128, i128) = kani::any();
+    kani::assume(a <= b && c <= d);
+    let unbounded = ManuallyDrop::new(ValueType::Integer);
+    let source = ManuallyDrop::new(ValueType::Int(
+        IntegerInterval::new(a.into(), b.into()).unwrap(),
+    ));
+    let target = ManuallyDrop::new(ValueType::Int(
+        IntegerInterval::new(c.into(), d.into()).unwrap(),
+    ));
+    let table = ManuallyDrop::new(UnitTable::default());
+    let units = ManuallyDrop::new(UnitScope::new(&table));
+    assert!(admits_equality_conversion(&unbounded, &unbounded, &units));
+    assert!(!admits_equality_conversion(&unbounded, &target, &units));
+    assert!(admits_equality_conversion(&source, &unbounded, &units));
+    let identity = a == c && b == d;
+    let old = identity || (c <= a && b <= d);
+    assert!(admits_equality_conversion(&source, &target, &units) == old);
+    kani::cover!(identity);
+    kani::cover!(old && !identity);
+    kani::cover!(a < c);
+    kani::cover!(b > d);
+}
