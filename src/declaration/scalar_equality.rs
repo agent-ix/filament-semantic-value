@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! From the checked scalar Plan route to Exact. Read results are independent
 //! of the incoming values so forwarding the original operands cannot pass.
+//! These are propagation probes. Undefined and incomplete need not be
+//! reachable for typed scalar inputs. Both reads have only a source type.
 use super::*;
 use core::{cell::Cell, mem::ManuallyDrop, ptr};
 use filament_exact::{
@@ -60,12 +62,7 @@ fn read<'a, E>(
     calls.next += 1;
     CALLS.set(Some(calls));
     match current.stop {
-        1 => Err(invariant(if index == 0 {
-            CheckedInvariantCause::EqualityOperandSourceNotAdmitted
-        } else {
-            CheckedInvariantCause::EqualityOperandTargetNotAdmitted
-        })
-        .into()),
+        1 => Err(invariant(CheckedInvariantCause::EqualityOperandSourceNotAdmitted).into()),
         2 => Err(Stop::Undefined(Undefined::DivisionByZero).into()),
         3 => Err(Incomplete {
             limit_kind: LimitKind::WorkUnits,
@@ -177,12 +174,7 @@ fn check(integer: bool) {
     let agrees = match (&*result, failed.stop) {
         (Ok(value), 0) => *value == (relation ^ negate),
         (Err(FundedStop::Semantic(Stop::Refused(Refusal::CheckedInvariant { cause }))), 1) => {
-            *cause
-                == if a.stop != 0 {
-                    CheckedInvariantCause::EqualityOperandSourceNotAdmitted
-                } else {
-                    CheckedInvariantCause::EqualityOperandTargetNotAdmitted
-                }
+            *cause == CheckedInvariantCause::EqualityOperandSourceNotAdmitted
         }
         (Err(FundedStop::Semantic(Stop::Undefined(Undefined::DivisionByZero))), 2) => true,
         (Err(FundedStop::Semantic(Stop::Incomplete(record))), 3) => {
