@@ -6847,6 +6847,12 @@ pub enum EqualityOperator {
 }
 
 impl EqualityOperator {
+    /// Apply the written operator to a completed equality relation. Callers
+    /// propagate stops before using this decision.
+    pub fn apply_to_equality(self, equal: bool) -> bool {
+        equal == (self == Self::Equal)
+    }
+
     fn comparison(self) -> ComparisonOperator {
         match self {
             Self::Equal => ComparisonOperator::Equal,
@@ -7221,7 +7227,7 @@ impl CheckedEquality {
                 )
                 .map_err(NativeFunding::native_failure)?;
                 let equal = outcome_into_stop(outcome)?.equal();
-                return Ok(equal == (self.operator == EqualityOperator::Equal));
+                return Ok(self.operator.apply_to_equality(equal));
             }
             (
                 EqualitySchedule::Float
@@ -7971,6 +7977,9 @@ fn integer_admitted(interval: &filament_exact::IntegerInterval, value: &Integer)
 
 #[cfg(any(test, kani))]
 mod integer_conversion;
+
+#[cfg(kani)]
+mod scalar_equality;
 
 #[implements("FR-137-AC-1", "FR-137-AC-6")]
 fn general_operand_value(

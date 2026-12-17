@@ -3,7 +3,7 @@ use super::*;
 use filament_exact::{IntegerInterval, ScalarLimits};
 use ix_trace_rs::trace;
 
-fn meter(limit: u64) -> Meter {
+pub(super) fn meter(limit: u64) -> Meter {
     Meter::new(ScalarLimits {
         integer_bits: limit,
         decimal_digits: limit,
