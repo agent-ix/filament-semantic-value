@@ -565,7 +565,7 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
                             target: instance.target,
                             positions: instance.positions,
                         },
-                        filament_exact::ValueRetention::Temporary,
+                        filament_exact::ValueRetention::Kept,
                     )
                     .map_err(extent_storage)?;
             }
@@ -587,7 +587,7 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
             let mut source = reservation.begin(0..links.len()).map_err(extent_storage)?;
             while let Some(index) = reservation.next(&mut source).map_err(extent_storage)? {
                 reservation
-                    .push(&mut targets, index, filament_exact::ValueRetention::Temporary)
+                    .push(&mut targets, index, filament_exact::ValueRetention::Kept)
                     .map_err(extent_storage)?;
             }
             funding::sort(
@@ -619,7 +619,7 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
             let mut source = reservation.begin(0..links.len()).map_err(extent_storage)?;
             while let Some(index) = reservation.next(&mut source).map_err(extent_storage)? {
                 reservation
-                    .push(&mut sources, index, filament_exact::ValueRetention::Temporary)
+                    .push(&mut sources, index, filament_exact::ValueRetention::Kept)
                     .map_err(extent_storage)?;
             }
             funding::sort(

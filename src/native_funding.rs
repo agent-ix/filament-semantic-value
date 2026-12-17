@@ -597,15 +597,24 @@ impl<'a, E> NativeFunding<'a, E> {
         key: K,
         value: V,
     ) -> Result<Option<V>, FundingFailure<E>> {
+        self.insert_with_retention(index, key, value, ValueRetention::Kept)
+    }
+
+    #[implements("FR-106-AC-17")]
+    pub(crate) fn insert_with_retention<K: NativeKey, V>(
+        &self,
+        index: &mut OrderedIndex<K, V>,
+        key: K,
+        value: V,
+        retention: ValueRetention,
+    ) -> Result<Option<V>, FundingFailure<E>> {
         self.work(1)?;
         index.insert_controlled(
             key,
             value,
             &mut |amount| self.work(amount),
             &mut |left, right| self.compare(left, right),
-            (|entries| self.reserve(entries, 1), &mut |bytes| {
-                self.initialize(ValueRetention::Kept, bytes)
-            }),
+            (|entries| self.reserve(entries, 1), &mut |bytes| self.initialize(retention, bytes)),
             ExistingEntry::Replace,
         )
     }
@@ -634,7 +643,7 @@ impl<E> filament_canonical::Reservation for CanonicalReservation<'_, '_, E> {
             }
             filament_canonical::ReservationRequest::Work { units, .. } => self.funding.work(units),
             filament_canonical::ReservationRequest::Initialized { bytes, .. } => {
-                self.funding.initialize(ValueRetention::Kept, bytes)
+                self.funding.initialize(ValueRetention::Temporary, bytes)
             }
             _ => return Err(filament_canonical::ReservationDenied),
         };
@@ -970,7 +979,7 @@ mod tests {
             "the native push contract admits its one slot before associated allocation; a later denial does not refund that grant");
     }
 
-    #[trace("FR-137-AC-4", "FR-137-AC-5")]
+    #[trace("FR-137-AC-4")]
     #[test]
     fn temporary_push_preserves_its_retention_role_in_the_funding_request() {
         let mut events = Vec::with_capacity(3);

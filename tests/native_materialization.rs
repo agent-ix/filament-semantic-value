@@ -899,6 +899,7 @@ fn native_relationships_preserve_order_empty_extents_and_refusal_precedence() {
     .unwrap();
     assert_eq!(table, ordinary);
     let ordinary = RelationshipExtentStore::new(&types, &table, extents()).unwrap();
+    let extent_event_start = budget.borrow().events.len();
     let store = RelationshipExtentStore::new_with_funding(
         &types,
         &table,
@@ -909,12 +910,36 @@ fn native_relationships_preserve_order_empty_extents_and_refusal_precedence() {
     .unwrap()
     .unwrap();
     assert_eq!(store, ordinary);
+    let extent_events = budget.borrow().events[extent_event_start..].to_vec();
+    assert!(extent_events.iter().any(|event| matches!(
+        event,
+        ValueFundingRequest::InitializePayload {
+            retention: filament_exact::ValueRetention::Kept,
+            ..
+        }
+    )));
+    assert!(
+        extent_events
+            .iter()
+            .filter_map(|event| match event {
+                ValueFundingRequest::InitializePayload { retention, .. } => Some(retention),
+                _ => None,
+            })
+            .all(|retention| *retention == filament_exact::ValueRetention::Kept)
+    );
     assert_eq!(
         store
             .targets(&"ordered", &reference(1, "source"))
             .cloned()
             .collect::<Vec<_>>(),
         vec![reference(2, "b"), reference(2, "a")]
+    );
+    assert_eq!(
+        store
+            .sources(&"ordered", &reference(2, "a"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![reference(1, "source")]
     );
     assert!(store.complete(&"empty"));
     assert!(store

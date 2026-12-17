@@ -246,7 +246,11 @@ impl ObjectClosure {
             funding.work(1)?;
             let mut attributes_iter = declared.iter();
             while let Some(attribute) = attributes_iter.next_with_funding(funding)? {
-                funding.push(&mut fields, attribute)?;
+                funding.push_with_retention(
+                    &mut fields,
+                    attribute,
+                    filament_exact::ValueRetention::Temporary,
+                )?;
             }
             let slots = match fill_slots_with_funding(types, &fields, attributes, funding) {
                 Ok(slots) => slots,
@@ -294,7 +298,12 @@ impl ObjectClosure {
             let Some(reference) = dangling.next() else {
                 break;
             };
-            funding.insert(&mut tolerated, reference, ())?;
+            funding.insert_with_retention(
+                &mut tolerated,
+                reference,
+                (),
+                filament_exact::ValueRetention::Temporary,
+            )?;
         }
         {
             funding.work(1)?;
@@ -450,7 +459,11 @@ impl ObjectClosure {
                 Value::Option(option) => {
                     funding.work(1)?;
                     if let Some(payload) = option.payload() {
-                        funding.push(&mut pending, payload)?;
+                        funding.push_with_retention(
+                            &mut pending,
+                            payload,
+                            filament_exact::ValueRetention::Temporary,
+                        )?;
                     }
                 }
                 Value::Composite(composite) => {
@@ -484,7 +497,11 @@ impl ObjectClosure {
                     loop {
                         funding.work(1)?;
                         let Some(entry) = original.next() else { break };
-                        funding.push(&mut entries, entry)?;
+                        funding.push_with_retention(
+                            &mut entries,
+                            entry,
+                            filament_exact::ValueRetention::Temporary,
+                        )?;
                     }
                     sort_map_entries(&mut entries, funding)?;
                     funding.work(1)?;
@@ -494,8 +511,16 @@ impl ObjectClosure {
                         let Some((key, value)) = ordered.next() else {
                             break;
                         };
-                        funding.push(&mut pending, value)?;
-                        funding.push(&mut pending, key)?;
+                        funding.push_with_retention(
+                            &mut pending,
+                            value,
+                            filament_exact::ValueRetention::Temporary,
+                        )?;
+                        funding.push_with_retention(
+                            &mut pending,
+                            key,
+                            filament_exact::ValueRetention::Temporary,
+                        )?;
                     }
                 }
             }
@@ -515,7 +540,11 @@ fn queue_present<'a, E>(
         funding.work(1)?;
         let Some(slot) = slots.next() else { break };
         if let FieldValue::Present(value) = slot {
-            funding.push(pending, value)?;
+            funding.push_with_retention(
+                pending,
+                value,
+                filament_exact::ValueRetention::Temporary,
+            )?;
         }
     }
     Ok(())
@@ -532,7 +561,11 @@ fn queue_closure_values<'a, E>(
     loop {
         funding.work(1)?;
         let Some(value) = values.next() else { break };
-        funding.push(pending, value)?;
+        funding.push_with_retention(
+            pending,
+            value,
+            filament_exact::ValueRetention::Temporary,
+        )?;
     }
     Ok(())
 }
@@ -552,7 +585,11 @@ fn sort_map_entries<E>(
     loop {
         funding.work(1)?;
         let Some(entry) = original.next() else { break };
-        funding.push(&mut scratch, *entry)?;
+        funding.push_with_retention(
+            &mut scratch,
+            *entry,
+            filament_exact::ValueRetention::Temporary,
+        )?;
     }
     let mut width = 1;
     while width < entries.len() {
@@ -1050,13 +1087,24 @@ mod tests {
             object, cause: ObjectClosureCause::DanglingReference(target),
         })) if object == owner && target == lower)
         );
+        let mut tolerated_requests = Vec::new();
         let tolerated = ObjectClosure::new_with_funding(
             &types,
             [owner_object()],
             &[lower.clone(), upper.clone()],
-            &mut |_| Ok::<_, CallerStop>(()),
+            &mut |request| {
+                tolerated_requests.push(request);
+                Ok::<_, CallerStop>(())
+            },
         )
         .unwrap();
+        assert!(tolerated_requests.iter().any(|request| matches!(
+            request,
+            ObjectClosureRequest::InitializePayload {
+                retention: filament_exact::ValueRetention::Temporary,
+                ..
+            }
+        )), "the tolerated lookup table is temporary");
         assert_eq!(tolerated.iter().count(), 1);
         let closed = ObjectClosure::new_with_funding(
             &types,

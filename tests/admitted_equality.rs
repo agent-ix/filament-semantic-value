@@ -1576,6 +1576,13 @@ fn native_compound_identity_funds_nested_codec_decimal_probe_and_every_real_bloc
         });
         let physical = fsv_failing_allocator::end_counting();
         assert_eq!(funded, Ok(ordinary));
+        assert!(trace.iter().any(|request| matches!(
+            request,
+            ValueFundingRequest::InitializePayload {
+                retention: filament_exact::ValueRetention::Temporary,
+                ..
+            }
+        )), "canonical encoder workspace is temporary");
         assert_eq!(
             physical, blocks,
             "every actual codec and copy allocation has one physical request"

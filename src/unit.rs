@@ -1307,7 +1307,11 @@ fn compound_unit_id_core<'a, E>(
         funding.work(1)?;
         let unit = unit.clone();
         let exponent = copy_exponent(exponent)?;
-        funding.push(&mut owned, (unit, exponent))?;
+        funding.push_with_retention(
+            &mut owned,
+            (unit, exponent),
+            filament_exact::ValueRetention::Kept,
+        )?;
     }
     funding.work(1)?;
     Ok(UnitId::compound(owned))
