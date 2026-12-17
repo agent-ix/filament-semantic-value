@@ -53,7 +53,7 @@ unsafe_code = "forbid"
 missing_docs = "warn"
 # `seam_probe` is a consumer-set `--cfg` (FSL FR-063); `WrongSnapshotCause`
 # carries its probe variant.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(seam_probe)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(seam_probe)", "cfg(kani)"] }
 
 [lints.clippy]
 all = "deny"

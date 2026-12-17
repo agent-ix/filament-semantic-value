@@ -7913,6 +7913,56 @@ pub fn operand_value(
     units: &UnitScope<'_>,
     meter: &mut Meter,
 ) -> Result<Value, Stop> {
+    if let Some(result) = integer_operand(operand, value) {
+        return result.map(Value::Integer).map_err(invariant);
+    }
+    general_operand_value(types, operand, value, units, meter)
+}
+
+// The three consumers of standalone conversions share this decision. Neither
+// admission charges the semantic meter. The independently caller-funded
+// equality walk continues to use operand_value_native and its original grants.
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
+fn integer_operand(
+    operand: &EqualityOperand,
+    value: &Value,
+) -> Option<Result<Integer, CheckedInvariantCause>> {
+    let (Value::Integer(integer), Some(target)) = (value, operand.target()) else {
+        return None;
+    };
+    let integer_type = |ty: &ValueType| matches!(ty, ValueType::Integer | ValueType::Int(_));
+    if !integer_type(&operand.source) || !integer_type(target) {
+        return None;
+    }
+    if let ValueType::Int(source) = &operand.source {
+        if !integer_admitted(source, integer) {
+            return Some(Err(CheckedInvariantCause::EqualityOperandSourceNotAdmitted));
+        }
+    }
+    if let ValueType::Int(bound) = target {
+        if !integer_admitted(bound, integer) {
+            return Some(Err(CheckedInvariantCause::EqualityOperandTargetNotAdmitted));
+        }
+    }
+    Some(Ok(integer.clone()))
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
+fn integer_admitted(interval: &filament_exact::IntegerInterval, value: &Integer) -> bool {
+    interval.admit(value.clone()).is_ok()
+}
+
+#[cfg(any(test, kani))]
+mod integer_conversion;
+
+#[implements("FR-137-AC-1", "FR-137-AC-6")]
+fn general_operand_value(
+    types: &TypeEnvironment,
+    operand: &EqualityOperand,
+    value: &Value,
+    units: &UnitScope<'_>,
+    meter: &mut Meter,
+) -> Result<Value, Stop> {
     crate::native_funding::semantic_permitting(|funding| {
         operand_value_native(types, operand, value, units, meter, funding)
     })
