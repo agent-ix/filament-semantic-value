@@ -306,21 +306,6 @@ impl<'a, 'cursor, E> CheckedAccounting<'a, 'cursor, E> {
         )
     }
 
-    #[implements("FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn copy_decimal(&self, value: &Decimal) -> Result<Decimal, CheckedValueError<E>> {
-        self.provider(
-            |cursor, before| {
-                filament_exact::copy_decimal_v2_with_funding(
-                    value,
-                    cursor,
-                    |ordinal| self.descriptor(ordinal),
-                    &mut |request| before(request),
-                )
-            },
-            CheckedExactError::ValueCopy,
-        )
-    }
-
     #[implements("FR-137-AC-1", "FR-137-AC-5")]
     pub(super) fn contains_rational_decimal_grid(
         &self,
@@ -378,8 +363,7 @@ impl<'a, 'cursor, E> CheckedAccounting<'a, 'cursor, E> {
             },
             CheckedExactError::Decimal,
         )?;
-        let result = outcome_into_stop(result)?;
-        self.copy_decimal(result.value())
+        Ok(outcome_into_stop(result)?.into_value())
     }
 
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
@@ -419,8 +403,7 @@ impl<'a, 'cursor, E> CheckedAccounting<'a, 'cursor, E> {
             },
             CheckedExactError::Decimal,
         )?;
-        let result = outcome_into_stop(result)?;
-        self.copy_decimal(result.value())
+        Ok(outcome_into_stop(result)?.into_value())
     }
 
     #[implements("FR-137-AC-1", "FR-137-AC-5")]

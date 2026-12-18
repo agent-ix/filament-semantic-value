@@ -331,7 +331,7 @@ impl NativeFormatter<'_> {
         self.admitted(result)
     }
     /// Render an arbitrary Integer through Exact's actual decimal owner.
-    /// No semantic Meter or replacement integer evaluator is introduced.
+    /// No semantic accounting or replacement integer evaluator is introduced.
     /// # Errors
     /// Original caller or native decimal allocation/capacity failure.
     #[implements("FR-138-AC-3", "FR-138-AC-4")]

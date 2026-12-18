@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! QSpec FR-142 quantities: exact arithmetic under normalized dimensions, explicit
-//! affine conversion through the canonical root and the named `unit.*`
-//! checkpoints through the caller's sole v2 Cursor.
+//! affine conversion through the canonical root and the events of the
+//! caller's sole v2 Cursor.
 
 use crate::declaration::{CheckedAccounting, CheckedExactError, CheckedValueError, OrderedIndex};
 use alloc::borrow::Cow;
@@ -22,9 +22,9 @@ use filament_exact::accounting_v2::{Cursor, EventDescriptor, EventKind, SizeIncr
 use filament_exact::{
     BoundedInteger, Integer, IntegerInterval, LimitKind, Quantity, RationalDomain, UnitId,
 };
-use filament_exact::{InexactTarget, Outcome, QuantityCarrier, Refusal, Undefined};
 use filament_exact::{ComparisonOperator, IllTyped, IllTypedCause};
 use filament_exact::{DecimalLoss, DecimalResult, DecimalType, IntegerPlacement, RoundingMode};
+use filament_exact::{InexactTarget, Outcome, QuantityCarrier, Refusal, Undefined};
 use filament_exact::{Rational, RationalArithmetic};
 use ix_trace_rs::implements;
 
@@ -980,8 +980,12 @@ fn integer_target_accounted<'a, E>(
     inexact_conversion: bool,
     accounting: &CheckedAccounting<'_, '_, E>,
 ) -> Result<Result<Target<'a>, IllTyped>, CheckedValueError<E>> {
-    let lower = accounting.copy_integer(domain.lower())?;
-    let upper = accounting.copy_integer(domain.upper())?;
+    let (lower, upper) = accounting.native(|funding| {
+        Ok((
+            funding.integer(domain.lower())?,
+            funding.integer(domain.upper())?,
+        ))
+    })?;
     accounting
         .native(|funding| {
             DecimalType::new_with_funding(lower, upper, 0, 0, rounding, &mut |request| {
@@ -1014,8 +1018,8 @@ pub fn compare_quantity(
     compare_quantity_with_funding(operator, left, right, cursor, describe, &mut |_| Ok(()))
 }
 
-/// Compare resolved quantities through their original Unit.* schedule and the
-/// original caller's native work, initialization and storage control.
+/// Compare resolved quantities on the caller's Cursor, with the caller's
+/// native work, initialization and storage control.
 /// # Errors
 /// The outer error retains the first caller/native failure. Eligibility,
 /// scalar resource exhaustion and semantic outcomes keep their original layer.
@@ -1035,7 +1039,7 @@ pub fn compare_quantity_with_funding<E>(
     }
 }
 
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
 pub(crate) fn compare_quantity_accounted<E>(
     operator: ComparisonOperator,
     left: UnitQuantity<'_>,
@@ -1057,7 +1061,7 @@ pub(crate) fn compare_quantity_accounted<E>(
     Ok(Ok(Outcome::Completed(operator.holds(ordering))))
 }
 
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
 pub(crate) fn evaluate_quantity_accounted<E>(
     operation: QuantityOperation<'_>,
     accounting: &CheckedAccounting<'_, '_, E>,
@@ -1083,6 +1087,7 @@ pub(crate) fn evaluate_quantity_accounted<E>(
     }
 }
 
+#[implements("FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
 fn evaluate_quantity_value_accounted<E>(
     operation: QuantityOperation<'_>,
     unit: UnitId,
@@ -1130,7 +1135,6 @@ fn evaluate_quantity_value_accounted<E>(
             accounting.power_rational(&base, exponent)?
         }
     };
-    accounting.grant(EventKind::ScalarSize, 0, 0, alloc::vec::Vec::new())?;
     retain_quantity_accounted(accounting)?;
     Ok(Quantity::new(value, unit))
 }
@@ -1151,7 +1155,7 @@ fn in_compound_accounted<'value, E>(
     }
 }
 
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
 fn read_identities_accounted<'a, E>(
     operands: impl IntoIterator<Item = UnitQuantity<'a>>,
     accounting: &CheckedAccounting<'_, '_, E>,
@@ -1179,7 +1183,7 @@ fn read_identities_accounted<'a, E>(
     Ok(())
 }
 
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
 fn visit_edges_accounted<'a, E>(
     edges: impl IntoIterator<Item = &'a UnitEdge>,
     accounting: &CheckedAccounting<'_, '_, E>,
@@ -1199,13 +1203,13 @@ fn visit_edges_accounted<'a, E>(
     Ok(())
 }
 
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
 fn retain_quantity_accounted<E>(
     accounting: &CheckedAccounting<'_, '_, E>,
 ) -> Result<(), CheckedValueError<E>> {
     accounting.grant(
         EventKind::ResultRetention,
-        1,
+        0,
         1,
         alloc::vec![SizeIncrement {
             kind: LimitKind::ValueOccurrences,
@@ -1214,7 +1218,7 @@ fn retain_quantity_accounted<E>(
     )
 }
 
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
 pub(crate) fn rational_event_accounted<E>(
     operation: RationalArithmetic<'_>,
     accounting: &CheckedAccounting<'_, '_, E>,
@@ -1238,7 +1242,13 @@ pub(crate) fn rational_event_accounted<E>(
     crate::stop::outcome_into_stop(outcome).map_err(Into::into)
 }
 
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[implements(
+    "FR-137-AC-2",
+    "FR-137-AC-4",
+    "FR-137-AC-5",
+    "FR-137-AC-6",
+    "FR-137-AC-7"
+)]
 pub(crate) fn convert_quantity_exact_accounted<E>(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
@@ -1263,7 +1273,6 @@ pub(crate) fn convert_quantity_exact_accounted<E>(
             Cow::Borrowed(value) => accounting.copy_rational(value)?,
         },
     };
-    retain_quantity_accounted(accounting)?;
     Ok(Ok(exact))
 }
 
@@ -1497,7 +1506,7 @@ fn check_undefined(operation: QuantityOperation<'_>) -> Result<(), Stop> {
     Ok(())
 }
 
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
 fn events_accounted<'value, 'a, E>(
     value: &'value Rational,
     edges: impl IntoIterator<Item = (&'a UnitEdge, Direction)>,
@@ -1554,7 +1563,13 @@ enum Target<'a> {
 /// Evaluate the target after the source-to-root-to-target walk. The source
 /// and canonical root are retained as conversion provenance, and the target
 /// is admitted and published once.
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[implements(
+    "FR-137-AC-2",
+    "FR-137-AC-4",
+    "FR-137-AC-5",
+    "FR-137-AC-6",
+    "FR-137-AC-7"
+)]
 fn convert_accounted<E>(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
@@ -1590,22 +1605,25 @@ fn convert_accounted<E>(
         Target::Decimal {
             decimal,
             inexact_conversion,
-        } => {
-            ConvertedValue::Decimal(place_decimal_accounted(
-                &exact,
-                decimal,
-                *inexact_conversion,
-                accounting,
-            )?)
-        }
+        } => ConvertedValue::Decimal(place_decimal_accounted(
+            &exact,
+            decimal,
+            *inexact_conversion,
+            accounting,
+        )?),
         Target::Integer {
             placement,
             domain,
             inexact_conversion,
         } => {
-            let (coefficient, loss) =
-                place_integer_accounted(&exact, placement, domain, *inexact_conversion, accounting)?
-                    .into_parts();
+            let (coefficient, loss) = place_integer_accounted(
+                &exact,
+                placement,
+                domain,
+                *inexact_conversion,
+                accounting,
+            )?
+            .into_parts();
             // The placement already admitted the same coefficient bounds.
             // Construct the bounded value through its native storage owner.
             let value = accounting.native(|funding| {

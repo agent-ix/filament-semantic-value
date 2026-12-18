@@ -356,14 +356,14 @@ fn dimension_equivalence_conversion_scale_one_still_traverses_identification_eve
         .unwrap();
     let table = UnitTable::declared(&graph);
     let source = q(&table, 5, 1, 21);
-    let mut meter = account();
-    let converted = exact(convert(&table, &source, 11, &mut meter));
+    let mut selected = account();
+    let converted = exact(convert(&table, &source, 11, &mut selected));
     assert_eq!(
         converted.identified_quantity().unwrap().0.magnitude(),
         &rat(5, 1)
     );
     assert_eq!(
-        meter
+        selected
             .cursor()
             .snapshot()
             .consumed(LimitKind::UnitEdges)
@@ -371,7 +371,7 @@ fn dimension_equivalence_conversion_scale_one_still_traverses_identification_eve
         1
     );
     assert_eq!(
-        meter.cursor().snapshot().consumed(LimitKind::ResultUnits),
+        selected.cursor().snapshot().consumed(LimitKind::ResultUnits),
         Some(1)
     );
 }
@@ -471,17 +471,17 @@ fn dimension_equivalence_conversion_preserves_uncharged_typing_refusals() {
         QuantityOperation::Add(table.resolve(&a).unwrap(), table.resolve(&b).unwrap()),
         QuantityOperation::Subtract(table.resolve(&a).unwrap(), table.resolve(&b).unwrap()),
     ] {
-        let mut meter = account();
-        let before = meter.cursor().snapshot();
+        let mut selected = account();
+        let before = selected.cursor().snapshot();
         assert_eq!(
-            evaluate_unit(operation, &mut meter).unwrap_err(),
+            evaluate_unit(operation, &mut selected).unwrap_err(),
             filament_semantic_value::quantity::QuantityRefusal::IllTyped(
                 filament_exact::IllTyped {
                     cause: IllTypedCause::DistinctUnits
                 }
             )
         );
-        assert_eq!(meter.cursor().snapshot(), before);
+        assert_eq!(selected.cursor().snapshot(), before);
     }
     for operator in ComparisonOperator::ALL {
         let mut account = common::construction_account(1000, 1000);
@@ -502,36 +502,36 @@ fn dimension_equivalence_conversion_preserves_uncharged_typing_refusals() {
         );
         assert_eq!(cursor.snapshot(), before);
     }
-    let mut meter = account();
-    let before = meter.cursor().snapshot();
+    let mut selected = account();
+    let before = selected.cursor().snapshot();
     assert_eq!(
         convert_value(
             table.resolve(&unrelated).unwrap(),
             declared(&table, 11),
             &QuantityTarget::Exact,
-            &mut meter
+            &mut selected
         )
         .unwrap_err()
         .cause,
         IllTypedCause::IncompatibleDimensions
     );
-    assert_eq!(meter.cursor().snapshot(), before);
-    let mut meter = account_with_limits(limits());
-    let before = meter.cursor().snapshot();
+    assert_eq!(selected.cursor().snapshot(), before);
+    let mut selected = account_with_limits(limits());
+    let before = selected.cursor().snapshot();
     assert_eq!(
         evaluate_unit(
             QuantityOperation::Multiply(
                 table.resolve(&affine).unwrap(),
                 table.resolve(&a).unwrap()
             ),
-            &mut meter
+            &mut selected
         )
         .unwrap_err(),
         filament_semantic_value::quantity::QuantityRefusal::IllTyped(filament_exact::IllTyped {
             cause: IllTypedCause::AffineUnitArithmetic
         })
     );
-    assert_eq!(meter.cursor().snapshot(), before);
+    assert_eq!(selected.cursor().snapshot(), before);
 }
 
 fn mixed_graph(base_first: bool, exponent: i64) -> (UnitGraph, u64, u64) {

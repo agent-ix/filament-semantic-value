@@ -1091,41 +1091,37 @@ mod funding_tests {
     #[trace("FR-120-AC-20", "FR-120-AC-23")]
     #[test]
     fn construction_retains_original_shared_scope_ceiling_and_native_cancel() {
-        use filament_exact::{
-            Cancel, CancelCause, Charge, ChargePoint, Incomplete, Integer, LimitKind, ScalarLimits,
-            WorkScope,
-        };
+        use crate::accounting::{self, GrantStop};
+        use filament_exact::accounting_v2::{AdmissionResult, Counter, Cursor, GrantRequest};
+        use filament_exact::{Cancel, CancelCause, LimitKind};
         #[derive(Debug, Eq, PartialEq, thiserror::Error)]
         enum Stop {
-            #[error("original shared scope: {0:?}")]
-            Scope(Incomplete),
+            #[error("caller account: {0:?}")]
+            Account(GrantStop),
             #[error("original cancellation: {0:?}")]
             Cancelled(CancelCause),
         }
-        let limits = ScalarLimits {
-            integer_bits: 64,
-            decimal_digits: 20,
-            scale_expansion: 0,
-            text_input_bytes: 128,
-            text_scalars: 128,
-            normalized_scalars: 128,
-            unit_edges: 0,
-            value_occurrences: 16,
-            work_units: 4,
-            result_units: 16,
-            projection_bytes: 0,
+        let work = |cursor: &mut Cursor<'_>, units: u64| {
+            let event = cursor.pending().clone();
+            let mut next_pending = event.clone();
+            next_pending.stream_ordinal += 1;
+            accounting::grant(
+                cursor,
+                GrantRequest {
+                    event,
+                    next_pending,
+                    work: units,
+                    results: 0,
+                    projection: 0,
+                    sizes: Vec::new(),
+                },
+            )
         };
-        let scope = WorkScope::new(limits);
-        scope
-            .meter()
-            .charge(Charge::new(ChargePoint::CollectionVisit).work(Integer::from(2_u64)))
-            .unwrap();
-        let mut caller = scope
-            .narrow(ScalarLimits {
-                work_units: 3,
-                ..limits
-            })
-            .meter();
+        // The caller's account allows three W and has already paid two, so
+        // the first native work unit fits and the second is the denied one.
+        let mut account = crate::test_identity::account(3, 16, 0);
+        let mut cursor = account.cursor();
+        work(&mut cursor, 2).unwrap();
         let mut visits = 0;
         let actual = ModelTransition::new_with_admission(
             "true".to_owned(),
@@ -1135,22 +1131,29 @@ mod funding_tests {
             &mut |request| {
                 visits += 1;
                 if let ReservationRequest::Work { units, .. } = request {
-                    caller
-                        .charge(
-                            Charge::new(ChargePoint::CollectionVisit).work(Integer::from(units)),
-                        )
-                        .map_err(Stop::Scope)?;
+                    work(&mut cursor, u64::try_from(units).unwrap()).map_err(Stop::Account)?;
                 }
                 Ok(())
             },
         );
-        let Err(TransitionFundingRefusal::Caller(Stop::Scope(cause))) = actual else {
-            panic!("the original stricter shared scope must stop native input inspection")
+        let Err(TransitionFundingRefusal::Caller(Stop::Account(GrantStop::Commit {
+            result: AdmissionResult::Denied(record),
+            ..
+        }))) = actual
+        else {
+            panic!("the caller's stricter account must stop native input inspection")
         };
-        assert_eq!(cause.limit_kind, LimitKind::WorkUnits);
-        assert_eq!((cause.limit, cause.consumed), (3, 3));
-        assert_eq!(cause.next_charge, Integer::one());
-        assert_eq!(scope.consumed_work(), 3);
+        assert_eq!(record.denied.counter, Counter::Work);
+        assert_eq!(
+            (
+                record.denied.limit,
+                record.denied.consumed,
+                record.denied.next
+            ),
+            (3, 3, 1)
+        );
+        assert_eq!(record.event.stream_ordinal, 2);
+        assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(3));
         assert_eq!(visits, 2);
 
         for before_start in [true, false] {

@@ -194,7 +194,7 @@ fn missing_references_refuse_before_partial_identity_selection() {
         .unwrap(),
     )]);
     // Both references are absent. The dimension check must still refuse first.
-    // UnitGraph takes no Meter and makes no charge on either validation path.
+    // UnitGraph takes no accounting account and makes no grant on either validation path.
     assert_eq!(
         UnitGraph::from_checked_nodes(&dimensions, &missing_dimension_unit),
         Err(InvalidSemanticGraph {

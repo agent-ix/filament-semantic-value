@@ -408,7 +408,7 @@ impl EnumMemberIndex {
 
     /// Every actual stored key and value, in native `VariantId` order.
     /// The iterator borrows the complete index without filtering, allocation,
-    /// cloning or key reconstruction. Metered callers admit acquisition and
+    /// cloning or key reconstruction. Callers on the Cursor admit acquisition and
     /// each advance through [`Self::entries_with_admission`].
     #[implements("FR-136-AC-1", "FR-136-AC-3")]
     pub fn entries(

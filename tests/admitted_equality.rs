@@ -353,11 +353,9 @@ fn nested_float_record_equality_evaluates_numeric_leaves() {
 }
 
 fn text(value: &str, ty: &TextType) -> Value {
-    match filament_exact::text_from_str_with_funding(
-        value,
-        ty,
-        &mut |_| Ok::<(), core::convert::Infallible>(()),
-    )
+    match filament_exact::text_from_str_with_funding(value, ty, &mut |_| {
+        Ok::<(), core::convert::Infallible>(())
+    })
     .expect("fixture text constructs under an unconditional policy")
     {
         Outcome::Completed(value) => Value::Text(value),
@@ -604,6 +602,35 @@ fn selected_affine_path_materializes_canonical_without_reselecting_ids_or_conver
             .unwrap(),
         Outcome::Completed(true)
     );
+}
+
+/// The converted operand is unretained: the equality retains its Boolean once
+/// and a single result unit admits it.
+#[trace("FR-137-AC-7")]
+#[test]
+fn converted_quantity_equality_retains_once_for_its_boolean() {
+    let original = affine_descriptor();
+    let rows = original.units.clone();
+    let decision = mint_fixture(original, 100_000).unwrap();
+    let environment = TypeEnvironment::default().with_units(decision.resolved_units().clone());
+    let left = Value::Quantity(Quantity::new(rational(1), rows[0].id.clone()));
+    let right = Value::Quantity(Quantity::new(rational(32), rows[1].id.clone()));
+    let equality = CheckedEquality::from_admitted_decision(&decision);
+    let mut account = common::construction_account(100_000, 1);
+    let mut cursor = account.cursor();
+    assert_eq!(
+        equality
+            .evaluate(
+                &environment,
+                &left,
+                &right,
+                &mut cursor,
+                &common::construction_event
+            )
+            .unwrap(),
+        Outcome::Completed(true)
+    );
+    assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(1));
 }
 
 #[trace("IR-1223")]
