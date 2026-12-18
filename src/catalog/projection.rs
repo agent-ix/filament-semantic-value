@@ -174,16 +174,18 @@ impl FieldFormatter<'_> {
             text,
             stop,
         } = output;
-        drop(funding);
-        let before = &mut *self.before;
         let mut index_admission = |request| {
             if let ValueFundingRequest::Reserve { bytes } = request {
-                retained(ProjectionReservation::FieldMap, bytes)?;
+                retained(ProjectionReservation::FieldMap, bytes).map_err(FundingFailure::Caller)?;
             }
-            before(request)
+            funding.request(request)
         };
         let index_funding = NativeFunding::new(&mut index_admission);
         if let Err(failure) = index_funding.insert(&mut self.fields.entries, name, text) {
+            let failure = match failure {
+                FundingFailure::Caller(failure) => failure,
+                FundingFailure::Storage(failure) => FundingFailure::Storage(failure),
+            };
             let failure = ProjectionFailure::from(failure);
             stop.get_or_insert(failure.clone());
             return Err(failure);
@@ -761,9 +763,12 @@ fn legacy_text(
     write: impl FnOnce(&mut NativeFormatter<'_>) -> Result<(), ProjectionFailure>,
 ) -> String {
     let mut permit = |_| Ok(());
+    let mut no_retained = |_, _| Ok(());
     let mut stop = None;
     let mut output = NativeFormatter {
         funding: NativeFunding::new(&mut permit),
+        retained: &mut no_retained,
+        field: None,
         text: String::new(),
         stop: &mut stop,
     };
