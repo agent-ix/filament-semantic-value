@@ -6,8 +6,8 @@ mod common;
 
 use filament_exact::{
     CollectionKind, CollectionType, FieldValue, FloatType, Identifier, IeeeWidth, IllTypedCause,
-    Integer, Meter, NodeKey, ObjectId, ObjectReference, OptionValue, Outcome, Presence,
-    ScalarLimits, UnionMember, UnionValue, Value, ValueType, VariantId,
+    Integer, NodeKey, ObjectId, ObjectReference, OptionValue, Outcome, Presence, UnionMember,
+    UnionValue, Value, ValueType, VariantId,
 };
 use filament_semantic_value::declaration::{
     CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentFailure, EqualityOperand,
@@ -62,22 +62,6 @@ fn bindings(final_key: NodeKey) -> Vec<UnionMember> {
 
 fn integer(n: i64) -> Value {
     Value::Integer(Integer::from(n))
-}
-
-fn meter() -> Meter {
-    Meter::new(ScalarLimits {
-        integer_bits: u64::MAX,
-        decimal_digits: u64::MAX,
-        scale_expansion: u64::MAX,
-        text_input_bytes: u64::MAX,
-        text_scalars: u64::MAX,
-        normalized_scalars: u64::MAX,
-        unit_edges: u64::MAX,
-        value_occurrences: u64::MAX,
-        work_units: u64::MAX,
-        result_units: u64::MAX,
-        projection_bytes: 0,
-    })
 }
 
 /// Trace: FR-321-AC-1, FR-115-AC-1
@@ -620,8 +604,14 @@ fn recursive_handle_final_key_joins_admit_payloads_and_checked_equality() {
         )
         .unwrap();
     assert!(matches!(
-        equality.evaluate(&env, &value, &independent, &mut meter()),
-        Outcome::Completed(true)
+        equality.evaluate(
+            &env,
+            &value,
+            &independent,
+            &mut common::construction_account(10_000, 10_000).cursor(),
+            &common::construction_event
+        ),
+        Ok(Outcome::Completed(true))
     ));
     let expected_collection = ValueType::collection(CollectionType::new(
         CollectionKind::Sequence,
@@ -672,7 +662,15 @@ fn ten_thousand_supplied_links_follow_sealed_keys_with_internal_position_types()
                 )
                 .unwrap();
             assert!(matches!(
-                equality.evaluate(&env, &left, &right, &mut meter()),
+                equality
+                    .evaluate(
+                        &env,
+                        &left,
+                        &right,
+                        &mut common::construction_account(10_000, 10_000).cursor(),
+                        &common::construction_event
+                    )
+                    .unwrap(),
                 Outcome::Completed(true)
             ));
             assert_eq!(

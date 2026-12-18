@@ -320,6 +320,19 @@ fn carried_quantity_admits_native<E>(
     admitted.map_err(NativeFunding::native_failure)
 }
 
+pub(super) fn admits_leaf_native<E>(
+    expected: &ValueType,
+    value: &Value,
+    funding: &NativeFunding<'_, E>,
+) -> Result<bool, FundingFailure<E>> {
+    match (expected, value) {
+        (ValueType::CarriedQuantity(carried), Value::Quantity(quantity)) => {
+            carried_quantity_admits_native(carried, quantity, funding)
+        }
+        _ => funding.admits(expected, value),
+    }
+}
+
 fn invalid<Cause: From<InvalidMembershipCause>>(
     cause: InvalidMembershipCause,
     locus: MembershipLocus,
@@ -928,6 +941,8 @@ impl TypeEnvironment {
         funding: &NativeFunding<'_, E>,
         reservation: &impl ReservationPolicy,
         before: &mut impl FnMut(MembershipEvent, MembershipLocus) -> Result<(), E>,
+        admits_leaf: &mut impl FnMut(&ValueType, &Value) -> Result<bool, FundingFailure<E>>,
+        same_leaf: &mut impl FnMut(&ValueType, &ValueType) -> Result<bool, FundingFailure<E>>,
     ) -> Result<(), SlotFundingRefusal<E>> {
         self.admits_walk_core(
             expected,
@@ -955,15 +970,7 @@ impl TypeEnvironment {
                         .map_err(SlotFundingRefusal::Funding)
                 },
                 value: &mut |expected, value, _| {
-                    if let (ValueType::CarriedQuantity(carried), Value::Quantity(quantity)) =
-                        (expected, value)
-                    {
-                        return carried_quantity_admits_native(carried, quantity, funding)
-                            .map(Some)
-                            .map_err(SlotFundingRefusal::Funding);
-                    }
-                    funding
-                        .admits(expected, value)
+                    admits_leaf(expected, value)
                         .map(Some)
                         .map_err(SlotFundingRefusal::Funding)
                 },
@@ -980,8 +987,7 @@ impl TypeEnvironment {
                         )
                         .map(Some)
                         .map_err(SlotFundingRefusal::Funding),
-                    _ => funding
-                        .same_type(expected, actual)
+                    _ => same_leaf(expected, actual)
                         .map(Some)
                         .map_err(SlotFundingRefusal::Funding),
                 },

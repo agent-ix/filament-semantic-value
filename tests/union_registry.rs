@@ -111,21 +111,10 @@ fn native_union_positions_preserve_released_leaf_kinds_and_equality() {
             &environment,
             &left,
             &right,
-            &mut filament_exact::Meter::new(filament_exact::ScalarLimits {
-                integer_bits: u64::MAX,
-                decimal_digits: u64::MAX,
-                scale_expansion: u64::MAX,
-                text_input_bytes: u64::MAX,
-                text_scalars: u64::MAX,
-                normalized_scalars: u64::MAX,
-                unit_edges: u64::MAX,
-                value_occurrences: u64::MAX,
-                work_units: u64::MAX,
-                result_units: u64::MAX,
-                projection_bytes: 0,
-            })
+            &mut common::construction_account(u64::MAX, u64::MAX).cursor(),
+            &common::construction_event,
         ),
-        filament_exact::Outcome::Completed(true)
+        Ok(filament_exact::Outcome::Completed(true))
     ));
 }
 fn variant(owner: NodeKey, name: &str) -> VariantId {
@@ -664,7 +653,7 @@ fn union_graph_construction_preserves_cycle_locus_and_positional_payloads() {
 #[trace("FR-323-AC-1")]
 #[test]
 fn registry_binding_drives_identifier_key_order_and_checked_equality() {
-    use filament_exact::{compare_keys, Meter, Outcome, ScalarLimits};
+    use filament_exact::{compare_keys, Outcome};
     use filament_semantic_value::declaration::{EqualityOperand, EqualityOperator};
     use filament_semantic_value::enumeration::EnumMemberIndex;
     let env = TypeEnvironment::new([shape()], []).unwrap();
@@ -701,26 +690,21 @@ fn registry_binding_drives_identifier_key_order_and_checked_equality() {
             &EnumMemberIndex::default(),
         )
         .unwrap();
-    let mut meter = Meter::new(ScalarLimits {
-        integer_bits: u64::MAX,
-        decimal_digits: u64::MAX,
-        scale_expansion: u64::MAX,
-        text_input_bytes: u64::MAX,
-        text_scalars: u64::MAX,
-        normalized_scalars: u64::MAX,
-        unit_edges: u64::MAX,
-        value_occurrences: u64::MAX,
-        work_units: u64::MAX,
-        result_units: u64::MAX,
-        projection_bytes: 0,
-    });
+    let mut account = common::construction_account(u64::MAX, u64::MAX);
+    let mut cursor = account.cursor();
     assert!(matches!(
-        equality.evaluate(&env, &rect, &same, &mut meter),
-        Outcome::Completed(true)
+        equality.evaluate(&env, &rect, &same, &mut cursor, &common::construction_event),
+        Ok(Outcome::Completed(true))
     ));
     assert!(matches!(
-        equality.evaluate(&env, &rect, &circle, &mut meter),
-        Outcome::Completed(false)
+        equality.evaluate(
+            &env,
+            &rect,
+            &circle,
+            &mut cursor,
+            &common::construction_event
+        ),
+        Ok(Outcome::Completed(false))
     ));
     let changed = env
         .union(
@@ -730,8 +714,14 @@ fn registry_binding_drives_identifier_key_order_and_checked_equality() {
         )
         .unwrap();
     assert!(matches!(
-        equality.evaluate(&env, &rect, &changed, &mut meter),
-        Outcome::Completed(false)
+        equality.evaluate(
+            &env,
+            &rect,
+            &changed,
+            &mut cursor,
+            &common::construction_event
+        ),
+        Ok(Outcome::Completed(false))
     ));
     assert_eq!(
         env.check_equality(

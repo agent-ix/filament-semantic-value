@@ -32,13 +32,14 @@ use crate::native_funding::{FundingFailure, NativeFunding};
 pub use funding::{ObjectClosureFundingRefusal, ObjectClosureRequest};
 
 use crate::declaration::{
-    fill_slots_with_funding, Component, ConstructionCause, ConstructionRefusal, FieldRef,
-    OrderedIndex, SlotFundingRefusal, TypeEnvironment,
+    fill_slots_with_funding, CheckedAccounting, CheckedExactError, CheckedValueError, Component,
+    ConstructionCause, ConstructionRefusal, FieldRef, OrderedIndex, SlotFundingRefusal,
+    TypeEnvironment,
 };
 use crate::relationship_extent::{ManifestOutcome, PopulationStateView, Resolution};
+use filament_exact::accounting_v2::{Cursor, EventDescriptor, EventKind};
 use filament_exact::{
-    planned_equality, EffectiveId, FieldValue, Meter, ObjectReference, Outcome, ScalarLimits,
-    UniverseId, Value,
+    EffectiveId, EqualityV2Error, FieldValue, ObjectReference, UniverseId, Value,
 };
 
 /// Why an object closure does not close.
@@ -561,11 +562,7 @@ fn queue_closure_values<'a, E>(
     loop {
         funding.work(1)?;
         let Some(value) = values.next() else { break };
-        funding.push_with_retention(
-            pending,
-            value,
-            filament_exact::ValueRetention::Temporary,
-        )?;
+        funding.push_with_retention(pending, value, filament_exact::ValueRetention::Temporary)?;
     }
     Ok(())
 }
@@ -639,71 +636,148 @@ fn sort_map_entries<E>(
     Ok(())
 }
 
-impl PartialEq for ObjectClosure {
-    fn eq(&self, other: &Self) -> bool {
-        self.names == other.names
-            && self.objects.len() == other.objects.len()
-            && self
-                .objects
-                .iter()
-                .zip(other.objects.iter())
-                .all(|((a_key, a), (b_key, b))| a_key == b_key && same_slots(a, b))
+impl ObjectClosure {
+    /// Compare complete closure representations, including the original
+    /// attribute order and the kernel's equality relation for maps.
+    ///
+    /// A stopped comparison returns the original accounting or native failure.
+    #[implements("FR-106-AC-12", "FR-106-AC-14", "FR-106-AC-15")]
+    pub fn same_representation(
+        &self,
+        other: &Self,
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(u64) -> EventDescriptor,
+    ) -> Result<bool, CheckedValueError<core::convert::Infallible>> {
+        self.same_representation_with_funding(other, cursor, describe, &mut |_| Ok(()))
+    }
+
+    /// Compare closure representations using the caller's original account
+    /// and native storage policy.
+    ///
+    /// # Errors
+    /// Preserves the original caller denial or Exact failure.
+    #[implements("FR-106-AC-12", "FR-106-AC-14", "FR-106-AC-15")]
+    pub fn same_representation_with_funding<E>(
+        &self,
+        other: &Self,
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(u64) -> EventDescriptor,
+        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
+    ) -> Result<bool, CheckedValueError<E>> {
+        let accounting = CheckedAccounting::new(cursor, describe, before);
+        let names_equal = self.names.same_with_comparison(
+            &other.names,
+            &mut || visit_pair(&accounting),
+            &mut |a, b| {
+                accounting.native(|funding| funding.compare(a, b).map(core::cmp::Ordering::is_eq))
+            },
+            &mut |a, b| {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                for (a, b) in a.iter().zip(b) {
+                    visit_pair(&accounting)?;
+                    if !accounting
+                        .native(|funding| funding.compare(a, b).map(core::cmp::Ordering::is_eq))?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        if !names_equal {
+            return Ok(false);
+        }
+        self.objects.same_with_comparison(
+            &other.objects,
+            &mut || visit_pair(&accounting),
+            &mut |a, b| {
+                accounting.native(|funding| funding.compare(a, b).map(core::cmp::Ordering::is_eq))
+            },
+            &mut |a, b| same_slots(a, b, &accounting),
+        )
     }
 }
 
-impl Eq for ObjectClosure {}
+fn visit_pair<E>(accounting: &CheckedAccounting<'_, '_, E>) -> Result<(), CheckedValueError<E>> {
+    accounting.grant(EventKind::CollectionVisit, 1, 0, Vec::new())
+}
 
 enum IdentityPair<'a> {
     Slot(&'a FieldValue, &'a FieldValue),
     Value(&'a Value, &'a Value),
 }
 
-fn queue_slots<'a>(
+fn queue_slots<'a, E>(
     pending: &mut Vec<IdentityPair<'a>>,
     left: &'a [FieldValue],
     right: &'a [FieldValue],
-) -> bool {
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<bool, CheckedValueError<E>> {
     if left.len() != right.len() {
-        return false;
+        return Ok(false);
     }
-    pending.extend(
-        left.iter()
-            .zip(right)
-            .map(|(a, b)| IdentityPair::Slot(a, b)),
-    );
-    true
+    accounting.native(|funding| {
+        for (a, b) in left.iter().zip(right) {
+            funding.push_with_retention(
+                pending,
+                IdentityPair::Slot(a, b),
+                filament_exact::ValueRetention::Temporary,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(true)
 }
 
-fn queue_values<'a>(
+fn queue_values<'a, E>(
     pending: &mut Vec<IdentityPair<'a>>,
     left: &'a [Value],
     right: &'a [Value],
-) -> bool {
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<bool, CheckedValueError<E>> {
     if left.len() != right.len() {
-        return false;
+        return Ok(false);
     }
-    pending.extend(
-        left.iter()
-            .zip(right)
-            .map(|(a, b)| IdentityPair::Value(a, b)),
-    );
-    true
+    accounting.native(|funding| {
+        for (a, b) in left.iter().zip(right) {
+            funding.push_with_retention(
+                pending,
+                IdentityPair::Value(a, b),
+                filament_exact::ValueRetention::Temporary,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(true)
 }
 
 #[implements("FR-106-AC-12", "FR-106-AC-15")]
-fn same_slots(left: &[FieldValue], right: &[FieldValue]) -> bool {
+fn same_slots<E>(
+    left: &[FieldValue],
+    right: &[FieldValue],
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<bool, CheckedValueError<E>> {
     let mut pending = Vec::new();
-    if !queue_slots(&mut pending, left, right) {
-        return false;
+    if !queue_slots(&mut pending, left, right, accounting)? {
+        return Ok(false);
     }
     while let Some(pair) = pending.pop() {
+        visit_pair(accounting)?;
         let equal = match pair {
             IdentityPair::Slot(a, b) => match (a, b) {
                 (FieldValue::Absent, FieldValue::Absent) | (FieldValue::Null, FieldValue::Null) => {
                     true
                 }
                 (FieldValue::Present(a), FieldValue::Present(b)) => {
-                    pending.push(IdentityPair::Value(a, b));
+                    accounting.native(|funding| {
+                        funding.push_with_retention(
+                            &mut pending,
+                            IdentityPair::Value(a, b),
+                            filament_exact::ValueRetention::Temporary,
+                        )
+                    })?;
                     true
                 }
                 (FieldValue::Absent, FieldValue::Null | FieldValue::Present(_))
@@ -737,7 +811,13 @@ fn same_slots(left: &[FieldValue], right: &[FieldValue]) -> bool {
                         && match (a.payload(), b.payload()) {
                             (None, None) => true,
                             (Some(a), Some(b)) => {
-                                pending.push(IdentityPair::Value(a, b));
+                                accounting.native(|funding| {
+                                    funding.push_with_retention(
+                                        &mut pending,
+                                        IdentityPair::Value(a, b),
+                                        filament_exact::ValueRetention::Temporary,
+                                    )
+                                })?;
                                 true
                             }
                             (None, Some(_)) | (Some(_), None) => false,
@@ -745,16 +825,17 @@ fn same_slots(left: &[FieldValue], right: &[FieldValue]) -> bool {
                 }
                 (Value::Composite(a), Value::Composite(b)) => {
                     a.declaration() == b.declaration()
-                        && queue_slots(&mut pending, a.slots(), b.slots())
+                        && queue_slots(&mut pending, a.slots(), b.slots(), accounting)?
                 }
                 (Value::Union(a), Value::Union(b)) => {
-                    a.member() == b.member() && queue_values(&mut pending, a.payload(), b.payload())
+                    a.member() == b.member()
+                        && queue_values(&mut pending, a.payload(), b.payload(), accounting)?
                 }
                 (Value::Collection(a), Value::Collection(b)) => {
                     a.collection_type() == b.collection_type()
-                        && queue_values(&mut pending, a.elements(), b.elements())
+                        && queue_values(&mut pending, a.elements(), b.elements(), accounting)?
                 }
-                (Value::Map(_), Value::Map(_)) => same_map_value(a, b),
+                (Value::Map(_), Value::Map(_)) => same_map_value(a, b, accounting)?,
                 (Value::Reference(a), Value::Reference(b)) => a == b,
                 (Value::ClockReference(a), Value::ClockReference(b)) => a == b,
                 (Value::Bytes(a), Value::Bytes(b)) => a == b,
@@ -783,44 +864,52 @@ fn same_slots(left: &[FieldValue], right: &[FieldValue]) -> bool {
             },
         };
         if !equal {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Compare maps with the kernel's order-independent relation.
 #[implements("FR-106-AC-14")]
-fn same_map_value(left: &Value, right: &Value) -> bool {
-    let mut meter = Meter::new(ScalarLimits {
-        integer_bits: u64::MAX,
-        decimal_digits: u64::MAX,
-        scale_expansion: u64::MAX,
-        text_input_bytes: u64::MAX,
-        text_scalars: u64::MAX,
-        normalized_scalars: u64::MAX,
-        unit_edges: u64::MAX,
-        value_occurrences: u64::MAX,
-        work_units: u64::MAX,
-        result_units: u64::MAX,
-        projection_bytes: 0,
-    });
-    matches!(
-        planned_equality(left, right, &mut meter),
-        Outcome::Completed(true)
-    )
+fn same_map_value<E>(
+    left: &Value,
+    right: &Value,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<bool, CheckedValueError<E>> {
+    match accounting.provider(
+        |cursor, before| {
+            filament_exact::planned_equality_v2_with_funding(
+                left,
+                right,
+                cursor,
+                |ordinal| accounting.descriptor(ordinal),
+                &mut |request| before(request),
+            )
+        },
+        CheckedExactError::Equality,
+    ) {
+        Err(CheckedValueError::Exact {
+            error:
+                CheckedExactError::Equality(EqualityV2Error::Undefined(_) | EqualityV2Error::Refused(_)),
+            ..
+        }) => Ok(false),
+        result => result,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounting::{self, GrantStop};
     use crate::declaration::{
         Component, ConstructionCause, FieldDeclaration, ObjectTypeDeclaration,
     };
     use alloc::vec;
+    use filament_exact::accounting_v2::{AdmissionResult, Counter, GrantRequest};
     use filament_exact::{
-        from_admitted_map, EffectiveId, FloatType, IeeeValue, IeeeWidth, MapType, ObjectId,
-        Presence, Timestamp, Uuid, ValueType,
+        from_admitted_map, EffectiveId, FloatType, IeeeValue, IeeeWidth, LimitKind, MapType,
+        ObjectId, Presence, Timestamp, Uuid, ValueType,
     };
     use ix_trace_rs::trace;
 
@@ -845,7 +934,51 @@ mod tests {
         #[error("original caller cancellation: {0:?}")]
         Cancelled(filament_exact::CancelCause),
         #[error("original caller budget: {0:?}")]
-        Budget(filament_exact::Incomplete),
+        Budget(GrantStop),
+    }
+
+    fn grant_work(cursor: &mut Cursor<'_>, units: u64) -> Result<(), GrantStop> {
+        let ordinal = cursor.pending().stream_ordinal;
+        let mut event = crate::test_identity::construction_event(ordinal);
+        event.kind = EventKind::CollectionVisit;
+        let next = accounting::next_ordinal(cursor)?;
+        accounting::grant(
+            cursor,
+            GrantRequest {
+                event,
+                next_pending: crate::test_identity::construction_event(next),
+                work: units,
+                results: 0,
+                projection: 0,
+                sizes: Vec::new(),
+            },
+        )
+    }
+
+    fn same_closure(left: &ObjectClosure, right: &ObjectClosure) -> bool {
+        let mut account = crate::test_identity::construction_account(u64::MAX, u64::MAX);
+        left.same_representation(
+            right,
+            &mut account.cursor(),
+            &crate::test_identity::construction_event,
+        )
+        .unwrap()
+    }
+
+    fn same_slot_fixture(left: &[FieldValue], right: &[FieldValue]) -> bool {
+        let mut account = crate::test_identity::construction_account(u64::MAX, u64::MAX);
+        let mut cursor = account.cursor();
+        let mut before = |_| Ok::<_, core::convert::Infallible>(());
+        same_slots(
+            left,
+            right,
+            &CheckedAccounting::new(
+                &mut cursor,
+                &crate::test_identity::construction_event,
+                &mut before,
+            ),
+        )
+        .unwrap()
     }
 
     #[trace("FR-106-AC-16", "FR-106-AC-17")]
@@ -858,7 +991,10 @@ mod tests {
             Ok::<_, CallerStop>(())
         })
         .expect("fully funded closure");
-        assert_eq!(funded, ObjectClosure::new(&types, supplied(), &[]).unwrap());
+        assert!(same_closure(
+            &funded,
+            &ObjectClosure::new(&types, supplied(), &[]).unwrap()
+        ));
         let (actual_owner, attributes) = funded.iter().next().unwrap();
         assert_eq!(actual_owner, &owner);
         let named: Vec<_> = attributes
@@ -1098,13 +1234,16 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(tolerated_requests.iter().any(|request| matches!(
-            request,
-            ObjectClosureRequest::InitializePayload {
-                retention: filament_exact::ValueRetention::Temporary,
-                ..
-            }
-        )), "the tolerated lookup table is temporary");
+        assert!(
+            tolerated_requests.iter().any(|request| matches!(
+                request,
+                ObjectClosureRequest::InitializePayload {
+                    retention: filament_exact::ValueRetention::Temporary,
+                    ..
+                }
+            )),
+            "the tolerated lookup table is temporary"
+        );
         assert_eq!(tolerated.iter().count(), 1);
         let closed = ObjectClosure::new_with_funding(
             &types,
@@ -1122,34 +1261,9 @@ mod tests {
     #[test]
     fn funded_closure_reuses_the_original_scope_prefix_and_stricter_ceiling() {
         use core::cell::Cell;
-        use filament_exact::{Charge, ChargePoint, Incomplete, Integer, LimitKind, WorkScope};
-        #[derive(Debug, Eq, PartialEq, thiserror::Error)]
-        #[error("original caller work stop: {0:?}")]
-        struct Stop(Incomplete);
-        let limits = ScalarLimits {
-            integer_bits: 64,
-            decimal_digits: 20,
-            scale_expansion: 0,
-            text_input_bytes: 128,
-            text_scalars: 128,
-            normalized_scalars: 128,
-            unit_edges: 0,
-            value_occurrences: 16,
-            work_units: 4,
-            result_units: 16,
-            projection_bytes: 0,
-        };
-        let scope = WorkScope::new(limits);
-        let mut prefix = scope.meter();
-        prefix
-            .charge(Charge::new(ChargePoint::CollectionVisit).work(Integer::from(2_u64)))
-            .unwrap();
-        let mut caller = scope
-            .narrow(ScalarLimits {
-                work_units: 3,
-                ..limits
-            })
-            .meter();
+        let mut account = crate::test_identity::construction_account(3, 16);
+        let mut caller = account.cursor();
+        grant_work(&mut caller, 2).unwrap();
         let types = types();
         let next_calls = Cell::new(0);
         let mut input = [object(&reference(A, "owner"))].into_iter();
@@ -1159,19 +1273,29 @@ mod tests {
         });
         let result = ObjectClosure::new_with_funding(&types, objects, &[], &mut |request| {
             if let ObjectClosureRequest::Work { units: amount } = request {
-                caller
-                    .charge(Charge::new(ChargePoint::CollectionVisit).work(Integer::from(amount)))
-                    .map_err(Stop)?;
+                grant_work(&mut caller, amount).map_err(CallerStop::Budget)?;
             }
             Ok(())
         });
-        let Err(ObjectClosureFundingRefusal::Caller(Stop(failure))) = result else {
+        let Err(ObjectClosureFundingRefusal::Caller(CallerStop::Budget(GrantStop::Commit {
+            result: AdmissionResult::Denied(failure),
+            pending,
+            paid,
+        }))) = result
+        else {
             panic!("the original shared ceiling must stop input advancement");
         };
-        assert_eq!(failure.limit_kind, LimitKind::WorkUnits);
-        assert_eq!((failure.limit, failure.consumed), (3, 3));
-        assert_eq!(failure.next_charge, 1_u64.into());
-        assert_eq!(scope.consumed_work(), 3);
+        assert_eq!(failure.denied.counter, Counter::Work);
+        assert_eq!(
+            (
+                failure.denied.limit,
+                failure.denied.consumed,
+                failure.denied.next
+            ),
+            (3, 3, 1)
+        );
+        assert_eq!(paid, caller.snapshot());
+        assert_eq!(&pending, caller.pending());
         assert_eq!(next_calls.get(), 0);
     }
 
@@ -1254,26 +1378,10 @@ mod tests {
         assert!(core::ptr::eq(entries[1], &input[1]));
     }
 
-    fn leaf_limits(work_units: u64) -> ScalarLimits {
-        ScalarLimits {
-            integer_bits: 64,
-            decimal_digits: 20,
-            scale_expansion: 0,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 0,
-            value_occurrences: 1024,
-            work_units,
-            result_units: 1024,
-            projection_bytes: 0,
-        }
-    }
-
     #[trace("FR-106-AC-13", "FR-106-AC-17")]
     #[test]
     fn map_key_bytes_keep_original_work_prefix_and_late_cancellation() {
-        use filament_exact::{Cancel, CancelCause, Charge, ChargePoint, LimitKind, WorkScope};
+        use filament_exact::{Cancel, CancelCause};
         let prefix = "x".repeat(256);
         let values = [
             (
@@ -1286,12 +1394,12 @@ mod tests {
             ),
         ];
         for late_cancel in [false, true] {
-            let scope = WorkScope::new(leaf_limits(if late_cancel { 4096 } else { 64 }));
-            let mut previous = scope.meter();
-            previous
-                .charge(Charge::new(ChargePoint::CollectionVisit).work(7_u64.into()))
-                .unwrap();
-            let mut caller = scope.meter();
+            let mut account = crate::test_identity::construction_account(
+                if late_cancel { 4096 } else { 64 },
+                1024,
+            );
+            let mut caller = account.cursor();
+            grant_work(&mut caller, 7).unwrap();
             let cancel = Cancel::new();
             let mut admitted = 0;
             let mut refused = false;
@@ -1304,9 +1412,7 @@ mod tests {
                     return Err(CallerStop::Cancelled(cause));
                 }
                 if let ObjectClosureRequest::Work { units } = request {
-                    if let Err(error) =
-                        caller.charge(Charge::new(ChargePoint::CollectionVisit).work(units.into()))
-                    {
+                    if let Err(error) = grant_work(&mut caller, units) {
                         refused = true;
                         return Err(CallerStop::Budget(error));
                     }
@@ -1326,18 +1432,27 @@ mod tests {
                     )))
                 ));
             } else {
-                let Err(FundingFailure::Caller(CallerStop::Budget(failure))) = result else {
+                let Err(FundingFailure::Caller(CallerStop::Budget(GrantStop::Commit {
+                    result: AdmissionResult::Denied(failure),
+                    paid,
+                    pending,
+                }))) = result
+                else {
                     panic!("the native byte comparison must use the original finite allowance");
                 };
-                assert_eq!(failure.limit_kind, LimitKind::WorkUnits);
-                assert_eq!(failure.limit, 64);
-                assert_eq!(failure.consumed, scope.consumed_work());
+                assert_eq!(failure.denied.counter, Counter::Work);
+                assert_eq!(failure.denied.limit, 64);
+                assert_eq!(paid, caller.snapshot());
+                assert_eq!(&pending, caller.pending());
             }
             assert!(
                 admitted >= 24,
                 "the control must reach inside the native key bytes"
             );
-            assert_eq!(scope.consumed_work(), 7 + admitted);
+            assert_eq!(
+                caller.snapshot().consumed(LimitKind::WorkUnits),
+                Some(7 + admitted)
+            );
             assert!(core::ptr::eq(entries[0], &values[0]));
             assert!(core::ptr::eq(entries[1], &values[1]));
         }
@@ -1346,7 +1461,6 @@ mod tests {
     #[trace("FR-106-AC-16", "FR-106-AC-17")]
     #[test]
     fn retained_type_links_use_the_original_scope_and_preserve_mismatch() {
-        use filament_exact::{Charge, ChargePoint, WorkScope};
         let mut expected = ValueType::Integer;
         let mut equal = ValueType::Integer;
         let mut wrong = ValueType::Boolean;
@@ -1364,28 +1478,29 @@ mod tests {
             .same_type(&expected, &wrong)
             .unwrap_or_else(|_| panic!("admitted mismatch")));
 
-        let scope = WorkScope::new(leaf_limits(32));
-        let mut previous = scope.meter();
-        previous
-            .charge(Charge::new(ChargePoint::CollectionVisit).work(5_u64.into()))
-            .unwrap();
-        let mut caller = scope.meter();
+        let mut account = crate::test_identity::construction_account(32, 1024);
+        let mut caller = account.cursor();
+        grant_work(&mut caller, 5).unwrap();
         let mut before = |request| {
             if let ObjectClosureRequest::Work { units } = request {
-                caller
-                    .charge(Charge::new(ChargePoint::CollectionVisit).work(units.into()))
-                    .map_err(CallerStop::Budget)?;
+                grant_work(&mut caller, units).map_err(CallerStop::Budget)?;
             }
             Ok(())
         };
         let stopped = NativeFunding::new(&mut before).same_type(&expected, &equal);
-        let Err(FundingFailure::Caller(CallerStop::Budget(failure))) = stopped else {
+        let Err(FundingFailure::Caller(CallerStop::Budget(GrantStop::Commit {
+            result: AdmissionResult::Denied(failure),
+            paid,
+            pending,
+        }))) = stopped
+        else {
             panic!("nested type traversal must not restart or bypass the caller scope");
         };
-        assert_eq!(failure.limit, 32);
-        assert_eq!(failure.consumed, scope.consumed_work());
-        assert!(scope.consumed_work() > 5);
-        assert!(scope.consumed_work() <= 32);
+        assert_eq!(failure.denied.limit, 32);
+        assert_eq!(paid, caller.snapshot());
+        assert_eq!(&pending, caller.pending());
+        assert!(failure.denied.consumed > 5);
+        assert!(failure.denied.consumed <= 32);
     }
 
     /// Model object types `A` and `B`, each with one required `Int`
@@ -1515,16 +1630,16 @@ mod tests {
     fn unavailable_values_do_not_establish_slot_identity() {
         let unavailable = || FieldValue::Present(Value::unavailable_sequence_occurrence());
         let available = || FieldValue::Present(Value::Integer(1_i64.into()));
-        assert!(!same_slots(&[unavailable()], &[unavailable()]));
-        assert!(!same_slots(&[unavailable()], &[available()]));
-        assert!(!same_slots(&[available()], &[unavailable()]));
-        assert!(same_slots(&[available()], &[available()]));
+        assert!(!same_slot_fixture(&[unavailable()], &[unavailable()]));
+        assert!(!same_slot_fixture(&[unavailable()], &[available()]));
+        assert!(!same_slot_fixture(&[available()], &[unavailable()]));
+        assert!(same_slot_fixture(&[available()], &[available()]));
         let sequence = |last| FieldValue::Present(observed_integer_sequence(last));
-        assert!(!same_slots(
+        assert!(!same_slot_fixture(
             &[sequence(Value::unavailable_sequence_occurrence())],
             &[sequence(Value::unavailable_sequence_occurrence())],
         ));
-        assert!(same_slots(
+        assert!(same_slot_fixture(
             &[sequence(Value::Integer(2_i64.into()))],
             &[sequence(Value::Integer(2_i64.into()))],
         ));
@@ -1698,8 +1813,8 @@ mod tests {
             admitted.attribute(&types, &owner, &FieldRef::new(object_type(4), "bytes")),
             Some(FieldValue::Present(Value::Bytes(actual))) if actual == &bytes
         ));
-        assert_eq!(admitted, closure(bytes.clone()));
-        assert_ne!(closure(vec![0]), closure(vec![1]));
+        assert!(same_closure(&admitted, &closure(bytes.clone())));
+        assert!(!same_closure(&closure(vec![0]), &closure(vec![1])));
     }
 
     #[cfg(feature = "json-object")]
@@ -1742,8 +1857,11 @@ mod tests {
             Some(FieldValue::Present(Value::JsonObject(actual)))
                 if actual.canonical_text() == "{\"a\":1}"
         ));
-        assert_eq!(admitted, closure(json("{ \"a\" : 1 }")));
-        assert_ne!(closure(json("{\"a\":1}")), closure(json("{\"a\":2}")));
+        assert!(same_closure(&admitted, &closure(json("{ \"a\" : 1 }"))));
+        assert!(!same_closure(
+            &closure(json("{\"a\":1}")),
+            &closure(json("{\"a\":2}"))
+        ));
     }
 
     /// A reference in a map value contributes to the object's closure.
@@ -1896,7 +2014,7 @@ mod tests {
             .expect("map-valued object closes")
         };
 
-        assert_eq!(closure(first), closure(reversed));
+        assert!(same_closure(&closure(first), &closure(reversed)));
     }
 
     /// A float key is compared by numeric equality, so `-0.0` and `+0.0`
@@ -1930,10 +2048,10 @@ mod tests {
             .expect("map-valued object closes")
         };
 
-        assert_eq!(
-            closure(map(0x8000_0000_0000_0000)),
-            closure(map(0x0000_0000_0000_0000))
-        );
+        assert!(same_closure(
+            &closure(map(0x8000_0000_0000_0000)),
+            &closure(map(0x0000_0000_0000_0000)),
+        ));
     }
 
     /// Maps of different `MapType` are not equal, even when both are empty.
@@ -1959,10 +2077,10 @@ mod tests {
             .expect("map-valued object closes")
         };
 
-        assert_ne!(
-            closure(&string_types, empty(ValueType::String)),
-            closure(&integer_types, empty(ValueType::Integer))
-        );
+        assert!(!same_closure(
+            &closure(&string_types, empty(ValueType::String)),
+            &closure(&integer_types, empty(ValueType::Integer)),
+        ));
     }
 
     /// Object type `A` declared with integer attributes in `order`, an
@@ -2035,14 +2153,14 @@ mod tests {
             &[],
         )
         .expect("one object closes");
-        assert_ne!(closure, swapped);
+        assert!(!same_closure(&closure, &swapped));
         let rebuilt = ObjectClosure::new(
             &admitting,
             [(owner.clone(), vec![("b", int(2)), ("a", int(1))])],
             &[],
         )
         .expect("one object closes");
-        assert_eq!(closure, rebuilt);
+        assert!(same_closure(&closure, &rebuilt));
     }
 
     /// TC-904 row 11: attributes of different types, more than two of them

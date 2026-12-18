@@ -12,9 +12,8 @@ mod common;
 use filament_exact::{
     from_admitted, BoundedQuantityType, Cancel, CancelCause, CardinalityBound, CarriedQuantityType,
     CollectionKind, CollectionType, FieldValue, FloatType, Identifier, IeeeWidth, IllTypedCause,
-    Integer, IntegerInterval, MapType, Meter, NodeKey, OptionValue, Outcome, Presence, Quantity,
-    QuantityCarrier, Rational, RoundingMode, ScalarLimits, UnionMember, UnitId, Value, ValueType,
-    VariantId,
+    Integer, IntegerInterval, MapType, NodeKey, OptionValue, Outcome, Presence, Quantity,
+    QuantityCarrier, Rational, RoundingMode, UnionMember, UnitId, Value, ValueType, VariantId,
 };
 use filament_semantic_value::declaration::{
     admits_equality_conversion, operand_value, CompositeDeclaration, CompositeShape,
@@ -169,25 +168,9 @@ fn ill_typed(cause: IllTypedCause) -> DeclarationCause {
     DeclarationCause::Type(cause)
 }
 
-fn meter() -> Meter {
-    Meter::new(ScalarLimits {
-        integer_bits: u64::MAX,
-        decimal_digits: u64::MAX,
-        scale_expansion: u64::MAX,
-        text_input_bytes: u64::MAX,
-        text_scalars: u64::MAX,
-        normalized_scalars: u64::MAX,
-        unit_edges: u64::MAX,
-        value_occurrences: u64::MAX,
-        work_units: u64::MAX,
-        result_units: u64::MAX,
-        projection_bytes: 0,
-    })
-}
-
 // ---------------------------------------------------------------- AC-1
 
-/// `contains_ieee` reaches a float through `Map` links, and the metered walk
+/// `contains_ieee` reaches a float through `Map` links, and the accounted walk
 /// (a `Set` element's check) agrees and charges a `Map` link as a `Collection`
 /// link.
 #[trace("TC-927", "FR-127-AC-1")]
@@ -298,7 +281,7 @@ fn map_over_floats_is_admitted_and_set_of_such_a_map_is_refused() {
 // ---------------------------------------------------------------- AC-3
 
 /// A map's value type receives every refusal an `Option` payload or a
-/// collection element does, and the plain and metered walks agree.
+/// collection element does, and the plain and accounted walks agree.
 #[trace("TC-927", "FR-127-AC-3")]
 #[test]
 fn map_value_type_is_refused_as_inside_option_and_collection() {
@@ -338,7 +321,7 @@ fn map_value_type_is_refused_as_inside_option_and_collection() {
             map_of(map_of(inner.clone(), None), bound(0, 2)),
             ValueType::option(map_of(inner.clone(), None)),
         ] {
-            // Metered: environment admission.
+            // Cursor-accounted environment admission.
             assert_eq!(
                 declare(core::slice::from_ref(&wrapped)).err(),
                 Some(cause.clone()),
@@ -1219,12 +1202,15 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
     )
     .unwrap();
     let compare = |left: i64, right: i64| {
-        checked.evaluate(
-            &environment,
-            &Value::Quantity(quantity(left, unit_u())),
-            &Value::Quantity(quantity(right, unit_u())),
-            &mut meter(),
-        )
+        checked
+            .evaluate(
+                &environment,
+                &Value::Quantity(quantity(left, unit_u())),
+                &Value::Quantity(quantity(right, unit_u())),
+                &mut common::construction_account(100_000, 100_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap()
     };
     assert!(matches!(compare(50, 3), Outcome::Completed(false)));
     assert!(matches!(compare(50, 50), Outcome::Completed(true)));
@@ -1321,7 +1307,15 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
             .unwrap()
     };
     let compare = |left: i64, right: i64| {
-        checked.evaluate(&holder, &holding(left), &holding(right), &mut meter())
+        checked
+            .evaluate(
+                &holder,
+                &holding(left),
+                &holding(right),
+                &mut common::construction_account(100_000, 100_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap()
     };
     assert!(matches!(compare(9, 3), Outcome::Completed(false)));
     assert!(matches!(compare(4, 4), Outcome::Completed(true)));
@@ -1364,12 +1358,24 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
     let same_value = Value::Quantity(Quantity::new(rational(25, 100), unit_u()));
     let different_value = Value::Quantity(Quantity::new(rational(1, 2), unit_u()));
     assert!(matches!(
-        checked.evaluate(&environment, &left, &same_value, &mut meter()),
-        Outcome::Completed(true)
+        checked.evaluate(
+            &environment,
+            &left,
+            &same_value,
+            &mut common::construction_account(100_000, 100_000).cursor(),
+            &common::construction_event
+        ),
+        Ok(Outcome::Completed(true))
     ));
     assert!(matches!(
-        checked.evaluate(&environment, &left, &different_value, &mut meter()),
-        Outcome::Completed(false)
+        checked.evaluate(
+            &environment,
+            &left,
+            &different_value,
+            &mut common::construction_account(100_000, 100_000).cursor(),
+            &common::construction_event
+        ),
+        Ok(Outcome::Completed(false))
     ));
     assert!(!admits_equality_conversion(
         &carried,
@@ -1389,7 +1395,8 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
         &EqualityOperand::converted(carried_integer.clone(), carried_integer.clone()),
         &Value::Quantity(quantity(2, unit_u())),
         &UnitScope::new(&table),
-        &mut meter(),
+        &mut common::construction_account(100_000, 100_000).cursor(),
+        &common::construction_event,
     )
     .expect("same-type carried result is admitted without conversion");
     let Value::Quantity(result) = result else {
@@ -1431,18 +1438,20 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
             &record_types,
             &held_record(2),
             &held_record(2),
-            &mut meter()
+            &mut common::construction_account(100_000, 100_000).cursor(),
+            &common::construction_event,
         ),
-        Outcome::Completed(true)
+        Ok(Outcome::Completed(true))
     ));
     assert!(matches!(
         record_equality.evaluate(
             &record_types,
             &held_record(2),
             &held_record(1),
-            &mut meter()
+            &mut common::construction_account(100_000, 100_000).cursor(),
+            &common::construction_event,
         ),
-        Outcome::Completed(false)
+        Ok(Outcome::Completed(false))
     ));
 
     let sequence_type = ValueType::collection(CollectionType::new(
@@ -1469,18 +1478,20 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
             &environment,
             &held_sequence(2),
             &held_sequence(2),
-            &mut meter()
+            &mut common::construction_account(100_000, 100_000).cursor(),
+            &common::construction_event,
         ),
-        Outcome::Completed(true)
+        Ok(Outcome::Completed(true))
     ));
     assert!(matches!(
         collection_equality.evaluate(
             &environment,
             &held_sequence(2),
             &held_sequence(1),
-            &mut meter()
+            &mut common::construction_account(100_000, 100_000).cursor(),
+            &common::construction_event,
         ),
-        Outcome::Completed(false)
+        Ok(Outcome::Completed(false))
     ));
 
     let plain_quantity = ValueType::Quantity(unit_u());
