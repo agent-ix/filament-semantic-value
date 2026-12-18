@@ -11,9 +11,9 @@ mod common;
 use filament_exact::accounting_v2::SelectedAccount;
 use filament_exact::{
     compare_unretained_v2_schedule, copy_rational_v2_schedule,
-    rational_arithmetic_unretained_v2_grants, ComparisonOperator, DecimalType, Integer,
-    IntegerInterval, LimitKind, NodeKey, Outcome, Quantity, Rational, RationalArithmetic,
-    RoundingMode, ScalarLimits, UnitId,
+    rational_arithmetic_unretained_v2_grants, rational_pow_unretained_v2_grants,
+    ComparisonOperator, DecimalType, Integer, IntegerInterval, LimitKind, NodeKey, Outcome,
+    Quantity, Rational, RationalArithmetic, RoundingMode, ScalarLimits, UnitId,
 };
 use filament_semantic_value::quantity::{
     compare_quantity, convert_quantity, evaluate_quantity_unit, QuantityOperation, QuantityTarget,
@@ -314,4 +314,157 @@ fn convert_to_decimal_and_integer_targets_retain_once_in_the_owner() {
             "{target:?}"
         );
     }
+}
+
+/// Events of a binary same-unit-root product or quotient of `left` and `right`
+/// (unit 11, no edges): both identity reads, each operand multiplied by the
+/// unit's coherence 1/1 into the compound unit, then the operation.
+fn compound_operands(left: i64, right: i64) -> u64 {
+    grants(RationalArithmetic::Multiply(&rat(left, 1), &rat(1, 1)))
+        + grants(RationalArithmetic::Multiply(&rat(right, 1), &rat(1, 1)))
+}
+
+#[trace("FR-137-AC-7")]
+#[test]
+fn multiply_grants_the_coherence_products_the_product_and_one_retention() {
+    let table = table();
+    let (left, right) = (quantity(3, 11), quantity(5, 11));
+    let operands = compound_operands(3, 5);
+    let product = grants(RationalArithmetic::Multiply(&rat(3, 1), &rat(5, 1)));
+    // Events: 2 identity reads, the two coherence products, the product, the
+    // retention (W 0, R 1).
+    let (events, work) = (2 + operands + product + 1, operands + product);
+    let mut exact = account(work, 1);
+    let mut cursor = exact.cursor();
+    let (outcome, _) = evaluate_quantity_unit(
+        QuantityOperation::Multiply(
+            table.resolve(&left).unwrap(),
+            table.resolve(&right).unwrap(),
+        ),
+        &mut cursor,
+        &common::construction_event,
+    )
+    .unwrap()
+    .unwrap();
+    let Outcome::Completed(result) = outcome else {
+        panic!("the product completes: {outcome:?}");
+    };
+    assert_eq!(result.magnitude(), &rat(15, 1));
+    assert_eq!(cursor.pending().stream_ordinal, events);
+    let paid = cursor.snapshot();
+    assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(work));
+    assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(1));
+
+    // One work block short: the stop leaves the earlier grants paid and
+    // returns no quantity, and nothing is retained.
+    let mut short = account(work - 1, 1);
+    let mut cursor = short.cursor();
+    let stopped = evaluate_quantity_unit(
+        QuantityOperation::Multiply(
+            table.resolve(&left).unwrap(),
+            table.resolve(&right).unwrap(),
+        ),
+        &mut cursor,
+        &common::construction_event,
+    );
+    assert!(stopped.is_err());
+    assert_eq!(
+        cursor.snapshot().consumed(LimitKind::WorkUnits),
+        Some(work - 1)
+    );
+    assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
+}
+
+#[trace("FR-137-AC-7")]
+#[test]
+fn divide_grants_the_quotient_and_a_zero_divisor_is_undefined_after_the_identity_reads() {
+    let table = table();
+    let (left, right) = (quantity(3, 11), quantity(5, 11));
+    let operands = compound_operands(3, 5);
+    let quotient = grants(RationalArithmetic::Divide(&rat(3, 1), &rat(5, 1)));
+    let (events, work) = (2 + operands + quotient + 1, operands + quotient);
+    let mut exact = account(work, 1);
+    let mut cursor = exact.cursor();
+    let (outcome, _) = evaluate_quantity_unit(
+        QuantityOperation::Divide(
+            table.resolve(&left).unwrap(),
+            table.resolve(&right).unwrap(),
+        ),
+        &mut cursor,
+        &common::construction_event,
+    )
+    .unwrap()
+    .unwrap();
+    let Outcome::Completed(result) = outcome else {
+        panic!("the quotient completes: {outcome:?}");
+    };
+    assert_eq!(result.magnitude(), &rat(3, 5));
+    assert_eq!(cursor.pending().stream_ordinal, events);
+    assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(work));
+
+    // A zero divisor is Undefined right after the identity reads, before any
+    // arithmetic grant: only the two reads are paid and nothing is retained.
+    let zero = quantity(0, 11);
+    let mut exact = account(u64::MAX, 1);
+    let mut cursor = exact.cursor();
+    let (outcome, _) = evaluate_quantity_unit(
+        QuantityOperation::Divide(table.resolve(&left).unwrap(), table.resolve(&zero).unwrap()),
+        &mut cursor,
+        &common::construction_event,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, Outcome::Undefined(_)), "{outcome:?}");
+    assert_eq!(cursor.pending().stream_ordinal, 2);
+    assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(0));
+    assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
+}
+
+#[trace("FR-137-AC-7")]
+#[test]
+fn power_grants_one_identity_read_the_coherence_product_the_power_and_one_retention() {
+    let table = table();
+    let base = quantity(3, 11);
+    let exponent = Integer::from(2_i64);
+    let coherence = grants(RationalArithmetic::Multiply(&rat(3, 1), &rat(1, 1)));
+    let power = rational_pow_unretained_v2_grants(&rat(3, 1), &exponent).unwrap();
+    // 3^2 is an ordinary pair: the size gate alone, which carries no work.
+    assert_eq!(power, 1);
+    // Events: 1 identity read, the coherence product, the power, the retention.
+    let (events, work) = (1 + coherence + power + 1, coherence);
+    let mut exact = account(work, 1);
+    let mut cursor = exact.cursor();
+    let (outcome, _) = evaluate_quantity_unit(
+        QuantityOperation::Power(table.resolve(&base).unwrap(), &exponent),
+        &mut cursor,
+        &common::construction_event,
+    )
+    .unwrap()
+    .unwrap();
+    let Outcome::Completed(result) = outcome else {
+        panic!("the power completes: {outcome:?}");
+    };
+    assert_eq!(result.magnitude(), &rat(9, 1));
+    assert_eq!(cursor.pending().stream_ordinal, events);
+    let paid = cursor.snapshot();
+    assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(work));
+    assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(1));
+
+    // A zero base with a negative exponent is Undefined right after the one
+    // identity read, before any arithmetic grant.
+    let zero = quantity(0, 11);
+    let negative = Integer::from(-1_i64);
+    let mut exact = account(u64::MAX, 1);
+    let mut cursor = exact.cursor();
+    let (outcome, _) = evaluate_quantity_unit(
+        QuantityOperation::Power(table.resolve(&zero).unwrap(), &negative),
+        &mut cursor,
+        &common::construction_event,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, Outcome::Undefined(_)), "{outcome:?}");
+    assert_eq!(cursor.pending().stream_ordinal, 1);
+    assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(0));
+    assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
 }
