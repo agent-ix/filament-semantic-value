@@ -295,7 +295,7 @@ fn opaque_projection_keeps_native_payload_scalar_reason_and_default_code() {
     );
 }
 
-#[trace("FR-138-AC-3", "FR-138-AC-4")]
+#[trace("FR-138-AC-3", "FR-138-AC-4", "FR-138-AC-7")]
 #[test]
 fn projection_budget_has_independent_exact_written_length_and_work_bounds() {
     // One native dispatch, two copied UTF8 bytes, and one insertion action.
@@ -337,6 +337,47 @@ fn projection_budget_has_independent_exact_written_length_and_work_bounds() {
             assert_eq!(budget.borrow().init, 17 + initialized);
         }
     }
+
+    use filament_exact::accounting_v2::{AdmissionResult, EventKind};
+    use filament_exact::LimitKind;
+    use filament_semantic_value::accounting::GrantStop;
+    use filament_semantic_value::catalog::projection::{
+        catalog_fields_with_cursor, ProjectionAdmission,
+    };
+    let describe = |_, ordinal| common::construction_event(ordinal);
+    let projection = u64::try_from(initialized).unwrap();
+    let mut exact = common::account(0, 0, projection);
+    let permit = &mut |_| Ok::<(), core::convert::Infallible>(());
+    let fields = catalog_fields_with_cursor(&Single, &mut exact.cursor(), &describe, permit)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fields.get("field"), Some("π"));
+    assert_eq!(
+        exact
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::ProjectionBytes),
+        Some(projection)
+    );
+    assert_eq!(
+        exact.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(0)
+    );
+    let mut short = common::account(0, 0, projection - 1);
+    let denied = catalog_fields_with_cursor(&Single, &mut short.cursor(), &describe, permit);
+    assert!(
+        matches!(denied, Err(ValueFundingError::Policy(ProjectionAdmission::Accounting(GrantStop::Commit {
+        result: AdmissionResult::Denied(ref denial), ..
+    }))) if denial.event.kind == EventKind::ProjectionRetention)
+    );
+    assert_eq!(
+        short
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::ProjectionBytes),
+        Some(2)
+    );
 }
 
 #[trace("FR-138-AC-3", "FR-138-AC-4")]

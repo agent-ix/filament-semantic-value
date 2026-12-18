@@ -103,6 +103,8 @@ pub use admitted::{
 };
 
 mod membership;
+mod structural_accounting;
+pub use structural_accounting::{StructuralCheckpoint, StructuralVisit};
 
 /// One object-type field's identity: the object type that declares it and
 /// its declared name (QSpec FR-151 field redefinition names its target this way).
@@ -997,6 +999,13 @@ pub enum CompositeCheckpoint {
     Slot(usize),
     /// The checked expression in this position is about to execute.
     Member(usize),
+    /// A reached member's nested structural check or its fixed continuation.
+    Membership {
+        /// The declared member position.
+        slot: usize,
+        /// The membership walk's actual event or static continuation.
+        checkpoint: StructuralCheckpoint,
+    },
     /// The completed composite's full result-retention gate.
     Retention,
     /// The caller's next continuation, including final settlement.
@@ -1043,7 +1052,9 @@ fn composite_descriptor(
             descriptor.kind = EventKind::ResultRetention;
             descriptor.phase_block = None;
         }
-        CompositeCheckpoint::Member(_) | CompositeCheckpoint::Continue => {}
+        CompositeCheckpoint::Member(_)
+        | CompositeCheckpoint::Membership { .. }
+        | CompositeCheckpoint::Continue => {}
     }
     descriptor
 }
@@ -3817,7 +3828,7 @@ impl TypeEnvironment {
         self.same_type_with_comparison(
             left,
             right,
-            &mut || funding.work(1),
+            &mut |_| funding.work(1),
             &mut |a, b| funding.compare(a, b),
             &mut |a, b| funding.same_type(a, b),
         )
@@ -4262,7 +4273,7 @@ impl TypeEnvironment {
         self.same_type_with_comparison(
             left,
             right,
-            before,
+            &mut |_| before(),
             &mut |a, b| Ok(a.cmp(b)),
             &mut |a, b| Ok(a == b),
         )
@@ -4273,13 +4284,13 @@ impl TypeEnvironment {
         &self,
         left: &ValueType,
         right: &ValueType,
-        before: &mut impl FnMut() -> Result<(), E>,
+        before: &mut impl FnMut(StructuralVisit) -> Result<(), E>,
         compare: &mut impl FnMut(&NodeKey, &NodeKey) -> Result<core::cmp::Ordering, E>,
         same_leaf: &mut impl FnMut(&ValueType, &ValueType) -> Result<bool, E>,
     ) -> Result<bool, E> {
         let (mut left, mut right) = (left, right);
         loop {
-            before()?;
+            before(StructuralVisit::TypeLink)?;
             match (left, right) {
                 (ValueType::Option(a), ValueType::Option(b)) => {
                     left = a;
@@ -4308,7 +4319,12 @@ impl TypeEnvironment {
                     right = b.values();
                 }
                 (ValueType::Composite(a), ValueType::Composite(b)) => {
-                    return self.same_composite_with_comparison(a, b, before, compare);
+                    return self.same_composite_with_comparison(
+                        a,
+                        b,
+                        &mut || before(StructuralVisit::KeyComparison),
+                        compare,
+                    );
                 }
                 // QExact FR-387 identity: unit and both bounds.
                 (ValueType::BoundedQuantity(_), ValueType::BoundedQuantity(_)) => {
@@ -4813,6 +4829,19 @@ impl TypeEnvironment {
         value: &Value,
         funding: &NativeFunding<'_, E>,
     ) -> Result<(), SlotFundingRefusal<E>> {
+        self.admits_for_closure_observed(expected, value, funding, &mut |_, _| Ok(()))
+    }
+
+    fn admits_for_closure_observed<E>(
+        &self,
+        expected: &ValueType,
+        value: &Value,
+        funding: &NativeFunding<'_, E>,
+        before: &mut impl FnMut(
+            crate::supplied_membership::MembershipEvent,
+            MembershipLocus,
+        ) -> Result<(), E>,
+    ) -> Result<(), SlotFundingRefusal<E>> {
         struct Reservations<'f, 'a, E> {
             funding: &'f NativeFunding<'a, E>,
             refusal: core::cell::RefCell<Option<FundingFailure<E>>>,
@@ -4879,6 +4908,7 @@ impl TypeEnvironment {
             at,
             funding,
             &reservation,
+            before,
         );
         let refusal = reservation.refusal.into_inner();
         match refusal {
@@ -6410,7 +6440,15 @@ impl TypeEnvironment {
         for (index, (value_type, expression)) in member.positions.iter().zip(payload).enumerate() {
             visit_composite_slot(cursor, describe, index, CompositeCheckpoint::Member(index))?;
             let outcome = expression(cursor)?;
-            match admitted(self, value_type, outcome, cursor)? {
+            match admitted(self, value_type, outcome, cursor, &|checkpoint, ordinal| {
+                describe(
+                    CompositeCheckpoint::Membership {
+                        slot: index,
+                        checkpoint,
+                    },
+                    ordinal,
+                )
+            })? {
                 Ok(value) => {
                     add_composite_occurrence(&mut occurrences, &value);
                     try_push(&mut values, value, &GlobalReservations)?;
@@ -6519,7 +6557,21 @@ impl TypeEnvironment {
                         CompositeCheckpoint::Member(index),
                     )?;
                     let outcome = expression(cursor)?;
-                    match admitted(self, field.value_type(), outcome, cursor)? {
+                    match admitted(
+                        self,
+                        field.value_type(),
+                        outcome,
+                        cursor,
+                        &|checkpoint, ordinal| {
+                            describe(
+                                CompositeCheckpoint::Membership {
+                                    slot: index,
+                                    checkpoint,
+                                },
+                                ordinal,
+                            )
+                        },
+                    )? {
                         Ok(value) => {
                             add_composite_occurrence(&mut occurrences, &value);
                             FieldValue::Present(value)
@@ -6557,7 +6609,15 @@ impl TypeEnvironment {
         for (index, (value_type, expression)) in declared.iter().zip(positions).enumerate() {
             visit_composite_slot(cursor, describe, index, CompositeCheckpoint::Member(index))?;
             let outcome = expression(cursor)?;
-            match admitted(self, value_type, outcome, cursor)? {
+            match admitted(self, value_type, outcome, cursor, &|checkpoint, ordinal| {
+                describe(
+                    CompositeCheckpoint::Membership {
+                        slot: index,
+                        checkpoint,
+                    },
+                    ordinal,
+                )
+            })? {
                 Ok(value) => {
                     add_composite_occurrence(&mut occurrences, &value);
                     try_push(&mut slots, FieldValue::Present(value), &GlobalReservations)?;
@@ -7034,6 +7094,7 @@ fn admitted(
     value_type: &ValueType,
     outcome: Outcome<Value>,
     cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(StructuralCheckpoint, u64) -> EventDescriptor,
 ) -> Result<Result<Value, Stop>, CompositeEvaluationError> {
     let value = match outcome_into_stop(outcome) {
         Ok(value) => value,
@@ -7041,9 +7102,7 @@ fn admitted(
     };
     accounting::check_cancellation(cursor)?;
     let admitted = types
-        .admits_with_funding(value_type, &value, &mut |_| {
-            accounting::check_cancellation(cursor)
-        })
+        .admits_with_cursor(value_type, &value, cursor, describe)
         .map_err(|error| match error {
             AdmissionWorkError::Caller(stop) => CompositeEvaluationError::Accounting(stop),
             AdmissionWorkError::Environment(failure) => {
@@ -8619,12 +8678,14 @@ mod checked_invariant_tests {
     fn deferred_result_names_failed_admission_and_preserves_prior_stop() {
         let mut account = crate::test_identity::construction_account(1024, 1024);
         let mut cursor = account.cursor();
+        let describe = |_, ordinal| crate::test_identity::construction_event(ordinal);
         refusal(
             admitted(
                 &TypeEnvironment::default(),
                 &ValueType::Boolean,
                 Outcome::Completed(Value::Integer(Integer::one())),
                 &mut cursor,
+                &describe,
             )
             .unwrap(),
             CheckedInvariantCause::DeferredResultNotAdmitted,
@@ -8634,6 +8695,7 @@ mod checked_invariant_tests {
             &ValueType::Boolean,
             Outcome::Completed(Value::Integer(Integer::one())),
             &mut cursor,
+            &describe,
         )
         .unwrap() else {
             panic!("failed admission must return the checked-invariant refusal");
@@ -8654,6 +8716,7 @@ mod checked_invariant_tests {
                 &ValueType::Boolean,
                 Outcome::Undefined(filament_exact::Undefined::DivisionByZero),
                 &mut cursor,
+                &describe,
             )
             .unwrap(),
             Err(Stop::Undefined(filament_exact::Undefined::DivisionByZero))

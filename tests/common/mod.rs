@@ -22,6 +22,10 @@ pub fn construction_event(ordinal: u64) -> EventDescriptor {
 }
 
 pub fn construction_account(work_units: u64, result_units: u64) -> SelectedAccount {
+    account(work_units, result_units, 0)
+}
+
+pub fn account(work_units: u64, result_units: u64, projection_bytes: u64) -> SelectedAccount {
     SelectedAccount::new(
         filament_exact::ScalarLimits {
             integer_bits: u64::MAX,
@@ -34,7 +38,7 @@ pub fn construction_account(work_units: u64, result_units: u64) -> SelectedAccou
             value_occurrences: u64::MAX,
             work_units,
             result_units,
-            projection_bytes: 0,
+            projection_bytes,
         },
         construction_event(0),
     )

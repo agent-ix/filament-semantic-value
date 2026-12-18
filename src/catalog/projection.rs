@@ -2,13 +2,17 @@
 //! Object-safe native family projection through the original caller's policy.
 
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::fmt::{self, Write};
+use filament_exact::accounting_v2::{Cursor, EventDescriptor, EventKind, GrantRequest};
 use filament_exact::{
     Integer, IntegerDecimalError, ReservationDenied, ValueFundingError, ValueFundingRequest,
 };
 use ix_trace_rs::implements;
 
 use super::{CatalogCoded, UndefinedCoded, UndefinedReason};
+use crate::accounting::{self, GrantStop};
 use crate::declaration::{OrderedIndex, StorageFailure, StorageRequest, StorageUnit};
 use crate::incomplete::IncompleteCoded;
 use crate::native_funding::{FundingFailure, NativeFunding};
@@ -83,10 +87,54 @@ pub struct ProjectedUndefinedRecord {
     pub fields: ProjectedFields,
 }
 
+/// The retained allocation owned by the runtime projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectionReservation {
+    /// The output buffer of the named projected field.
+    FieldString(&'static str),
+    /// The projected field map's ordered index.
+    FieldMap,
+}
+
+/// A reached projection reservation or the fixed continuation it establishes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectionCheckpoint {
+    /// The next retained storage request, before reservation or copying.
+    Reserve {
+        /// Zero-based ordinal of the actual retained request.
+        index: u64,
+        /// The buffer or map owning this request.
+        reservation: ProjectionReservation,
+        /// Full bytes requested by the retained storage owner.
+        bytes: usize,
+    },
+    /// Static continuation after the preceding grant.
+    Resume {
+        /// Zero-based ordinal of that retained storage request.
+        after: u64,
+        /// Its owning buffer or field map.
+        reservation: ProjectionReservation,
+    },
+}
+
+/// The runtime cursor and the original native admission hooks retain their
+/// own failure types in a projection stop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProjectionAdmission<E> {
+    /// The original Exact logical stop.
+    Accounting(GrantStop),
+    /// The original native or output-stage caller refusal.
+    Native(E),
+}
+
+type RetainedReserve<'a> =
+    dyn FnMut(ProjectionReservation, usize) -> Result<(), ReservationDenied> + 'a;
+
 /// The original family writes its fields through this one controlled owner.
 /// A failed child never publishes its parent field; the first failure latches.
 pub struct FieldFormatter<'a> {
     before: &'a mut dyn FnMut(ValueFundingRequest) -> Result<(), ReservationDenied>,
+    retained: &'a mut RetainedReserve<'a>,
     fields: ProjectedFields,
     stop: Option<ProjectionFailure>,
 }
@@ -106,6 +154,8 @@ impl FieldFormatter<'_> {
         }
         let mut output = NativeFormatter {
             funding: NativeFunding::new(&mut *self.before),
+            retained: &mut *self.retained,
+            field: Some(name),
             text: String::new(),
             stop: &mut self.stop,
         };
@@ -119,10 +169,21 @@ impl FieldFormatter<'_> {
         }
         let NativeFormatter {
             funding,
+            retained,
+            field: _,
             text,
             stop,
         } = output;
-        if let Err(failure) = funding.insert(&mut self.fields.entries, name, text) {
+        drop(funding);
+        let before = &mut *self.before;
+        let mut index_admission = |request| {
+            if let ValueFundingRequest::Reserve { bytes } = request {
+                retained(ProjectionReservation::FieldMap, bytes)?;
+            }
+            before(request)
+        };
+        let index_funding = NativeFunding::new(&mut index_admission);
+        if let Err(failure) = index_funding.insert(&mut self.fields.entries, name, text) {
             let failure = ProjectionFailure::from(failure);
             stop.get_or_insert(failure.clone());
             return Err(failure);
@@ -161,6 +222,8 @@ impl FieldFormatter<'_> {
 /// treat an arbitrary opaque Display implementation as funded scalar work.
 pub struct NativeFormatter<'a> {
     funding: NativeFunding<'a, ReservationDenied>,
+    retained: &'a mut RetainedReserve<'a>,
+    field: Option<&'static str>,
     text: String,
     stop: &'a mut Option<ProjectionFailure>,
 }
@@ -196,6 +259,10 @@ impl NativeFormatter<'_> {
             StorageRequest::new(usize::MAX, StorageUnit::Bytes),
         )?;
         self.funding.work(text.len())?;
+        if let (Some((_, bytes)), Some(name)) = (growth, self.field) {
+            (self.retained)(ProjectionReservation::FieldString(name), bytes)
+                .map_err(FundingFailure::Caller)?;
+        }
         self.funding
             .initialize(filament_exact::ValueRetention::Kept, text.len())?;
         if let Some((additional, bytes)) = growth {
@@ -373,19 +440,38 @@ fn run<E, T>(
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
     operation: impl FnOnce(&mut FieldFormatter<'_>) -> Result<T, ProjectionFailure>,
 ) -> Result<Result<(T, ProjectedFields), ProjectionUnavailable>, ValueFundingError<E>> {
-    let mut original = None;
+    run_with_retention(before, &mut |_, _| Ok(()), operation)
+}
+
+#[implements("FR-138-AC-7")]
+fn run_with_retention<E, T>(
+    before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
+    retained: &mut impl FnMut(ProjectionReservation, usize) -> Result<(), E>,
+    operation: impl FnOnce(&mut FieldFormatter<'_>) -> Result<T, ProjectionFailure>,
+) -> Result<Result<(T, ProjectedFields), ProjectionUnavailable>, ValueFundingError<E>> {
+    let original = RefCell::new(None);
     let (result, fields, stop) = {
         let mut erased = |request| {
-            if original.is_some() {
+            if original.borrow().is_some() {
                 return Err(ReservationDenied);
             }
             before(request).map_err(|error| {
-                original = Some(error);
+                *original.borrow_mut() = Some(error);
+                ReservationDenied
+            })
+        };
+        let mut erased_retained = |reservation, bytes| {
+            if original.borrow().is_some() {
+                return Err(ReservationDenied);
+            }
+            retained(reservation, bytes).map_err(|error| {
+                *original.borrow_mut() = Some(error);
                 ReservationDenied
             })
         };
         let mut output = FieldFormatter {
             before: &mut erased,
+            retained: &mut erased_retained,
             fields: ProjectedFields::default(),
             stop: None,
         };
@@ -395,7 +481,7 @@ fn run<E, T>(
         let result = start.and_then(|()| operation(&mut output));
         (result, output.fields, output.stop)
     };
-    if let Some(error) = original {
+    if let Some(error) = original.into_inner() {
         return Err(ValueFundingError::Policy(error));
     }
     let result = match stop {
@@ -417,6 +503,86 @@ fn run<E, T>(
     }
 }
 
+#[implements("FR-138-AC-7")]
+fn retain_projection(
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(ProjectionCheckpoint, u64) -> EventDescriptor,
+    index: &mut u64,
+    reservation: ProjectionReservation,
+    bytes: usize,
+) -> Result<(), GrantStop> {
+    let ordinal = cursor.pending().stream_ordinal;
+    let next = accounting::next_ordinal(cursor)?;
+    let mut event = describe(
+        ProjectionCheckpoint::Reserve {
+            index: *index,
+            reservation,
+            bytes,
+        },
+        ordinal,
+    );
+    event.stream_ordinal = ordinal;
+    event.kind = EventKind::ProjectionRetention;
+    event.phase_block = None;
+    let amount = u64::try_from(bytes).map_err(|_| GrantStop::AmountOverflow {
+        event: event.clone(),
+        pending: cursor.pending().clone(),
+        paid: cursor.snapshot(),
+    })?;
+    let mut pending = describe(
+        ProjectionCheckpoint::Resume {
+            after: *index,
+            reservation,
+        },
+        next,
+    );
+    pending.stream_ordinal = next;
+    accounting::grant(
+        cursor,
+        GrantRequest {
+            event,
+            next_pending: pending,
+            work: 0,
+            results: 0,
+            projection: amount,
+            sizes: Vec::new(),
+        },
+    )?;
+    *index += 1;
+    Ok(())
+}
+
+fn run_with_cursor<E, T>(
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(ProjectionCheckpoint, u64) -> EventDescriptor,
+    before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
+    operation: impl FnOnce(&mut FieldFormatter<'_>) -> Result<T, ProjectionFailure>,
+) -> Result<
+    Result<(T, ProjectedFields), ProjectionUnavailable>,
+    ValueFundingError<ProjectionAdmission<E>>,
+> {
+    accounting::check_cancellation(cursor)
+        .map_err(|stop| ValueFundingError::Policy(ProjectionAdmission::Accounting(stop)))?;
+    let cursor = RefCell::new(cursor);
+    let mut index = 0;
+    let mut native = |request| {
+        accounting::check_cancellation(&mut cursor.borrow_mut())
+            .map_err(ProjectionAdmission::Accounting)?;
+        before(request).map_err(ProjectionAdmission::Native)
+    };
+    let mut retained = |reservation, bytes| {
+        retain_projection(
+            &mut cursor.borrow_mut(),
+            describe,
+            &mut index,
+            reservation,
+            bytes,
+        )
+        .map_err(ProjectionAdmission::Accounting)
+    };
+    run_with_retention(&mut native, &mut retained, operation)
+}
+
 /// Project an opaque native refusal without invoking an unadmitted legacy map.
 /// # Errors
 /// Original caller/native storage error, or typed missing native capability.
@@ -427,6 +593,27 @@ pub fn catalog_fields_with_funding<E>(
 ) -> Result<Result<Option<ProjectedFields>, ProjectionUnavailable>, ValueFundingError<E>> {
     run(before, |out| cause.project_catalog_fields(out))
         .map(|result| result.map(|(present, fields)| present.map(|()| fields)))
+}
+
+/// Project runtime catalog fields using the original account for retained
+/// projection bytes and the separate native admission callback for work,
+/// initialization and storage. No partial map is returned after a stop.
+/// # Errors
+/// Original logical or native failure, or a missing opaque projection hook.
+#[implements("FR-138-AC-7")]
+pub fn catalog_fields_with_cursor<E>(
+    cause: &dyn CatalogCoded,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(ProjectionCheckpoint, u64) -> EventDescriptor,
+    before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
+) -> Result<
+    Result<Option<ProjectedFields>, ProjectionUnavailable>,
+    ValueFundingError<ProjectionAdmission<E>>,
+> {
+    run_with_cursor(cursor, describe, before, |out| {
+        cause.project_catalog_fields(out)
+    })
+    .map(|result| result.map(|(present, fields)| present.map(|()| fields)))
 }
 
 /// Project semantic-incomplete catalog fields under the original diagnostic
@@ -442,6 +629,26 @@ pub fn incomplete_fields_with_funding<E>(
         .map(|result| result.map(|(present, fields)| present.map(|()| fields)))
 }
 
+/// Project semantic-incomplete fields on the same runtime accounting stream.
+/// The opaque family's original reason and locus remain with its owner.
+/// # Errors
+/// Original logical or native failure, or a missing opaque projection hook.
+#[implements("FR-138-AC-7")]
+pub fn incomplete_fields_with_cursor<E>(
+    cause: &dyn IncompleteCoded,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(ProjectionCheckpoint, u64) -> EventDescriptor,
+    before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
+) -> Result<
+    Result<Option<ProjectedFields>, ProjectionUnavailable>,
+    ValueFundingError<ProjectionAdmission<E>>,
+> {
+    run_with_cursor(cursor, describe, before, |out| {
+        cause.project_incomplete_fields(out)
+    })
+    .map(|result| result.map(|(present, fields)| present.map(|()| fields)))
+}
+
 /// Project the original opaque undefined reason and its native fields.
 /// # Errors
 /// Original caller/native storage error, or typed missing native capability.
@@ -452,6 +659,26 @@ pub fn undefined_record_with_funding<E>(
 ) -> Result<Result<ProjectedUndefinedRecord, ProjectionUnavailable>, ValueFundingError<E>> {
     run(before, |out| cause.project_undefined_record(out))
         .map(|result| result.map(|(reason, fields)| ProjectedUndefinedRecord { reason, fields }))
+}
+
+/// Project the original runtime undefined reason and native fields using its
+/// exclusive cursor for retained projection bytes.
+/// # Errors
+/// Original logical or native failure, or a missing opaque projection hook.
+#[implements("FR-138-AC-7")]
+pub fn undefined_record_with_cursor<E>(
+    cause: &dyn UndefinedCoded,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(ProjectionCheckpoint, u64) -> EventDescriptor,
+    before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
+) -> Result<
+    Result<ProjectedUndefinedRecord, ProjectionUnavailable>,
+    ValueFundingError<ProjectionAdmission<E>>,
+> {
+    run_with_cursor(cursor, describe, before, |out| {
+        cause.project_undefined_record(out)
+    })
+    .map(|result| result.map(|(reason, fields)| ProjectedUndefinedRecord { reason, fields }))
 }
 
 /// Materialize the native undefined record, then its unchanged default
@@ -476,8 +703,11 @@ pub fn undefined_catalog_code_with_funding<E>(
                 ReservationDenied
             })
         };
+        let mut no_retained = |_, _| Ok(());
         let mut output = NativeFormatter {
             funding: NativeFunding::new(&mut erased),
+            retained: &mut no_retained,
+            field: None,
             text: String::new(),
             stop: &mut stop,
         };

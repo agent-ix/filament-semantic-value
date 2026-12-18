@@ -927,6 +927,7 @@ impl TypeEnvironment {
         at: MembershipLocus,
         funding: &NativeFunding<'_, E>,
         reservation: &impl ReservationPolicy,
+        before: &mut impl FnMut(MembershipEvent, MembershipLocus) -> Result<(), E>,
     ) -> Result<(), SlotFundingRefusal<E>> {
         self.admits_walk_core(
             expected,
@@ -935,7 +936,12 @@ impl TypeEnvironment {
             at,
             &mut |boundary| {
                 let amount = match boundary {
-                    MembershipBoundary::Event(..) => 1,
+                    MembershipBoundary::Event(event, locus) => {
+                        before(event, locus).map_err(|error| {
+                            SlotFundingRefusal::Funding(FundingFailure::Caller(error))
+                        })?;
+                        1
+                    }
                     MembershipBoundary::NativeWork(amount) => amount,
                     MembershipBoundary::AfterHelper(..)
                     | MembershipBoundary::RequiresQualification(..) => 0,

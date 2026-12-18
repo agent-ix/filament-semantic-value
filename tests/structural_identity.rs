@@ -27,7 +27,7 @@ fn root(dimension: filament_exact::NodeKey) -> UnitNode {
 }
 
 /// Package, path and ordinal each participate in all structural node lookups.
-#[trace("FR-128-AC-1")]
+#[trace("FR-128-AC-1", "FR-113-AC-20")]
 #[test]
 fn node_components_separate_dimension_unit_composite_and_enum_lookups() {
     let admitted = common::node_parts("P", "same", 1);
@@ -80,6 +80,47 @@ fn node_components_separate_dimension_unit_composite_and_enum_lookups() {
     ] {
         assert!(graph.unit(foreign).is_none());
     }
+
+    // Each reached type link is a logical unit. A wide identity key retains
+    // the native typed comparison rather than becoming a shortened surrogate.
+    let left_key = common::node_parts("P", &format!("{}a", "x".repeat(1024)), 1);
+    let right_key = common::node_parts("P", &format!("{}b", "x".repeat(1024)), 1);
+    let (mut left, mut right) = (
+        ValueType::Composite(left_key),
+        ValueType::Composite(right_key),
+    );
+    for _ in 0..64 {
+        left = ValueType::option(left);
+        right = ValueType::option(right);
+    }
+    let describe = |_, ordinal| common::construction_event(ordinal);
+    let mut exact = common::construction_account(66, 0);
+    assert!(!types
+        .same_type_with_cursor(&left, &right, &mut exact.cursor(), &describe)
+        .unwrap());
+    assert_eq!(
+        exact
+            .cursor()
+            .snapshot()
+            .consumed(filament_exact::LimitKind::WorkUnits),
+        Some(66)
+    );
+    let mut short = common::construction_account(65, 0);
+    assert!(matches!(
+        types.same_type_with_cursor(&left, &right, &mut short.cursor(), &describe),
+        Err(
+            filament_semantic_value::declaration::AdmissionWorkError::Caller(
+                filament_semantic_value::accounting::GrantStop::Commit { .. }
+            )
+        )
+    ));
+    assert_eq!(
+        short
+            .cursor()
+            .snapshot()
+            .consumed(filament_exact::LimitKind::WorkUnits),
+        Some(65)
+    );
 }
 
 /// Root ownership, owner chain and original declaration are separate keys.
