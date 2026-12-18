@@ -10,7 +10,6 @@ use alloc::boxed::Box;
 use alloc::vec;
 #[cfg(test)]
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 use core::fmt;
 
 use crate::native_funding::{FundingFailure, NativeFunding};
@@ -23,11 +22,9 @@ use filament_exact::accounting_v2::{Cursor, EventDescriptor, EventKind, SizeIncr
 use filament_exact::{
     BoundedInteger, Integer, IntegerInterval, LimitKind, Quantity, RationalDomain, UnitId,
 };
-use filament_exact::{
-    CheckedInvariantCause, InexactTarget, Outcome, QuantityCarrier, Refusal, Undefined,
-};
+use filament_exact::{InexactTarget, Outcome, QuantityCarrier, Refusal, Undefined};
 use filament_exact::{ComparisonOperator, IllTyped, IllTypedCause};
-use filament_exact::{DecimalLoss, DecimalResult, DecimalType, RoundingMode};
+use filament_exact::{DecimalLoss, DecimalResult, DecimalType, IntegerPlacement, RoundingMode};
 use filament_exact::{Rational, RationalArithmetic};
 use ix_trace_rs::implements;
 
@@ -1594,38 +1591,21 @@ fn convert_accounted<E>(
             decimal,
             inexact_conversion,
         } => {
-            let admitted = place_accounted(
+            ConvertedValue::Decimal(place_decimal_accounted(
                 &exact,
                 decimal,
-                Retained::Decimal,
                 *inexact_conversion,
                 accounting,
-            )?;
-            let retained = accounting.native(|funding| {
-                admitted
-                    .retain_with_funding(&mut |request| funding.request(request))
-                    .map_err(NativeFunding::native_failure)
-            })?;
-            ConvertedValue::Decimal(retained)
+            )?)
         }
         Target::Integer {
             placement,
             domain,
             inexact_conversion,
         } => {
-            let admitted = place_accounted(
-                &exact,
-                placement,
-                Retained::Integer(domain),
-                *inexact_conversion,
-                accounting,
-            )?;
-            accounting.native(|funding| funding.work(1))?;
-            let (coefficient, loss) = admitted.into_integer().ok_or_else(|| {
-                Stop::Refused(Refusal::CheckedInvariant {
-                    cause: CheckedInvariantCause::ExpectedIntegerPlacement,
-                })
-            })?;
+            let (coefficient, loss) =
+                place_integer_accounted(&exact, placement, domain, *inexact_conversion, accounting)?
+                    .into_parts();
             // The placement already admitted the same coefficient bounds.
             // Construct the bounded value through its native storage owner.
             let value = accounting.native(|funding| {
@@ -1678,19 +1658,19 @@ enum Retained<'a> {
     Integer(&'a IntegerInterval),
 }
 
-/// Place and admit the exact value at the target's scale on the caller's
-/// cursor, leaving result retention to the conversion owner.
+/// Place the exact value at the decimal target's scale on the caller's cursor,
+/// leaving result retention to the conversion owner.
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn place_accounted<E>(
+fn place_decimal_accounted<E>(
     exact: &Rational,
     decimal: &DecimalType,
-    retained: Retained<'_>,
     inexact_conversion: bool,
     accounting: &CheckedAccounting<'_, '_, E>,
-) -> Result<filament_exact::Admitted, CheckedValueError<E>> {
+) -> Result<DecimalResult, CheckedValueError<E>> {
     let outcome = accounting.provider(
         |cursor, before| {
-            decimal.admit_rational_v2_with_funding(
+            filament_exact::rational_to_decimal_unretained_v2_with_funding(
+                decimal,
                 exact,
                 cursor,
                 |ordinal| accounting.descriptor(ordinal),
@@ -1699,8 +1679,49 @@ fn place_accounted<E>(
         },
         CheckedExactError::Decimal,
     )?;
+    placement_outcome_accounted(outcome, Retained::Decimal, inexact_conversion, accounting)
+}
+
+/// Place the exact value at the scale-zero placement type of an integer
+/// domain on the caller's cursor, leaving result retention to the conversion
+/// owner.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn place_integer_accounted<E>(
+    exact: &Rational,
+    placement: &DecimalType,
+    domain: &IntegerInterval,
+    inexact_conversion: bool,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<IntegerPlacement, CheckedValueError<E>> {
+    let outcome = accounting.provider(
+        |cursor, before| {
+            filament_exact::rational_to_integer_v2_with_funding(
+                placement,
+                exact,
+                cursor,
+                |ordinal| accounting.descriptor(ordinal),
+                &mut |request| before(request),
+            )
+        },
+        CheckedExactError::Decimal,
+    )?;
+    placement_outcome_accounted(
+        outcome,
+        Retained::Integer(domain),
+        inexact_conversion,
+        accounting,
+    )
+}
+
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn placement_outcome_accounted<T, E>(
+    outcome: Outcome<T>,
+    retained: Retained<'_>,
+    inexact_conversion: bool,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<T, CheckedValueError<E>> {
     match outcome {
-        Outcome::Completed(admitted) => Ok(admitted),
+        Outcome::Completed(placed) => Ok(placed),
         Outcome::Refused(refusal) => Err(placement_refusal_accounted(
             refusal,
             retained,
@@ -1753,6 +1774,7 @@ mod checked_invariant_tests {
     use super::*;
     use crate::test_identity::{construction_account, construction_event};
     use crate::unit::{DimensionNode, NominalDeclaration, UnitNode};
+    use filament_exact::CheckedInvariantCause;
     use ix_trace_rs::trace;
 
     #[trace("FR-137-AC-2", "FR-137-AC-6")]
