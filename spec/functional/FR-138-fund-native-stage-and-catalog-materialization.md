@@ -99,6 +99,8 @@ an opaque cause does not authorize its later allocating projection.
     allocation growth, temporary formatting, initialized length and
     output-stage limits SHALL remain separate. On denial it SHALL retain the
     reached event and paid prefix and cease before the declined copy or publication.
+    Long UTF-8 copies SHALL observe cancellation between bounded physical
+    chunks of at most 256 bytes, without additional projection grants.
 
 ## Acceptance Criteria
 

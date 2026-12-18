@@ -108,6 +108,10 @@ conformance.
     no work debit. The caller supplies checked loci and the fixed pending
     continuation of each grant. Denial or cancellation SHALL preserve its typed
     accounting record and shall expose no partially constructed value.
+    Record name matching, declaration-plan construction, lookahead over
+    omitted fields and absent-slot materialization SHALL observe the original
+    cursor independently of logical slot grants. Observed cancellation
+    precedes a later semantic input refusal or omitted-slot action.
     The separate type-environment admission, identity and native storage
     limits remain in force.
     Runtime member conformance SHALL admit each reached nested value and each
@@ -205,7 +209,7 @@ conformance.
 | FR-113-AC-17 | A caller obtains the original declaration identity by reference, finds that declaration through `object_type_ref`, and calls `conforms_with_work_ref` without cloning either key before the callback. A callback denial is propagated unchanged before the first comparison. | Test (TC-912) |
 
 | FR-113-AC-18 | For primitive, nested Option/collection/map, record, tuple, sealed-union, unsealed-union and missing-declaration types, the caller-funded representability query returns exactly whether `runtime_type` returns `Some`, without materializing resolved output. Each work/storage denial occurs at the exact requested boundary, returns the original denial or cancellation, and prevents subsequent comparisons or allocations; physical allocation failure remains distinguishable. | Test (TC-912) |
-| FR-113-AC-19 | Runtime record, tuple and union construction commits one structural visit per reached supplied slot, preserves the first child stop, and retains the complete occurrence count once as R with its S gate and no added W. A denied grant leaves the preceding paid snapshot unchanged, suppresses later member evaluation or value retention, and carries its resolved or fixed pending descriptor. | Test and Inspection |
+| FR-113-AC-19 | Runtime record, tuple and union construction commits one structural visit per reached supplied slot, preserves the first child stop, and retains the complete occurrence count once as R with its S gate and no added W. A denied grant leaves the preceding paid snapshot unchanged, suppresses later member evaluation or value retention, and carries its resolved or fixed pending descriptor. Record preparation and omitted-slot work poll cancellation without adding slot W. | Test and Inspection |
 | FR-113-AC-20 | A Cursor-backed runtime type comparison and constructor member conformance commit the reached structural type-link, descriptor and nested-value events through the existing ordered walk. Wide structural keys retain their complete identity comparison, deep wrappers require one visit per reached link, and a denied event commits no increment or later visit. A native/cancellation stop remains separate from a semantic mismatch. | Test and Inspection |
 
 ## Dependencies
