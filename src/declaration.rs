@@ -63,15 +63,17 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use filament_exact::accounting_v2::{
+    Cursor, EventDescriptor, EventKind, GrantRequest, SizeIncrement,
+};
 use filament_exact::{
     compare_shifted, Charge, ChargePoint, CheckedInvariantCause, ComparisonOperator, Decimal,
     DecimalOperation, DecimalType, IllTyped, IllTypedCause, Integer, LimitKind, Meter, Outcome,
     Presence, Quantity, Rational, Refusal, UnitId,
 };
-use filament_exact::{
-    from_admitted_slots, retain_composite, Deferred, FieldValue, Value, ValueType,
-};
+use filament_exact::{from_admitted_slots, FieldValue, Value, ValueType};
 
+use crate::accounting::{self, GrantStop};
 use crate::enumeration::EnumMemberIndex;
 #[cfg(test)]
 use crate::quantity::convert_quantity;
@@ -982,6 +984,154 @@ impl FieldDeclaration {
     pub fn presence(&self) -> Presence {
         self.presence
     }
+}
+
+/// A deferred member expression evaluated on the original caller's cursor.
+pub type Deferred<'a> = Box<dyn FnOnce(&mut Cursor<'_>) -> Result<Outcome<Value>, GrantStop> + 'a>;
+
+/// A runtime construction boundary, in declared slot order. A caller binds
+/// each boundary to its authenticated checked locus and static continuation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompositeCheckpoint {
+    /// The owner is about to consume this supplied slot.
+    Slot(usize),
+    /// The checked expression in this position is about to execute.
+    Member(usize),
+    /// The completed composite's full result-retention gate.
+    Retention,
+    /// The caller's next continuation, including final settlement.
+    Continue,
+}
+
+/// A construction input or accounting failure, before a retained value is
+/// exposed. Ordinary language outcomes remain in the successful return arm.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum CompositeEvaluationError {
+    /// The declaration or supplied fields/positions did not admit construction.
+    #[error(transparent)]
+    Construction(#[from] ConstructionRefusal),
+    /// The caller's original accounting stream stopped.
+    #[error(transparent)]
+    Accounting(#[from] GrantStop),
+    /// Membership could not be decided because its native environment stopped.
+    #[error("composite member admission stopped: {0:?}")]
+    Environment(EnvironmentFailure),
+}
+
+impl From<StorageFailure> for CompositeEvaluationError {
+    fn from(failure: StorageFailure) -> Self {
+        Self::Construction(ConstructionRefusal {
+            component: Component::Value,
+            cause: failure.into(),
+        })
+    }
+}
+
+fn composite_descriptor(
+    describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    checkpoint: CompositeCheckpoint,
+    ordinal: u64,
+) -> EventDescriptor {
+    let mut descriptor = describe(checkpoint, ordinal);
+    descriptor.stream_ordinal = ordinal;
+    match checkpoint {
+        CompositeCheckpoint::Slot(_) => {
+            descriptor.kind = EventKind::StructuralVisit;
+            descriptor.phase_block = None;
+        }
+        CompositeCheckpoint::Retention => {
+            descriptor.kind = EventKind::ResultRetention;
+            descriptor.phase_block = None;
+        }
+        CompositeCheckpoint::Member(_) | CompositeCheckpoint::Continue => {}
+    }
+    descriptor
+}
+
+#[implements("FR-113-AC-19")]
+fn visit_composite_slot(
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    slot: usize,
+    next: CompositeCheckpoint,
+) -> Result<(), GrantStop> {
+    let ordinal = cursor.pending().stream_ordinal;
+    let next_ordinal = accounting::next_ordinal(cursor)?;
+    accounting::grant(
+        cursor,
+        GrantRequest {
+            event: composite_descriptor(describe, CompositeCheckpoint::Slot(slot), ordinal),
+            next_pending: composite_descriptor(describe, next, next_ordinal),
+            work: 1,
+            results: 0,
+            projection: 0,
+            sizes: Vec::new(),
+        },
+    )
+}
+
+fn add_composite_occurrence(total: &mut Option<u64>, value: &Value) {
+    *total = total.and_then(|count| count.checked_add(value.occ().to_u64()?));
+}
+
+#[implements("FR-113-AC-19")]
+fn retain_composite_occurrences(
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    occurrences: Option<u64>,
+) -> Result<(), GrantStop> {
+    let ordinal = cursor.pending().stream_ordinal;
+    let next_ordinal = accounting::next_ordinal(cursor)?;
+    let event = composite_descriptor(describe, CompositeCheckpoint::Retention, ordinal);
+    let occurrences = occurrences.ok_or_else(|| GrantStop::AmountOverflow {
+        event: event.clone(),
+        pending: cursor.pending().clone(),
+        paid: cursor.snapshot(),
+    })?;
+    accounting::grant(
+        cursor,
+        GrantRequest {
+            event,
+            next_pending: composite_descriptor(
+                describe,
+                CompositeCheckpoint::Continue,
+                next_ordinal,
+            ),
+            work: 0,
+            results: occurrences,
+            projection: 0,
+            sizes: vec![SizeIncrement {
+                kind: LimitKind::ValueOccurrences,
+                amount: occurrences,
+            }],
+        },
+    )
+}
+
+fn materialized_composite(
+    result: Result<Value, filament_exact::ValueFundingError<GrantStop>>,
+) -> Result<Outcome<Value>, CompositeEvaluationError> {
+    result
+        .map(Outcome::Completed)
+        .map_err(|failure| match failure {
+            filament_exact::ValueFundingError::Policy(stop) => stop.into(),
+            filament_exact::ValueFundingError::Capacity { requested } => ConstructionRefusal {
+                component: Component::Value,
+                cause: ConstructionCause::StorageCapacity(StorageRequest::new(
+                    requested,
+                    StorageUnit::Bytes,
+                )),
+            }
+            .into(),
+            filament_exact::ValueFundingError::Allocation { requested } => ConstructionRefusal {
+                component: Component::Value,
+                cause: ConstructionCause::StorageDenied(StorageRequest::new(
+                    requested,
+                    StorageUnit::Bytes,
+                )),
+            }
+            .into(),
+        })
 }
 
 /// A record field in a record value expression. Omitting a `?` field
@@ -4615,23 +4765,6 @@ impl TypeEnvironment {
         )
     }
 
-    /// [`Self::admits`] for the evaluator callers, whose kernel `Stop` has no
-    /// storage-failure channel (a typed one needs a storage variant in
-    /// `filament-exact`'s `Stop` or `CheckedInvariantCause`). A failed worklist
-    /// reservation is a real allocator failure here, and it aborts as the
-    /// infallible worklist growth did before the seam. It is never reported as
-    /// a value that is not admitted.
-    fn admits_or_abort(&self, value_type: &ValueType, value: &Value) -> bool {
-        match self.admits_checked(value_type, value) {
-            Ok(admitted) => admitted,
-            Err(StorageFailure::Allocation(request) | StorageFailure::Capacity(request)) => {
-                let layout =
-                    Layout::array::<usize>(request.amount()).unwrap_or(Layout::new::<usize>());
-                alloc::alloc::handle_alloc_error(layout)
-            }
-        }
-    }
-
     /// [`Self::admits`] reporting only the storage classifications its
     /// reservations can produce, for callers that map them to their own
     /// refusal.
@@ -6251,29 +6384,45 @@ impl TypeEnvironment {
         Ok(UnionValue::from_admitted(binding.clone(), payload))
     }
 
-    /// Evaluate payload positions in order, propagating the first stopped outcome,
-    /// then retain the completed union once under the existing composite schedule.
+    /// Evaluate payload positions in order on the caller's exclusive cursor.
+    /// `describe` provides each checked locus and the fixed continuation of
+    /// the current grant. Retain a completed union once, before publication.
+    #[implements("FR-113-AC-19")]
     pub fn evaluate_union(
         &self,
         declaration: NodeKey,
         variant: VariantId,
         payload: Vec<Deferred<'_>>,
-        meter: &mut Meter,
-    ) -> Result<Outcome<Value>, ConstructionRefusal> {
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    ) -> Result<Outcome<Value>, CompositeEvaluationError> {
+        accounting::check_cancellation(cursor)?;
         let member = self.union_positions(declaration, variant, payload.len())?;
         let Some(binding) = member.member() else {
-            return refuse(Component::Value, ConstructionCause::TypeMismatch);
+            return Err(ConstructionRefusal {
+                component: Component::Value,
+                cause: ConstructionCause::TypeMismatch,
+            }
+            .into());
         };
-        let mut values = Vec::with_capacity(member.positions.len());
-        for (value_type, expression) in member.positions.iter().zip(payload) {
-            match admitted(self, value_type, expression(meter)) {
-                Ok(value) => values.push(value),
+        let mut values = Vec::new();
+        let mut occurrences = Some(1);
+        for (index, (value_type, expression)) in member.positions.iter().zip(payload).enumerate() {
+            visit_composite_slot(cursor, describe, index, CompositeCheckpoint::Member(index))?;
+            let outcome = expression(cursor)?;
+            match admitted(self, value_type, outcome, cursor)? {
+                Ok(value) => {
+                    add_composite_occurrence(&mut occurrences, &value);
+                    try_push(&mut values, value, &GlobalReservations)?;
+                }
                 Err(stop) => return Ok(outcome_from_stop(Err(stop))),
             }
         }
-        Ok(retain_composite(
-            UnionValue::from_admitted(binding.clone(), values),
-            meter,
+        retain_composite_occurrences(cursor, describe, occurrences)?;
+        materialized_composite(UnionValue::from_admitted_with_funding(
+            binding.clone(),
+            values,
+            &mut |_| accounting::check_cancellation(cursor),
         ))
     }
 
@@ -6302,72 +6451,125 @@ impl TypeEnvironment {
     /// decided before any field expression runs. Field expressions then run in
     /// declaration order, whatever the source order; the first one that does
     /// not complete becomes the outcome and no later one runs. A completed
-    /// record charges `composite.result-retain`.
+    /// record's slots and final retention are admitted on the caller's
+    /// exclusive cursor. `describe` binds their checked loci and continuations.
+    #[implements("FR-113-AC-4", "FR-113-AC-19")]
     pub fn evaluate_record(
         &self,
         declaration: NodeKey,
         fields: Vec<(&str, FieldExpression<'_>)>,
-        meter: &mut Meter,
-    ) -> Result<Outcome<Value>, ConstructionRefusal> {
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    ) -> Result<Outcome<Value>, CompositeEvaluationError> {
+        accounting::check_cancellation(cursor)?;
         let Some(CompositeShape::Record(declared)) = self.shape(declaration.clone()) else {
-            return refuse(Component::Value, ConstructionCause::UnknownDeclaration);
+            return Err(ConstructionRefusal {
+                component: Component::Value,
+                cause: ConstructionCause::UnknownDeclaration,
+            }
+            .into());
         };
         let mut supplied = match_names(declared, fields)?;
-        let mut plan = Vec::with_capacity(declared.len());
+        let mut plan = Vec::new();
+        reserve_elements(&mut plan, declared.len(), &GlobalReservations)?;
         for field in declared {
             let expression = supplied.remove(&field.name());
             let component = || Component::Field(field.name().to_owned());
             match (&expression, field.presence()) {
                 (None, Presence::Required) => {
-                    return refuse(component(), ConstructionCause::MissingField)
+                    return Err(ConstructionRefusal {
+                        component: component(),
+                        cause: ConstructionCause::MissingField,
+                    }
+                    .into())
                 }
                 (Some(FieldExpression::Null), Presence::Required) => {
-                    return refuse(component(), ConstructionCause::NullForRequiredField)
+                    return Err(ConstructionRefusal {
+                        component: component(),
+                        cause: ConstructionCause::NullForRequiredField,
+                    }
+                    .into())
                 }
                 (None | Some(FieldExpression::Null | FieldExpression::Evaluate(_)), _) => {}
             }
             plan.push((field, expression));
         }
-        let mut slots = Vec::with_capacity(plan.len());
-        for (field, expression) in plan {
+        let mut slots = Vec::new();
+        let mut occurrences = Some(1);
+        let mut plan = plan.into_iter();
+        while let Some((field, expression)) = plan.next() {
+            let index = slots.len();
             let slot = match expression {
                 None => FieldValue::Absent,
-                Some(FieldExpression::Null) => FieldValue::Null,
+                Some(FieldExpression::Null) => {
+                    let next = plan
+                        .as_slice()
+                        .iter()
+                        .position(|(_, expression)| expression.is_some())
+                        .map(|offset| CompositeCheckpoint::Slot(index + offset + 1))
+                        .unwrap_or(CompositeCheckpoint::Retention);
+                    visit_composite_slot(cursor, describe, index, next)?;
+                    FieldValue::Null
+                }
                 Some(FieldExpression::Evaluate(expression)) => {
-                    match admitted(self, field.value_type(), expression(meter)) {
-                        Ok(value) => FieldValue::Present(value),
+                    visit_composite_slot(
+                        cursor,
+                        describe,
+                        index,
+                        CompositeCheckpoint::Member(index),
+                    )?;
+                    let outcome = expression(cursor)?;
+                    match admitted(self, field.value_type(), outcome, cursor)? {
+                        Ok(value) => {
+                            add_composite_occurrence(&mut occurrences, &value);
+                            FieldValue::Present(value)
+                        }
                         Err(stop) => return Ok(outcome_from_stop(Err(stop))),
                     }
                 }
             };
-            slots.push(slot);
+            try_push(&mut slots, slot, &GlobalReservations)?;
         }
-        Ok(retain_composite(
-            composite(declaration, slots.into_boxed_slice()),
-            meter,
+        retain_composite_occurrences(cursor, describe, occurrences)?;
+        materialized_composite(filament_exact::from_admitted_slots_with_funding(
+            declaration,
+            slots.into_boxed_slice(),
+            &mut |_| accounting::check_cancellation(cursor),
         ))
     }
 
     /// Evaluate a tuple call `T(e, ...)`: the arity is checked first, then the
     /// arguments run in position order under the first-stopped rule, then a
-    /// completed tuple charges `composite.result-retain`.
+    /// completed tuple pays its retention on the caller's cursor. `describe`
+    /// supplies checked loci and the next continuation.
+    #[implements("FR-113-AC-4", "FR-113-AC-19")]
     pub fn evaluate_tuple(
         &self,
         declaration: NodeKey,
         positions: Vec<Deferred<'_>>,
-        meter: &mut Meter,
-    ) -> Result<Outcome<Value>, ConstructionRefusal> {
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    ) -> Result<Outcome<Value>, CompositeEvaluationError> {
+        accounting::check_cancellation(cursor)?;
         let declared = self.tuple_positions(declaration.clone(), positions.len())?;
-        let mut slots = Vec::with_capacity(declared.len());
-        for (value_type, expression) in declared.iter().zip(positions) {
-            match admitted(self, value_type, expression(meter)) {
-                Ok(value) => slots.push(FieldValue::Present(value)),
+        let mut slots = Vec::new();
+        let mut occurrences = Some(1);
+        for (index, (value_type, expression)) in declared.iter().zip(positions).enumerate() {
+            visit_composite_slot(cursor, describe, index, CompositeCheckpoint::Member(index))?;
+            let outcome = expression(cursor)?;
+            match admitted(self, value_type, outcome, cursor)? {
+                Ok(value) => {
+                    add_composite_occurrence(&mut occurrences, &value);
+                    try_push(&mut slots, FieldValue::Present(value), &GlobalReservations)?;
+                }
                 Err(stop) => return Ok(outcome_from_stop(Err(stop))),
             }
         }
-        Ok(retain_composite(
-            composite(declaration, slots.into_boxed_slice()),
-            meter,
+        retain_composite_occurrences(cursor, describe, occurrences)?;
+        materialized_composite(filament_exact::from_admitted_slots_with_funding(
+            declaration,
+            slots.into_boxed_slice(),
+            &mut |_| accounting::check_cancellation(cursor),
         ))
     }
 
@@ -6822,18 +7024,38 @@ fn duplicate_name<'a, R: ReservationPolicy>(
 }
 
 /// The completed value of a deferred expression, which a checked program
-/// guarantees is a member of `value_type`. Its only callers are
-/// `evaluate_record`/`evaluate_tuple` below.
+/// guarantees is a member of `value_type`. A stopped child is propagated
+/// without running another membership check. The native conformance walk
+/// retains its independent storage errors and observes the original cursor's
+/// cancellation at its native boundaries.
+#[implements("FR-113-AC-4")]
 fn admitted(
     types: &TypeEnvironment,
     value_type: &ValueType,
     outcome: Outcome<Value>,
-) -> Result<Value, Stop> {
-    let value = outcome_into_stop(outcome)?;
-    if types.admits_or_abort(value_type, &value) {
-        Ok(value)
+    cursor: &mut Cursor<'_>,
+) -> Result<Result<Value, Stop>, CompositeEvaluationError> {
+    let value = match outcome_into_stop(outcome) {
+        Ok(value) => value,
+        Err(stop) => return Ok(Err(stop)),
+    };
+    accounting::check_cancellation(cursor)?;
+    let admitted = types
+        .admits_with_funding(value_type, &value, &mut |_| {
+            accounting::check_cancellation(cursor)
+        })
+        .map_err(|error| match error {
+            AdmissionWorkError::Caller(stop) => CompositeEvaluationError::Accounting(stop),
+            AdmissionWorkError::Environment(failure) => {
+                CompositeEvaluationError::Environment(failure)
+            }
+        })?;
+    if admitted {
+        Ok(Ok(value))
     } else {
-        Err(invariant(CheckedInvariantCause::DeferredResultNotAdmitted))
+        Ok(Err(invariant(
+            CheckedInvariantCause::DeferredResultNotAdmitted,
+        )))
     }
 }
 
@@ -8395,19 +8617,25 @@ mod checked_invariant_tests {
     #[trace("TC-906", "FR-122-AC-1", "FR-369-AC-5")]
     #[test]
     fn deferred_result_names_failed_admission_and_preserves_prior_stop() {
+        let mut account = crate::test_identity::construction_account(1024, 1024);
+        let mut cursor = account.cursor();
         refusal(
             admitted(
                 &TypeEnvironment::default(),
                 &ValueType::Boolean,
                 Outcome::Completed(Value::Integer(Integer::one())),
-            ),
+                &mut cursor,
+            )
+            .unwrap(),
             CheckedInvariantCause::DeferredResultNotAdmitted,
         );
         let Err(Stop::Refused(fault)) = admitted(
             &TypeEnvironment::default(),
             &ValueType::Boolean,
             Outcome::Completed(Value::Integer(Integer::one())),
-        ) else {
+            &mut cursor,
+        )
+        .unwrap() else {
             panic!("failed admission must return the checked-invariant refusal");
         };
         assert_eq!(fault.code(), None);
@@ -8424,43 +8652,23 @@ mod checked_invariant_tests {
             admitted(
                 &TypeEnvironment::default(),
                 &ValueType::Boolean,
-                Outcome::Undefined(filament_exact::Undefined::DivisionByZero)
-            ),
+                Outcome::Undefined(filament_exact::Undefined::DivisionByZero),
+                &mut cursor,
+            )
+            .unwrap(),
             Err(Stop::Undefined(filament_exact::Undefined::DivisionByZero))
         ));
-        let mut exhausted = Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 0,
-            projection_bytes: 0,
-        });
-        let prior_stop = exhausted
-            .charge(Charge::new(ChargePoint::CompositeResultRetain).results(1))
-            .expect_err("zero result budget must deny retention");
-        let Err(Stop::Incomplete(actual)) = admitted(
-            &TypeEnvironment::default(),
-            &ValueType::Boolean,
-            Outcome::Incomplete(prior_stop.clone()),
-        ) else {
-            panic!("a prior charge stop must survive admission");
-        };
-        assert_eq!(actual, prior_stop);
     }
 
-    #[trace("TC-906", "FR-122-AC-1")]
+    #[trace("TC-906", "FR-122-AC-1", "FR-113-AC-19")]
     #[allow(
         clippy::disallowed_methods,
         reason = "the test supplies checked declaration identities without minting them in production"
     )]
     #[test]
     fn deferred_record_and_tuple_evaluation_preserve_admission_and_prior_refusal() {
+        use crate::test_identity::{construction_account, construction_event};
+        let describe = |_, ordinal| construction_event(ordinal);
         let record = crate::test_identity::node(21);
         let tuple = crate::test_identity::node(22);
         let environment = TypeEnvironment::new(
@@ -8485,9 +8693,15 @@ mod checked_invariant_tests {
         .unwrap();
 
         let good =
-            FieldExpression::Evaluate(Box::new(|_| Outcome::Completed(Value::Boolean(true))));
+            FieldExpression::Evaluate(Box::new(|_| Ok(Outcome::Completed(Value::Boolean(true)))));
+        let mut account = construction_account(1024, 1024);
         let result = environment
-            .evaluate_record(record.clone(), vec![("flag", good)], &mut meter())
+            .evaluate_record(
+                record.clone(),
+                vec![("flag", good)],
+                &mut account.cursor(),
+                &describe,
+            )
             .unwrap();
         assert!(matches!(
             result,
@@ -8495,11 +8709,24 @@ mod checked_invariant_tests {
                 if composite.declaration() == &record
                     && matches!(composite.slots(), [FieldValue::Present(Value::Boolean(true))])
         ));
+        assert_eq!(
+            account.cursor().snapshot().consumed(LimitKind::WorkUnits),
+            Some(1)
+        );
+        assert_eq!(
+            account.cursor().snapshot().consumed(LimitKind::ResultUnits),
+            Some(2)
+        );
         let bad = FieldExpression::Evaluate(Box::new(|_| {
-            Outcome::Completed(Value::Integer(Integer::one()))
+            Ok(Outcome::Completed(Value::Integer(Integer::one())))
         }));
         assert!(matches!(
-            environment.evaluate_record(record, vec![("flag", bad)], &mut meter()),
+            environment.evaluate_record(
+                record,
+                vec![("flag", bad)],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe
+            ),
             Ok(Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::DeferredResultNotAdmitted
             }))
@@ -8508,8 +8735,9 @@ mod checked_invariant_tests {
         let result = environment
             .evaluate_tuple(
                 tuple.clone(),
-                vec![Box::new(|_| Outcome::Completed(Value::Boolean(true)))],
-                &mut meter(),
+                vec![Box::new(|_| Ok(Outcome::Completed(Value::Boolean(true))))],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .unwrap();
         assert!(matches!(
@@ -8522,9 +8750,10 @@ mod checked_invariant_tests {
             .evaluate_tuple(
                 tuple.clone(),
                 vec![Box::new(|_| {
-                    Outcome::Completed(Value::Integer(Integer::one()))
+                    Ok(Outcome::Completed(Value::Integer(Integer::one())))
                 })],
-                &mut meter(),
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .unwrap();
         assert!(matches!(
@@ -8541,12 +8770,38 @@ mod checked_invariant_tests {
         };
         let result = environment
             .evaluate_tuple(
-                tuple,
-                vec![Box::new(|_| Outcome::Refused(prior.clone()))],
-                &mut meter(),
+                tuple.clone(),
+                vec![Box::new(|_| Ok(Outcome::Refused(prior.clone())))],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .unwrap();
         assert!(matches!(result, Outcome::Refused(actual) if actual == prior));
+        let mut exhausted = construction_account(1024, 0);
+        let denied = environment.evaluate_tuple(
+            tuple,
+            vec![Box::new(|_| Ok(Outcome::Completed(Value::Boolean(true))))],
+            &mut exhausted.cursor(),
+            &describe,
+        );
+        assert!(matches!(
+            denied,
+            Err(CompositeEvaluationError::Accounting(GrantStop::Commit {
+                result: filament_exact::accounting_v2::AdmissionResult::Denied(_),
+                ..
+            }))
+        ));
+        assert_eq!(
+            exhausted.cursor().snapshot().consumed(LimitKind::WorkUnits),
+            Some(1)
+        );
+        assert_eq!(
+            exhausted
+                .cursor()
+                .snapshot()
+                .consumed(LimitKind::ResultUnits),
+            Some(0)
+        );
     }
 
     #[trace("TC-906", "FR-122-AC-1")]
@@ -10302,6 +10557,8 @@ mod nested_conformance_tests {
     #[trace("TC-913", "FR-113-AC-4")]
     #[test]
     fn evaluate_record_and_tuple_admit_members_by_conformance() {
+        use crate::test_identity::{construction_account, construction_event};
+        let describe = |_, ordinal| construction_event(ordinal);
         let fx = fixture();
         let (environment, record, tuple) =
             (&fx.types, fx.holder_record.clone(), fx.holder_tuple.clone());
@@ -10314,9 +10571,10 @@ mod nested_conformance_tests {
                 record.clone(),
                 vec![(
                     "member",
-                    FieldExpression::Evaluate(Box::new(move |_| Outcome::Completed(supplied))),
+                    FieldExpression::Evaluate(Box::new(move |_| Ok(Outcome::Completed(supplied)))),
                 )],
-                &mut big_meter(),
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .expect("record construction refusals are decided first");
         let Outcome::Completed(Value::Composite(evaluated)) = result else {
@@ -10333,9 +10591,10 @@ mod nested_conformance_tests {
                 record.clone(),
                 vec![(
                     "member",
-                    FieldExpression::Evaluate(Box::new(move |_| Outcome::Completed(supplied))),
+                    FieldExpression::Evaluate(Box::new(move |_| Ok(Outcome::Completed(supplied)))),
                 )],
-                &mut big_meter(),
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             ),
             Ok(Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::DeferredResultNotAdmitted
@@ -10346,8 +10605,9 @@ mod nested_conformance_tests {
         let result = environment
             .evaluate_tuple(
                 tuple.clone(),
-                vec![Box::new(move |_| Outcome::Completed(supplied))],
-                &mut big_meter(),
+                vec![Box::new(move |_| Ok(Outcome::Completed(supplied)))],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .expect("tuple arity matches");
         let Outcome::Completed(Value::Composite(evaluated)) = result else {
@@ -10362,8 +10622,9 @@ mod nested_conformance_tests {
         assert!(matches!(
             environment.evaluate_tuple(
                 tuple.clone(),
-                vec![Box::new(move |_| Outcome::Completed(supplied))],
-                &mut big_meter(),
+                vec![Box::new(move |_| Ok(Outcome::Completed(supplied)))],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             ),
             Ok(Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::DeferredResultNotAdmitted

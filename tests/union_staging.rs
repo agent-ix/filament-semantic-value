@@ -121,14 +121,15 @@ fn resolved_topology_is_visible_and_unsealed_union_grants_nothing() {
             vec![
                 Box::new(|_| {
                     calls.set(calls.get() + 1);
-                    Outcome::Completed(integer(2))
+                    Ok(Outcome::Completed(integer(2)))
                 }),
                 Box::new(|_| {
                     calls.set(calls.get() + 1);
-                    Outcome::Completed(integer(3))
+                    Ok(Outcome::Completed(integer(3)))
                 }),
             ],
-            &mut meter()
+            &mut common::construction_account(u64::MAX, u64::MAX).cursor(),
+            &|_, ordinal| common::construction_event(ordinal),
         )
         .is_err());
     assert_eq!(calls.get(), 0);

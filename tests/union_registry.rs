@@ -808,74 +808,90 @@ fn nested_union_admission_traverses_record_tuple_option_and_collection() {
 }
 
 /// Trace: FR-321-AC-1
-#[trace("FR-321-AC-1")]
+#[trace("FR-321-AC-1", "FR-113-AC-19")]
 #[test]
 fn registry_evaluation_orders_payloads_and_propagates_first_stop() {
-    use filament_exact::{
-        CheckedInvariantCause, Deferred, Meter, Outcome, Refusal, ScalarLimits, Undefined,
-    };
+    use filament_exact::accounting_v2::Cursor;
+    use filament_exact::{CheckedInvariantCause, LimitKind, Outcome, Refusal, Undefined};
+    use filament_semantic_value::declaration::Deferred;
     use std::cell::RefCell;
     let env = TypeEnvironment::new([shape()], []).unwrap();
-    let meter = || {
-        Meter::new(ScalarLimits {
-            integer_bits: u64::MAX,
-            decimal_digits: u64::MAX,
-            scale_expansion: u64::MAX,
-            text_input_bytes: u64::MAX,
-            text_scalars: u64::MAX,
-            normalized_scalars: u64::MAX,
-            unit_edges: u64::MAX,
-            value_occurrences: u64::MAX,
-            work_units: u64::MAX,
-            result_units: u64::MAX,
-            projection_bytes: 0,
-        })
-    };
+    let account = || common::construction_account(u64::MAX, u64::MAX);
+    let describe = |_, ordinal| common::construction_event(ordinal);
     let visits = RefCell::new(Vec::new());
-    let first = |_: &mut Meter| {
+    let first = |_: &mut Cursor<'_>| {
         visits.borrow_mut().push(0);
-        Outcome::Completed(integer(2))
+        Ok(Outcome::Completed(integer(2)))
     };
-    let second = |_: &mut Meter| {
+    let second = |_: &mut Cursor<'_>| {
         visits.borrow_mut().push(1);
-        Outcome::Completed(integer(3))
+        Ok(Outcome::Completed(integer(3)))
     };
     let payload: Vec<Deferred<'_>> = vec![Box::new(first), Box::new(second)];
+    let mut complete = account();
     let result = env
-        .evaluate_union(key(1), variant(key(1), "Rect"), payload, &mut meter())
+        .evaluate_union(
+            key(1),
+            variant(key(1), "Rect"),
+            payload,
+            &mut complete.cursor(),
+            &describe,
+        )
         .unwrap();
     let Outcome::Completed(value) = result else {
         panic!("completed registry construction required");
     };
     assert_eq!(*visits.borrow(), vec![0, 1]);
     assert_eq!(value.occ(), Integer::from(3_u64));
+    assert_eq!(
+        complete.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(2)
+    );
+    assert_eq!(
+        complete
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::ResultUnits),
+        Some(3)
+    );
     visits.borrow_mut().clear();
-    let stop = |_: &mut Meter| {
+    let stop = |_: &mut Cursor<'_>| {
         visits.borrow_mut().push(0);
-        Outcome::Undefined(Undefined::DivisionByZero)
+        Ok(Outcome::Undefined(Undefined::DivisionByZero))
     };
-    let second = |_: &mut Meter| {
+    let second = |_: &mut Cursor<'_>| {
         visits.borrow_mut().push(1);
-        Outcome::Completed(integer(3))
+        Ok(Outcome::Completed(integer(3)))
     };
+    let mut stopped = account();
     assert!(matches!(
         env.evaluate_union(
             key(1),
             variant(key(1), "Rect"),
             vec![Box::new(stop), Box::new(second)],
-            &mut meter()
+            &mut stopped.cursor(),
+            &describe,
         )
         .unwrap(),
         Outcome::Undefined(Undefined::DivisionByZero)
     ));
     assert_eq!(*visits.borrow(), vec![0]);
-    let wrong = |_: &mut Meter| Outcome::Completed(Value::Boolean(true));
+    assert_eq!(
+        stopped.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(1)
+    );
+    assert_eq!(
+        stopped.cursor().snapshot().consumed(LimitKind::ResultUnits),
+        Some(0)
+    );
+    let wrong = |_: &mut Cursor<'_>| Ok(Outcome::Completed(Value::Boolean(true)));
     assert!(matches!(
         env.evaluate_union(
             key(1),
             variant(key(1), "Circle"),
             vec![Box::new(wrong)],
-            &mut meter()
+            &mut account().cursor(),
+            &describe,
         )
         .unwrap(),
         Outcome::Refused(Refusal::CheckedInvariant {
@@ -883,7 +899,7 @@ fn registry_evaluation_orders_payloads_and_propagates_first_stop() {
         })
     ));
     assert!(
-        matches!(env.evaluate_union(key(1), variant(key(1), "Empty"), vec![], &mut meter() ).unwrap(),
+        matches!(env.evaluate_union(key(1), variant(key(1), "Empty"), vec![], &mut account().cursor(), &describe ).unwrap(),
         Outcome::Completed(value) if value.occ() == Integer::one())
     );
 }
