@@ -110,6 +110,15 @@ conformance.
     accounting record and shall expose no partially constructed value.
     The separate type-environment admission, identity and native storage
     limits remain in force.
+    Runtime member conformance SHALL admit each reached nested value and each
+    reached type-link comparison, and each admitted descriptor query, through
+    that same cursor. The slot visit already pays for the member's root
+    occurrence; scheduling a child does not introduce a second visit. A
+    runtime type identity comparison SHALL admit each reached type-link pair
+    and each actual ordered-index key comparison before undertaking it. Native
+    identity comparison and storage controls retain their independent purposes.
+    An unselected or unreached child, a short-circuited comparison and an
+    allocation or cancellation poll do not constitute additional logical work.
 13. `operand_value` SHALL check a composite equality operand by conformance
     under the `TypeEnvironment` it is given, as it already checks a
     `Reference<T>` operand by kind: an operand whose source type is composite
@@ -197,6 +206,7 @@ conformance.
 
 | FR-113-AC-18 | For primitive, nested Option/collection/map, record, tuple, sealed-union, unsealed-union and missing-declaration types, the caller-funded representability query returns exactly whether `runtime_type` returns `Some`, without materializing resolved output. Each work/storage denial occurs at the exact requested boundary, returns the original denial or cancellation, and prevents subsequent comparisons or allocations; physical allocation failure remains distinguishable. | Test (TC-912) |
 | FR-113-AC-19 | Runtime record, tuple and union construction commits one structural visit per reached supplied slot, preserves the first child stop, and retains the complete occurrence count once as R with its S gate and no added W. A denied grant leaves the preceding paid snapshot unchanged, suppresses later member evaluation or value retention, and carries its resolved or fixed pending descriptor. | Test and Inspection |
+| FR-113-AC-20 | A Cursor-backed runtime type comparison and constructor member conformance commit the reached structural type-link, descriptor and nested-value events through the existing ordered walk. Wide structural keys retain their complete identity comparison, deep wrappers require one visit per reached link, and a denied event commits no increment or later visit. A native/cancellation stop remains separate from a semantic mismatch. | Test and Inspection |
 
 ## Dependencies
 
