@@ -54,7 +54,7 @@
 
 use crate::native_funding::{FundingFailure, NativeFunding};
 
-use alloc::borrow::{Cow, ToOwned};
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 #[cfg(test)]
 use alloc::collections::BTreeMap;
@@ -67,9 +67,11 @@ use filament_exact::accounting_v2::{
     Cursor, EventDescriptor, EventKind, GrantRequest, SizeIncrement,
 };
 use filament_exact::{
-    compare_shifted, CheckedInvariantCause, ComparisonOperator, Decimal, DecimalType, IllTyped,
-    IllTypedCause, Integer, LimitKind, Outcome, Presence, Quantity, Rational, Refusal, UnitId,
+    compare_shifted, CheckedInvariantCause, ComparisonOperator, IllTyped, IllTypedCause, Integer,
+    LimitKind, Outcome, Presence, Quantity, Rational, Refusal, UnitId,
 };
+#[cfg(any(test, kani))]
+use filament_exact::{Decimal, DecimalType};
 use filament_exact::{from_admitted_slots, FieldValue, Value, ValueType};
 
 use crate::accounting::{self, GrantStop};
@@ -8323,14 +8325,10 @@ mod native_type_tests {
     }
 
     fn composed_as_text() -> Value {
-        let payload = filament_exact::TextPayload::from_utf8("é".as_bytes()).expect("UTF-8");
-        let mut account = crate::test_identity::account(u64::MAX, u64::MAX, u64::MAX);
-        let mut cursor = account.cursor();
-        match filament_exact::admit_text_v2(
-            payload,
+        match filament_exact::text_from_str_with_funding(
+            "é",
             &text_type(),
-            &mut cursor,
-            crate::test_identity::construction_event(1),
+            &mut |_| Ok::<(), core::convert::Infallible>(()),
         )
         .expect("valid Text admission")
         {

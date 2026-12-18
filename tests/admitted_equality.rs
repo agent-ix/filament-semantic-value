@@ -8,7 +8,7 @@ use filament_exact::accounting_v2::{
 };
 use filament_exact::{
     EnumMember, EnumShape, Integer, LimitKind, Location, Origin, Outcome, Quantity, Rational, Role,
-    ScalarLimits, TextPayload, TextProfile, TextType, UnitId, Value, ValueType, VariantId,
+    ScalarLimits, TextProfile, TextType, UnitId, Value, ValueType, VariantId,
 };
 use filament_semantic_value::declaration::{
     CheckedEquality, CompositeDeclaration, CompositeShape, EqualityDecisionDescriptor,
@@ -353,15 +353,12 @@ fn nested_float_record_equality_evaluates_numeric_leaves() {
 }
 
 fn text(value: &str, ty: &TextType) -> Value {
-    let mut account = common::account(10_000, 10_000, 10_000);
-    let mut cursor = account.cursor();
-    match filament_exact::admit_text_v2(
-        TextPayload::from_utf8(value.as_bytes()).unwrap(),
+    match filament_exact::text_from_str_with_funding(
+        value,
         ty,
-        &mut cursor,
-        common::construction_event(1),
+        &mut |_| Ok::<(), core::convert::Infallible>(()),
     )
-    .expect("fixture text admits through its cursor")
+    .expect("fixture text constructs under an unconditional policy")
     {
         Outcome::Completed(value) => Value::Text(value),
         other => panic!("fixture text must admit: {other:?}"),
