@@ -9,7 +9,9 @@ use filament_exact::Value;
 use filament_exact::ValueType;
 use ix_trace_rs::implements;
 
-use super::{AdmissionWorkError, SlotFundingRefusal, TypeEnvironment};
+use super::{
+    AdmissionWorkError, CheckedAccounting, CheckedValueError, SlotFundingRefusal, TypeEnvironment,
+};
 use crate::accounting::{self, GrantStop};
 use crate::native_funding::{FundingFailure, NativeFunding};
 use crate::supplied_membership::MembershipEvent;
@@ -101,6 +103,75 @@ fn visit(
 }
 
 impl TypeEnvironment {
+    #[implements("FR-113-AC-20", "FR-137-AC-5")]
+    pub(super) fn same_checked_accounted<E>(
+        &self,
+        left: &ValueType,
+        right: &ValueType,
+        accounting: &CheckedAccounting<'_, '_, E>,
+    ) -> Result<bool, CheckedValueError<E>> {
+        Self::same_type_structure(
+            left,
+            right,
+            &mut |kind| accounting.grant(kind.event_kind(), 1, 0, Vec::new()),
+            &mut |left, right, before| {
+                // Operand conversion compares the stored type identities.
+                // The environment's conformance walk resolves sealed union
+                // handles separately when admitting an operand.
+                before(StructuralVisit::KeyComparison)?;
+                Ok(accounting
+                    .native(|funding| funding.compare(left, right))?
+                    .is_eq())
+            },
+            &mut |left, right| accounting.same_leaf(left, right),
+        )
+    }
+
+    #[implements("FR-113-AC-20", "FR-137-AC-5")]
+    pub(super) fn admits_checked_accounted<E>(
+        &self,
+        expected: &ValueType,
+        value: &Value,
+        accounting: &CheckedAccounting<'_, '_, E>,
+    ) -> Result<bool, CheckedValueError<E>> {
+        let mut root_pending = true;
+        accounting.native(|funding| {
+            let mut before = |event, _| {
+                let kind = match event {
+                    MembershipEvent::ValueVisit if root_pending => {
+                        root_pending = false;
+                        return Ok(());
+                    }
+                    MembershipEvent::ValueVisit => StructuralVisit::ValueOccurrence,
+                    MembershipEvent::TypeLinkComparison => StructuralVisit::TypeLink,
+                    MembershipEvent::DescriptorQuery => StructuralVisit::DescriptorQuery,
+                    MembershipEvent::ChildScheduling => return Ok(()),
+                };
+                accounting.grant(kind.event_kind(), 1, 0, Vec::new())
+            };
+            match self.admits_for_closure_with_leaves(
+                expected,
+                value,
+                funding,
+                &mut before,
+                &mut |expected, value| {
+                    accounting
+                        .admits_leaf(expected, value)
+                        .map_err(FundingFailure::Caller)
+                },
+                &mut |expected, actual| {
+                    accounting
+                        .same_leaf(expected, actual)
+                        .map_err(FundingFailure::Caller)
+                },
+            ) {
+                Ok(()) => Ok(true),
+                Err(SlotFundingRefusal::Invalid(_)) => Ok(false),
+                Err(SlotFundingRefusal::Funding(error)) => Err(error),
+            }
+        })
+    }
+
     /// Compare type identity on the original caller's cursor. The native
     /// comparison and sealed union-key resolution are shared with the other
     /// type-environment queries. Every reached type pair and ordered-index key

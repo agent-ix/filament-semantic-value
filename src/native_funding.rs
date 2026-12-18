@@ -52,50 +52,6 @@ impl<E> FundingFailure<E> {
     }
 }
 
-pub(crate) enum FundedStop<E> {
-    Funding(FundingFailure<E>),
-    Semantic(crate::stop::Stop),
-}
-impl<E> From<FundingFailure<E>> for FundedStop<E> {
-    #[implements("FR-137-AC-5")]
-    fn from(error: FundingFailure<E>) -> Self {
-        Self::Funding(error)
-    }
-}
-impl<E> From<crate::stop::Stop> for FundedStop<E> {
-    #[implements("FR-137-AC-5")]
-    fn from(error: crate::stop::Stop) -> Self {
-        Self::Semantic(error)
-    }
-}
-impl<E> From<filament_exact::Incomplete> for FundedStop<E> {
-    #[implements("FR-137-AC-5")]
-    fn from(error: filament_exact::Incomplete) -> Self {
-        Self::Semantic(error.into())
-    }
-}
-impl<E> FundedStop<E> {
-    #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub(crate) fn split<T>(
-        result: Result<T, Self>,
-    ) -> Result<Result<T, crate::stop::Stop>, FundingFailure<E>> {
-        match result {
-            Ok(value) => Ok(Ok(value)),
-            Err(Self::Semantic(stop)) => Ok(Err(stop)),
-            Err(Self::Funding(error)) => Err(error),
-        }
-    }
-}
-
-#[implements("FR-137-AC-6")]
-pub(crate) fn semantic_permitting<T>(
-    operation: impl FnOnce(
-        &NativeFunding<'_, core::convert::Infallible>,
-    ) -> Result<T, FundedStop<core::convert::Infallible>>,
-) -> Result<T, crate::stop::Stop> {
-    permitting(|funding| FundedStop::split(operation(funding)))
-}
-
 impl<E> From<StorageFailure> for FundingFailure<E> {
     #[implements("FR-106-AC-17")]
     fn from(failure: StorageFailure) -> Self {
@@ -410,18 +366,6 @@ impl<'a, E> NativeFunding<'a, E> {
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn unit_id(&self, value: &UnitId) -> Result<UnitId, FundingFailure<E>> {
         self.numeric(|budget| value.try_clone_with_budget(budget))
-    }
-
-    #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub(crate) fn charge(
-        &self,
-        meter: &mut filament_exact::Meter,
-        charge: filament_exact::Charge,
-    ) -> Result<(), FundedStop<E>> {
-        meter
-            .charge_with_funding(charge, &mut |request| self.request(request))
-            .map_err(Self::native_failure)??;
-        Ok(())
     }
 
     #[implements("FR-106-AC-17")]

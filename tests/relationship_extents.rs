@@ -1217,7 +1217,7 @@ fn repeated_reads_are_pure_and_float_identity_uses_bits() {
     assert!(control.count_total > 0);
     assert_eq!(types.spent(), spent);
     assert_eq!(store, before);
-    assert_eq!(held, held_before);
+    assert!(same_representation(&held, &held_before));
     let float_types = TypeEnvironment::new(
         [],
         [ObjectTypeDeclaration::new(
@@ -1246,9 +1246,23 @@ fn repeated_reads_are_pure_and_float_identity_uses_bits() {
         .unwrap()
     };
     let nan = with_bits(0x7ff8_0000_0000_0001);
-    assert_eq!(nan, nan);
-    assert_eq!(nan, nan.clone());
-    assert_ne!(with_bits(0), with_bits(0x8000_0000_0000_0000));
+    assert!(same_representation(&nan, &nan));
+    assert!(same_representation(&nan, &nan.clone()));
+    assert!(!same_representation(
+        &with_bits(0),
+        &with_bits(0x8000_0000_0000_0000)
+    ));
+}
+
+/// Whether two closures hold the same complete representation, compared on
+/// a fresh caller cursor.
+fn same_representation(left: &ObjectClosure, right: &ObjectClosure) -> bool {
+    left.same_representation(
+        right,
+        &mut common::construction_account(10_000, 10_000).cursor(),
+        &common::construction_event,
+    )
+    .expect("the comparison fits its account")
 }
 
 #[trace("TC-919", "FR-119-AC-12")]

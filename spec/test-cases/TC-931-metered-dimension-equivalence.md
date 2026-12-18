@@ -1,12 +1,12 @@
 ---
 id: TC-931
-title: "Dimension equivalence preserves exact values, identities and meter boundaries"
+title: "Dimension equivalence preserves exact values, identities and Cursor boundaries"
 type: TC
 relationships:
   - target: ix://agent-ix/filament-semantic-value/FR-134
     type: verifies
 ---
-# TC-931: Dimension equivalence preserves exact values, identities and meter boundaries
+# TC-931: Dimension equivalence preserves exact values, identities and Cursor boundaries
 
 ## Description
 
@@ -25,10 +25,10 @@ root `pulse`. Use exact rational scales, not floating-point tolerances.
 2. Run exact beat-to-second, second-to-beat and bar-to-millisecond conversions,
    then a separate Beat scale-one class. Check the exact values and both
    members returned by `Conversion::identified_quantity` (AC-2).
-3. Observe named charge points through the existing meter injection seam for
+3. Observe the events on the caller's Cursor for
    conversions Beat-to-Time, Beat-to-Pulse, and bar-to-ms, in both directions.
    Check one, two and three total traversed edges respectively, all edge
-   charges before rational events, and forward multiply/add versus reverse
+   events before rational events, and forward multiply/add versus reverse
    subtract/divide events. Include a scale-one identification edge (AC-3).
 4. Evaluate `6 s / 3 beat` and `6 s / (3/4 s)`, compare their magnitude `8`
    and empty compound terms. Compare products and powers formed from the two
@@ -40,11 +40,11 @@ root `pulse`. Use exact rational scales, not floating-point tolerances.
    `beat` with scale one and offset two: exact `1 shifted -> 3/4 s` must still
    complete via its ordinary affine edge and the zero-offset class edge
    (AC-5).
-6. Starting from a successful conversion's measured schedule, reduce work,
+6. Starting from a successful conversion's hand-derived schedule, reduce work,
    unit-edge, integer-bit, occurrence and result ceilings at their individual
-   boundaries. Inject denial at identity-read, edge, rational-arithmetic,
-   target-domain and result-retain. Compare the returned record and counters
-   with the attempted charge and assert absence of a completed conversion.
+   boundaries so each denies at identity-read, edge, rational-arithmetic,
+   placement or result-retention. Compare the returned record and counters
+   with the attempted event and assert absence of a completed conversion.
    Compare an empty overlay's existing same-dimension conversion with the
    original graph's result and schedule (AC-6).
 7. Compare graph and table nominal preimages before and after projection,
@@ -64,14 +64,14 @@ root `pulse`. Use exact rational scales, not floating-point tolerances.
 ## Expected Results
 
 - Overlay refusals match the named cause/key and leave the original graph
-  unchanged. The successful star graph charges its actual projected edges,
+  unchanged. The successful star graph grants its actual projected edge events,
   independently of the number of equivalence declarations used by the caller.
 - Exact scalar and compound values, requested target units and structural
   identities match the independent rational and root-term expectations.
-- Distinct-unit and incompatible-dimension refusals occur before charging;
+- Distinct-unit and incompatible-dimension refusals occur before any Cursor event;
   ordinary affine conversion remains valid, while affine arithmetic refuses.
-- Every denied charge preserves its atomic accounting record and returns no
-  completed result. No FSL-specific callback or unmetered runtime arithmetic
+- Every denied event leaves the earlier grants paid and returns no
+  completed result. No FSL-specific callback or arithmetic outside the Cursor
   is needed to obtain any expected value.
 - Source/package admission and BareWorld source-to-result tests remain the
   FSL lane's separate acceptance evidence for QSL-2734.

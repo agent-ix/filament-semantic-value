@@ -6,7 +6,7 @@
 //! ([`compare_enum`]). Node identity (preimages, digests, owner join and
 //! stale-key refusal) stays with the caller.
 
-use crate::declaration::OrderedIndex;
+use crate::declaration::{CheckedAccounting, CheckedValueError, OrderedIndex};
 use crate::native_funding::{permitting, FundingFailure, NativeFunding};
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
@@ -17,10 +17,10 @@ use triomphe::Arc;
 use ix_trace_rs::implements;
 
 use crate::semantic_node::{InvalidSemanticGraph, SemanticGraphCause};
-use crate::stop::outcome_from_stop;
+use filament_exact::accounting_v2::{Cursor, EventDescriptor, EventKind, SizeIncrement};
 use filament_exact::{
-    is_identifier, Charge, ChargePoint, ComparisonOperator, IllTyped, IllTypedCause, LimitKind,
-    Meter, NodeKey, Outcome, VariantId,
+    is_identifier, ComparisonOperator, IllTyped, IllTypedCause, LimitKind, NodeKey, Outcome,
+    VariantId,
 };
 
 /// Whether `members` is a schema member list: nonempty, distinct
@@ -408,7 +408,7 @@ impl EnumMemberIndex {
 
     /// Every actual stored key and value, in native `VariantId` order.
     /// The iterator borrows the complete index without filtering, allocation,
-    /// cloning or key reconstruction. Metered callers admit acquisition and
+    /// cloning or key reconstruction. Callers on the Cursor admit acquisition and
     /// each advance through [`Self::entries_with_admission`].
     #[implements("FR-136-AC-1", "FR-136-AC-3")]
     pub fn entries(
@@ -604,9 +604,10 @@ pub fn compare_enum(
     operator: ComparisonOperator,
     left: &EnumValue,
     right: &EnumValue,
-    meter: &mut Meter,
-) -> Result<Outcome<bool>, IllTyped> {
-    permitting(|funding| compare_enum_native(operator, left, right, meter, funding))
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
+) -> Result<Result<Outcome<bool>, IllTyped>, CheckedValueError<core::convert::Infallible>> {
+    compare_enum_with_funding(operator, left, right, cursor, describe, &mut |_| Ok(()))
 }
 
 /// Compare through the original enum schedule and native borrowed identity,
@@ -619,11 +620,16 @@ pub fn compare_enum_with_funding<E>(
     operator: ComparisonOperator,
     left: &EnumValue,
     right: &EnumValue,
-    meter: &mut Meter,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
     before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-) -> Result<Result<Outcome<bool>, IllTyped>, filament_exact::ValueFundingError<E>> {
-    compare_enum_native(operator, left, right, meter, &NativeFunding::new(before))
-        .map_err(FundingFailure::into_value)
+) -> Result<Result<Outcome<bool>, IllTyped>, CheckedValueError<E>> {
+    compare_enum_accounted(
+        operator,
+        left,
+        right,
+        &CheckedAccounting::new(cursor, describe, before),
+    )
 }
 
 #[implements("FR-137-AC-1", "FR-137-AC-5")]
@@ -652,13 +658,12 @@ fn same_member_lists<E>(
 }
 
 #[implements("FR-137-AC-1", "FR-137-AC-5")]
-pub(crate) fn compare_enum_native<E>(
+fn check_enum_comparison<E>(
     operator: ComparisonOperator,
     left: &EnumValue,
     right: &EnumValue,
-    meter: &mut Meter,
     funding: &NativeFunding<'_, E>,
-) -> Result<Result<Outcome<bool>, IllTyped>, FundingFailure<E>> {
+) -> Result<Result<(), IllTyped>, FundingFailure<E>> {
     if !funding
         .compare(&left.declaration, &right.declaration)?
         .is_eq()
@@ -680,39 +685,56 @@ pub(crate) fn compare_enum_native<E>(
             cause: IllTypedCause::UnorderedEnumOrdering,
         }));
     }
-    crate::native_funding::FundedStop::split(compare(operator, left, right, meter, funding))
-        .map(|result| Ok(outcome_from_stop(result)))
+    Ok(Ok(()))
 }
 
-#[implements("FR-137-AC-1", "FR-137-AC-5")]
-fn compare<E>(
+#[implements("FR-137-AC-1", "FR-137-AC-5", "FR-137-AC-6")]
+pub(crate) fn compare_enum_accounted<E>(
     operator: ComparisonOperator,
     left: &EnumValue,
     right: &EnumValue,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<bool, crate::native_funding::FundedStop<E>> {
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Result<Outcome<bool>, IllTyped>, CheckedValueError<E>> {
+    if let Err(error) =
+        accounting.native(|funding| check_enum_comparison(operator, left, right, funding))?
+    {
+        return Ok(Err(error));
+    }
     for read in 1..=2 {
-        funding.charge(
-            meter,
-            Charge::new(ChargePoint::EnumIdentityRead).size(LimitKind::ValueOccurrences, read),
+        accounting.grant(
+            EventKind::ScalarSize,
+            0,
+            0,
+            alloc::vec![SizeIncrement {
+                kind: LimitKind::ValueOccurrences,
+                amount: read,
+            }],
         )?;
     }
-    let ordering = if operator.is_ordering() {
+    let ordering =
+        accounting.native(|funding| enum_ordering_native(operator, left, right, funding))?;
+    accounting.grant(EventKind::ResultRetention, 0, 1, Vec::new())?;
+    Ok(Ok(Outcome::Completed(operator.holds(ordering))))
+}
+
+fn enum_ordering_native<E>(
+    operator: ComparisonOperator,
+    left: &EnumValue,
+    right: &EnumValue,
+    funding: &NativeFunding<'_, E>,
+) -> Result<core::cmp::Ordering, FundingFailure<E>> {
+    if operator.is_ordering() {
         funding.work(1)?;
-        left.position.cmp(&right.position)
+        Ok(left.position.cmp(&right.position))
     } else {
-        funding.compare(&left.member, &right.member)?
-    };
-    funding.charge(meter, Charge::new(ChargePoint::EnumResultRetain).results(1))?;
-    Ok(operator.holds(ordering))
+        funding.compare(&left.member, &right.member)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
-    use filament_exact::ScalarLimits;
     use ix_trace_rs::trace;
 
     #[allow(
@@ -1239,25 +1261,28 @@ mod tests {
         index.record(other.clone());
         assert_eq!(index.resolve(left.variant()), Some(&left));
         assert_eq!(index.resolve(other.variant()).unwrap().case(), "Silver");
-        let mut meter = Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 1024,
-            projection_bytes: 0,
-        });
+        let mut account = crate::test_identity::construction_account(1024, 1024);
+        let mut cursor = account.cursor();
         assert_eq!(
-            compare_enum(ComparisonOperator::Equal, &left, &right, &mut meter),
+            compare_enum(
+                ComparisonOperator::Equal,
+                &left,
+                &right,
+                &mut cursor,
+                &crate::test_identity::construction_event
+            )
+            .unwrap(),
             Ok(Outcome::Completed(true))
         );
         assert_eq!(
-            compare_enum(ComparisonOperator::Less, &left, &other, &mut meter),
+            compare_enum(
+                ComparisonOperator::Less,
+                &left,
+                &other,
+                &mut cursor,
+                &crate::test_identity::construction_event
+            )
+            .unwrap(),
             Err(IllTyped {
                 cause: IllTypedCause::UnorderedEnumOrdering
             })
@@ -1287,30 +1312,26 @@ mod tests {
         let equal = EnumDeclaration::new(key(1), true, cases(&["A", "B"])).unwrap();
         let left = original.member("A", key(3)).unwrap();
         assert_eq!(left.declaration_members(), cases(&["A", "B"]).as_slice());
-        let mut meter = Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 1024,
-            projection_bytes: 0,
-        });
+        let mut account = crate::test_identity::construction_account(1024, 1024);
+        let mut cursor = account.cursor();
 
         for declaration in [&changed, &reordered, &other_owner, &unordered] {
             let right = declaration.member("A", key(3)).unwrap();
-            let before = meter.admission_count();
+            let before = cursor.snapshot();
             assert_eq!(
-                compare_enum(ComparisonOperator::Equal, &left, &right, &mut meter),
+                compare_enum(
+                    ComparisonOperator::Equal,
+                    &left,
+                    &right,
+                    &mut cursor,
+                    &crate::test_identity::construction_event
+                )
+                .unwrap(),
                 Err(IllTyped {
                     cause: IllTypedCause::DistinctEnumDeclarations
                 })
             );
-            assert_eq!(meter.admission_count(), before);
+            assert_eq!(cursor.snapshot(), before);
         }
         let unordered_value = unordered.member("A", key(3)).unwrap();
         assert_eq!(
@@ -1318,25 +1339,45 @@ mod tests {
                 ComparisonOperator::Less,
                 &left,
                 &unordered_value,
-                &mut meter
-            ),
+                &mut cursor,
+                &crate::test_identity::construction_event,
+            )
+            .unwrap(),
             Err(IllTyped {
                 cause: IllTypedCause::DistinctEnumDeclarations
             })
         );
-        assert_eq!(meter.admission_count(), 0);
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
 
         let right = equal.member("A", key(3)).unwrap();
         assert_eq!(
-            compare_enum(ComparisonOperator::Equal, &left, &right, &mut meter),
+            compare_enum(
+                ComparisonOperator::Equal,
+                &left,
+                &right,
+                &mut cursor,
+                &crate::test_identity::construction_event
+            )
+            .unwrap(),
             Ok(Outcome::Completed(true))
         );
-        assert_eq!(meter.admission_count(), 3);
+        assert_eq!(
+            cursor.snapshot().consumed(LimitKind::ValueOccurrences),
+            Some(2)
+        );
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(1));
         let later = equal.member("B", key(4)).unwrap();
         assert_eq!(
-            compare_enum(ComparisonOperator::Less, &left, &later, &mut meter),
+            compare_enum(
+                ComparisonOperator::Less,
+                &left,
+                &later,
+                &mut cursor,
+                &crate::test_identity::construction_event
+            )
+            .unwrap(),
             Ok(Outcome::Completed(true))
         );
-        assert_eq!(meter.admission_count(), 6);
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(2));
     }
 }

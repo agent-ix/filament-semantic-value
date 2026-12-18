@@ -5,8 +5,9 @@
 //! reachable for typed scalar inputs. Both reads have only a source type.
 use super::*;
 use core::{cell::Cell, mem::ManuallyDrop, ptr};
+use filament_exact::accounting_v2::{InvalidRequest, PreflightStop, SelectedAccount};
 use filament_exact::{
-    EqualityEvaluation, Incomplete, Undefined, ValueFundingError, ValueFundingRequest,
+    EqualityV2Error, Undefined, V2Funded, ValueFundingError, ValueFundingRequest,
 };
 use ix_trace_rs::trace;
 extern crate std;
@@ -52,9 +53,8 @@ fn read<'a, E>(
     operand: &EqualityOperand,
     input: &'a Value,
     _: &UnitScope<'_>,
-    _: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Cow<'a, Value>, FundedStop<E>> {
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Cow<'a, Value>, CheckedValueError<E>> {
     let mut calls = CALLS.get().unwrap();
     let index = calls.next;
     let current = calls.reads[index];
@@ -64,18 +64,15 @@ fn read<'a, E>(
     match current.stop {
         1 => Err(invariant(CheckedInvariantCause::EqualityOperandSourceNotAdmitted).into()),
         2 => Err(Stop::Undefined(Undefined::DivisionByZero).into()),
-        3 => Err(Incomplete {
-            limit_kind: LimitKind::WorkUnits,
-            limit: current.token,
-            consumed: current.token,
-            next_charge: Integer::one(),
-            charge_point: ChargePoint::EqualityPlanForm,
-        }
-        .into()),
+        3 => Err(
+            accounting.exact_error(CheckedExactError::Equality(EqualityV2Error::Preflight(
+                PreflightStop::Invalid(InvalidRequest::OrdinalOverflow),
+            ))),
+        ),
         4 => {
             calls.denial = Some(current.token);
             CALLS.set(Some(calls));
-            funding.work(1)?;
+            accounting.native(|funding| funding.work(1))?;
             panic!("caller denial must stop the read")
         }
         _ => {
@@ -91,9 +88,10 @@ fn read<'a, E>(
 fn planner<E>(
     left: &Value,
     right: &Value,
-    _: &mut Meter,
+    _: &mut Cursor<'_>,
+    _: impl FnMut(u64) -> EventDescriptor,
     _: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
-) -> Result<Outcome<EqualityEvaluation>, ValueFundingError<E>> {
+) -> Result<bool, V2Funded<E, EqualityV2Error>> {
     let mut calls = CALLS.get().unwrap();
     assert!(calls.next == 2);
     assert!(ptr::eq(calls.reads[0].admitted, left) && ptr::eq(calls.reads[1].admitted, right));
@@ -101,9 +99,7 @@ fn planner<E>(
     CALLS.set(Some(calls));
     // The Exact selectors establish the one-pair contract. The caller has
     // to handle either relation, independent of how it was obtained.
-    Ok(Outcome::Completed(
-        filament_exact::kani_equality::scalar_result(calls.relation),
-    ))
+    Ok(calls.relation)
 }
 
 fn check(integer: bool) {
@@ -153,13 +149,20 @@ fn check(integer: bool) {
         denial: None,
     }));
     let types = ManuallyDrop::new(TypeEnvironment::default());
-    let mut meter = ManuallyDrop::new(integer_conversion::meter(u64::MAX));
+    let mut account = ManuallyDrop::new(
+        SelectedAccount::new(
+            integer_conversion::limits(u64::MAX),
+            integer_conversion::event(0),
+        )
+        .unwrap(),
+    );
+    let mut cursor = account.cursor();
     let mut permit = |_| match CALLS.get().unwrap().denial {
         Some(t) => Err(t),
         None => Ok(()),
     };
-    let funding = NativeFunding::new(&mut permit);
-    let result = ManuallyDrop::new(checked.run_native(&types, &left, &right, &mut meter, &funding));
+    let accounting = CheckedAccounting::new(&mut cursor, &integer_conversion::event, &mut permit);
+    let result = ManuallyDrop::new(checked.run_native(&types, &left, &right, &accounting));
     let failed = if a.stop != 0 { a } else { b };
     let next = CALLS.get().unwrap().next;
     assert!(
@@ -173,18 +176,24 @@ fn check(integer: bool) {
     );
     let agrees = match (&*result, failed.stop) {
         (Ok(value), 0) => *value == (relation ^ negate),
-        (Err(FundedStop::Semantic(Stop::Refused(Refusal::CheckedInvariant { cause }))), 1) => {
-            *cause == CheckedInvariantCause::EqualityOperandSourceNotAdmitted
+        (
+            Err(CheckedValueError::Semantic(Stop::Refused(Refusal::CheckedInvariant { cause }))),
+            1,
+        ) => *cause == CheckedInvariantCause::EqualityOperandSourceNotAdmitted,
+        (Err(CheckedValueError::Semantic(Stop::Undefined(Undefined::DivisionByZero))), 2) => true,
+        (
+            Err(CheckedValueError::Exact {
+                error:
+                    CheckedExactError::Equality(EqualityV2Error::Preflight(PreflightStop::Invalid(
+                        InvalidRequest::OrdinalOverflow,
+                    ))),
+                ..
+            }),
+            3,
+        ) => true,
+        (Err(CheckedValueError::Native(ValueFundingError::Policy(token))), 4) => {
+            *token == failed.token
         }
-        (Err(FundedStop::Semantic(Stop::Undefined(Undefined::DivisionByZero))), 2) => true,
-        (Err(FundedStop::Semantic(Stop::Incomplete(record))), 3) => {
-            record.limit_kind == LimitKind::WorkUnits
-                && record.limit == failed.token
-                && record.consumed == failed.token
-                && record.charge_point == ChargePoint::EqualityPlanForm
-                && record.next_charge == Integer::one()
-        }
-        (Err(FundedStop::Funding(FundingFailure::Caller(token))), 4) => *token == failed.token,
         _ => false,
     };
     assert!(agrees);
@@ -197,8 +206,8 @@ fn check(integer: bool) {
 #[trace("FR-137-AC-1")]
 #[kani::proof]
 #[kani::stub(filament_exact::ValueArc::drop_inner, unexpected_owner)]
-#[kani::stub(crate::declaration::operand_value_native, read)]
-#[kani::stub(filament_exact::planned_equality_with_plan_with_funding, planner)]
+#[kani::stub(crate::declaration::operand_value_accounted, read)]
+#[kani::stub(filament_exact::planned_equality_v2_with_funding, planner)]
 fn integer_plan() {
     check(true)
 }
@@ -206,8 +215,8 @@ fn integer_plan() {
 #[trace("FR-137-AC-1")]
 #[kani::proof]
 #[kani::stub(filament_exact::ValueArc::drop_inner, unexpected_owner)]
-#[kani::stub(crate::declaration::operand_value_native, read)]
-#[kani::stub(filament_exact::planned_equality_with_plan_with_funding, planner)]
+#[kani::stub(crate::declaration::operand_value_accounted, read)]
+#[kani::stub(filament_exact::planned_equality_v2_with_funding, planner)]
 fn boolean_plan() {
     check(false)
 }

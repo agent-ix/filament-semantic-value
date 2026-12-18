@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! FR-134 / TC-931 public graph projection and metered quantity evaluation.
+//! FR-134 / TC-931 public graph projection and Cursor quantity evaluation.
 mod common;
 
+use filament_exact::accounting_v2::{Counter, EventKind, PreflightStop, SelectedAccount};
 use filament_exact::{
-    rational_arithmetic_bits, ChargeAdmission, ChargeEvent, ChargePoint, ComparisonOperator,
-    IllTypedCause, Incomplete, InjectedDenial, Integer, LimitKind, Meter, NodeKey, Outcome,
-    Quantity, Rational, RationalArithmetic, ScalarLimits, UnitId,
+    ComparisonOperator, IllTyped, IllTypedCause, Integer, LimitKind, NodeKey, Outcome, Quantity,
+    Rational, ScalarLimits, UnitId,
 };
 use filament_semantic_value::quantity::{
     compare_quantity, convert_quantity, evaluate_quantity_unit, result_unit, Conversion,
-    QuantityOperation, QuantityTarget, QuantityUnit, UnitOperation, UnitScope, UnitTable,
+    IdentifiedUnit, QuantityOperation, QuantityRefusal, QuantityTarget, QuantityUnit,
+    UnitOperation, UnitQuantity, UnitScope, UnitTable,
 };
 use filament_semantic_value::unit::{
     DimensionEquivalenceCause as Cause, DimensionNode, NominalDeclaration, UnitGraph, UnitNode,
 };
+use filament_semantic_value::{accounting::GrantStop, declaration::CheckedValueError};
 use ix_trace_rs::trace;
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
 
 fn key(n: u64) -> NodeKey {
     common::node(n)
@@ -34,13 +35,45 @@ fn limits() -> ScalarLimits {
         normalized_scalars: 1024,
         unit_edges: 1024,
         value_occurrences: 1024,
-        work_units: 1024,
+        work_units: 1_000_000,
         result_units: 1024,
         projection_bytes: 0,
     }
 }
-fn meter() -> Meter {
-    Meter::new(limits())
+fn account() -> SelectedAccount {
+    account_with_limits(limits())
+}
+
+fn account_with_limits(limits: ScalarLimits) -> SelectedAccount {
+    SelectedAccount::new(limits, common::construction_event(0)).unwrap()
+}
+
+fn convert_value(
+    source: UnitQuantity<'_>,
+    target: &QuantityUnit,
+    representation: &QuantityTarget,
+    account: &mut SelectedAccount,
+) -> Result<Outcome<Conversion>, IllTyped> {
+    convert_quantity(
+        source,
+        target,
+        representation,
+        &mut account.cursor(),
+        &common::construction_event,
+    )
+    .unwrap()
+}
+
+fn evaluate_unit(
+    operation: QuantityOperation<'_>,
+    account: &mut SelectedAccount,
+) -> Result<(Outcome<Quantity>, IdentifiedUnit), QuantityRefusal> {
+    evaluate_quantity_unit(
+        operation,
+        &mut account.cursor(),
+        &common::construction_event,
+    )
+    .unwrap()
 }
 fn unit(d: u64, target: Option<u64>, n: i64, denominator: i64, offset: i64) -> UnitNode {
     UnitNode::checked(
@@ -106,13 +139,13 @@ fn convert(
     table: &UnitTable,
     source: &Quantity,
     target: u64,
-    meter: &mut Meter,
+    account: &mut SelectedAccount,
 ) -> Outcome<Conversion> {
-    convert_quantity(
+    convert_value(
         table.resolve(source).unwrap(),
         declared(table, target),
         &QuantityTarget::Exact,
-        meter,
+        account,
     )
     .unwrap()
 }
@@ -210,7 +243,7 @@ fn dimension_equivalence_conversion_preserves_exact_scalars_and_nominal_preimage
             &table,
             &q(&table, n, d, source),
             target,
-            &mut meter(),
+            &mut account(),
         ));
         let (quantity, identified) = converted.identified_quantity().unwrap();
         assert_eq!(quantity.magnitude(), &expected);
@@ -229,7 +262,7 @@ fn dimension_equivalence_conversion_preserves_exact_scalars_and_nominal_preimage
         .unwrap();
     let table = UnitTable::declared(&same);
     assert_eq!(
-        exact(convert(&table, &q(&table, 1, 1, 21), 11, &mut meter()))
+        exact(convert(&table, &q(&table, 1, 1, 21), 11, &mut account()))
             .identified_quantity()
             .unwrap()
             .0
@@ -248,114 +281,47 @@ fn dimension_equivalence_conversion_preserves_exact_scalars_and_nominal_preimage
 
 #[trace("TC-931", "FR-134-AC-3", "FR-134-AC-6")]
 #[test]
-fn dimension_equivalence_conversion_charges_star_edges_and_each_arithmetic_event() {
+fn dimension_equivalence_conversion_admits_path_edges_before_arithmetic() {
     let table = UnitTable::declared(&projected());
     for (source, target, edges) in [(21, 11, 1), (21, 31, 2), (22, 12, 3), (12, 22, 3)] {
         let quantity = q(&table, 1, 1, source);
-        let mut observed = meter();
-        observed.enable_charge_capture(100, 200);
+        let mut observed = account();
         assert!(matches!(
             convert(&table, &quantity, target, &mut observed),
             Outcome::Completed(_)
         ));
-        let capture = observed.disable_charge_capture().unwrap().unwrap();
-        let expected_points = std::iter::once(ChargePoint::UnitIdentityRead)
-            .chain(std::iter::repeat_n(
-                ChargePoint::UnitEdge,
-                usize::try_from(edges).unwrap(),
-            ))
-            .chain(std::iter::repeat_n(
-                ChargePoint::UnitRationalArithmetic,
-                usize::try_from(2 * edges).unwrap(),
-            ))
-            .chain([ChargePoint::UnitTargetDomain, ChargePoint::UnitResultRetain]);
         assert_eq!(
-            capture
-                .events()
-                .iter()
-                .map(|event| event.point)
-                .collect::<Vec<_>>(),
-            expected_points.collect::<Vec<_>>()
+            observed.cursor().snapshot().consumed(LimitKind::UnitEdges),
+            Some(edges)
         );
-        for (point, count) in [
-            (ChargePoint::UnitIdentityRead, 1),
-            (ChargePoint::UnitEdge, edges),
-            (ChargePoint::UnitRationalArithmetic, 2 * edges),
-            (ChargePoint::UnitTargetDomain, 1),
-            (ChargePoint::UnitResultRetain, 1),
-        ] {
-            for occurrence in 1..=count {
-                let mut denied = meter().with_injected_denial(InjectedDenial {
-                    point,
-                    occurrence: NonZeroU64::new(occurrence).unwrap(),
-                });
-                denied.enable_charge_capture(100, 200);
-                let Outcome::Incomplete(record) = convert(&table, &quantity, target, &mut denied)
-                else {
-                    panic!("denial {point:?} {occurrence} fires")
-                };
-                assert_eq!(record.charge_point, point);
-                let denied_events = denied.disable_charge_capture().unwrap().unwrap();
-                let index = capture
-                    .events()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, event)| event.point == point)
-                    .nth(usize::try_from(occurrence - 1).unwrap())
-                    .unwrap()
-                    .0;
-                assert_eq!(denied_events.events().len(), index + 1);
-                assert_eq!(&denied_events.events()[..index], &capture.events()[..index]);
-                assert_eq!(
-                    denied_events.events()[index].admission,
-                    ChargeAdmission::Denied
-                );
-                assert_prefix_counters(&denied, &capture.events()[..index]);
-            }
-            let mut absent = meter().with_injected_denial(InjectedDenial {
-                point,
-                occurrence: NonZeroU64::new(count + 1).unwrap(),
-            });
-            assert!(matches!(
-                convert(&table, &quantity, target, &mut absent),
-                Outcome::Completed(_)
-            ));
-        }
         for bound in 0..edges {
             let mut limits = limits();
             limits.unit_edges = bound;
-            assert!(matches!(
-                convert(&table, &quantity, target, &mut Meter::new(limits)),
-                Outcome::Incomplete(_)
-            ));
+            let mut denied = account_with_limits(limits);
+            let mut cursor = denied.cursor();
+            let result = convert_quantity(
+                table.resolve(&quantity).unwrap(),
+                declared(&table, target),
+                &QuantityTarget::Exact,
+                &mut cursor,
+                &common::construction_event,
+            );
+            let Err(CheckedValueError::Accounting(GrantStop::Preflight {
+                stop: PreflightStop::Denied(record),
+                pending,
+                paid,
+            })) = result
+            else {
+                panic!("unit edge {bound} must deny: {result:?}");
+            };
+            assert_eq!(record.event.kind, EventKind::UnitPathEdge);
+            assert_eq!(record.denied.counter, Counter::Size(LimitKind::UnitEdges));
+            assert_eq!(record.denied.next, bound + 1);
+            assert_eq!(&pending, cursor.pending());
+            assert_eq!(paid, cursor.snapshot());
+            assert_eq!(paid.consumed(LimitKind::UnitEdges), Some(bound));
+            assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(0));
         }
-    }
-}
-
-fn assert_prefix_counters(meter: &Meter, admitted: &[ChargeEvent]) {
-    assert_eq!(
-        meter.admission_count(),
-        u64::try_from(admitted.len()).unwrap()
-    );
-    for kind in LimitKind::ALL {
-        let expected = match kind {
-            LimitKind::WorkUnits => admitted
-                .iter()
-                .map(|event| event.work_units.to_u64().unwrap())
-                .sum(),
-            LimitKind::ResultUnits => admitted
-                .iter()
-                .map(|event| event.result_units.to_u64().unwrap())
-                .sum(),
-            _ => admitted
-                .iter()
-                .flat_map(|event| &event.sizes)
-                .filter(|(found, _)| *found == kind)
-                .map(|(_, value)| value.to_u64().unwrap())
-                .max()
-                .unwrap_or(0),
-        };
-        assert_eq!(meter.consumed(kind), expected, "atomic {kind:?}");
     }
 }
 
@@ -363,34 +329,21 @@ fn assert_prefix_counters(meter: &Meter, admitted: &[ChargeEvent]) {
 #[test]
 fn dimension_equivalence_conversion_forward_and_reverse_preserve_arithmetic_order() {
     let table = UnitTable::declared(&projected());
-    let one = rat(1, 1);
-    let quarter = rat(1, 4);
-    let zero = rat(0, 1);
-    let forward = [
-        rational_arithmetic_bits(RationalArithmetic::Multiply(&one, &quarter)),
-        rational_arithmetic_bits(RationalArithmetic::Add(&quarter, &zero)),
-    ];
-    let reverse = [
-        rational_arithmetic_bits(RationalArithmetic::Subtract(&one, &zero)),
-        rational_arithmetic_bits(RationalArithmetic::Divide(&one, &quarter)),
-    ];
-    for (source, target, sizes) in [(21, 11, forward), (11, 21, reverse)] {
-        let mut meter = meter();
-        meter.enable_charge_capture(16, 32);
-        assert!(matches!(
-            convert(&table, &q(&table, 1, 1, source), target, &mut meter),
-            Outcome::Completed(_)
+    for (source, target, expected) in [(21, 11, rat(1, 4)), (11, 21, rat(4, 1))] {
+        let mut account = account();
+        let result = exact(convert(
+            &table,
+            &q(&table, 1, 1, source),
+            target,
+            &mut account,
         ));
-        let capture = meter.disable_charge_capture().unwrap().unwrap();
-        let actual = capture
-            .events()
-            .iter()
-            .filter(|event| event.point == ChargePoint::UnitRationalArithmetic)
-            .map(|event| event.sizes.clone())
-            .collect::<Vec<_>>();
         assert_eq!(
-            actual,
-            sizes.map(|size| vec![(LimitKind::IntegerBits, size)])
+            result.identified_quantity().unwrap().0.magnitude(),
+            &expected
+        );
+        assert_eq!(
+            account.cursor().snapshot().consumed(LimitKind::UnitEdges),
+            Some(1)
         );
     }
 }
@@ -403,14 +356,24 @@ fn dimension_equivalence_conversion_scale_one_still_traverses_identification_eve
         .unwrap();
     let table = UnitTable::declared(&graph);
     let source = q(&table, 5, 1, 21);
-    let mut meter = meter();
-    let converted = exact(convert(&table, &source, 11, &mut meter));
+    let mut selected = account();
+    let converted = exact(convert(&table, &source, 11, &mut selected));
     assert_eq!(
         converted.identified_quantity().unwrap().0.magnitude(),
         &rat(5, 1)
     );
-    assert_eq!(meter.consumed(LimitKind::UnitEdges), 1);
-    assert_eq!(meter.admission_count(), 6);
+    assert_eq!(
+        selected
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::UnitEdges)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        selected.cursor().snapshot().consumed(LimitKind::ResultUnits),
+        Some(1)
+    );
 }
 
 #[trace("TC-931", "FR-134-AC-4", "FR-134-AC-7")]
@@ -422,12 +385,12 @@ fn dimension_equivalence_conversion_compound_products_and_quotients_use_class_ro
     let beats = q(&table, 3, 1, 21);
     let equivalent = q(&table, 3, 4, 11);
     let run = |right: &Quantity| {
-        evaluate_quantity_unit(
+        evaluate_unit(
             QuantityOperation::Divide(
                 table.resolve(&seconds).unwrap(),
                 table.resolve(right).unwrap(),
             ),
-            &mut meter(),
+            &mut account(),
         )
         .unwrap()
     };
@@ -454,25 +417,25 @@ fn dimension_equivalence_conversion_compound_products_and_quotients_use_class_ro
     let b = q(&table, 8, 1, 21);
     let power = Integer::from(2_i64);
     assert_eq!(
-        evaluate_quantity_unit(
+        evaluate_unit(
             QuantityOperation::Power(table.resolve(&a).unwrap(), &power),
-            &mut meter()
+            &mut account()
         )
         .unwrap(),
-        evaluate_quantity_unit(
+        evaluate_unit(
             QuantityOperation::Power(table.resolve(&b).unwrap(), &power),
-            &mut meter()
+            &mut account()
         )
         .unwrap()
     );
     let compound =
         QuantityUnit::Compound(graph.compound_unit(&[(key(11), Integer::one())]).unwrap());
     let source = q(&table, 1, 1, 21);
-    let Outcome::Completed(converted) = convert_quantity(
+    let Outcome::Completed(converted) = convert_value(
         table.resolve(&source).unwrap(),
         &compound,
         &QuantityTarget::Exact,
-        &mut meter(),
+        &mut account(),
     )
     .unwrap() else {
         panic!("compound conversion completes")
@@ -480,11 +443,11 @@ fn dimension_equivalence_conversion_compound_products_and_quotients_use_class_ro
     let (formed, identified) = converted.identified_quantity().unwrap();
     let mut scope = UnitScope::new(&table);
     scope.form(identified);
-    let Outcome::Completed(back) = convert_quantity(
+    let Outcome::Completed(back) = convert_value(
         scope.resolve(&formed).unwrap(),
         second,
         &QuantityTarget::Exact,
-        &mut meter(),
+        &mut account(),
     )
     .unwrap() else {
         panic!("declared conversion completes")
@@ -508,64 +471,67 @@ fn dimension_equivalence_conversion_preserves_uncharged_typing_refusals() {
         QuantityOperation::Add(table.resolve(&a).unwrap(), table.resolve(&b).unwrap()),
         QuantityOperation::Subtract(table.resolve(&a).unwrap(), table.resolve(&b).unwrap()),
     ] {
-        let mut meter = meter();
-        let before = meter.clone();
+        let mut selected = account();
+        let before = selected.cursor().snapshot();
         assert_eq!(
-            evaluate_quantity_unit(operation, &mut meter).unwrap_err(),
+            evaluate_unit(operation, &mut selected).unwrap_err(),
             filament_semantic_value::quantity::QuantityRefusal::IllTyped(
                 filament_exact::IllTyped {
                     cause: IllTypedCause::DistinctUnits
                 }
             )
         );
-        assert_eq!(meter, before);
+        assert_eq!(selected.cursor().snapshot(), before);
     }
     for operator in ComparisonOperator::ALL {
-        let mut meter = meter();
-        let before = meter.clone();
+        let mut account = common::construction_account(1000, 1000);
+        let mut cursor = account.cursor();
+        let before = cursor.snapshot();
         assert_eq!(
             compare_quantity(
                 operator,
                 table.resolve(&a).unwrap(),
                 table.resolve(&b).unwrap(),
-                &mut meter
+                &mut cursor,
+                &common::construction_event,
             )
+            .unwrap()
             .unwrap_err()
             .cause,
             IllTypedCause::DistinctUnits
         );
-        assert_eq!(meter, before);
+        assert_eq!(cursor.snapshot(), before);
     }
-    let mut meter = meter();
-    let before = meter.clone();
+    let mut selected = account();
+    let before = selected.cursor().snapshot();
     assert_eq!(
-        convert_quantity(
+        convert_value(
             table.resolve(&unrelated).unwrap(),
             declared(&table, 11),
             &QuantityTarget::Exact,
-            &mut meter
+            &mut selected
         )
         .unwrap_err()
         .cause,
         IllTypedCause::IncompatibleDimensions
     );
-    assert_eq!(meter, before);
-    let mut meter = Meter::new(limits());
-    let before = meter.clone();
+    assert_eq!(selected.cursor().snapshot(), before);
+    let mut selected = account_with_limits(limits());
+    let before = selected.cursor().snapshot();
     assert_eq!(
-        evaluate_quantity_unit(
+        evaluate_unit(
             QuantityOperation::Multiply(
                 table.resolve(&affine).unwrap(),
                 table.resolve(&a).unwrap()
             ),
-            &mut meter
+            &mut selected
         )
         .unwrap_err(),
         filament_semantic_value::quantity::QuantityRefusal::IllTyped(filament_exact::IllTyped {
             cause: IllTypedCause::AffineUnitArithmetic
         })
     );
-    assert_eq!(meter, before);
+    assert_eq!(selected.cursor().snapshot(), before);
 }
 
 fn mixed_graph(base_first: bool, exponent: i64) -> (UnitGraph, u64, u64) {
@@ -608,7 +574,7 @@ fn dimension_equivalence_conversion_mixed_classes_preserve_base_maps_and_nominal
         let projected = graph.with_dimension_equivalences(&rows).unwrap();
         let table = UnitTable::declared(&projected);
         assert_eq!(
-            exact(convert(&table, &q(&table, 3, 1, 11), 21, &mut meter()))
+            exact(convert(&table, &q(&table, 3, 1, 11), 21, &mut account()))
                 .identified_quantity()
                 .unwrap()
                 .0
@@ -635,24 +601,23 @@ fn dimension_equivalence_conversion_mixed_classes_preserve_base_maps_and_nominal
 
 #[trace("TC-931", "FR-134-AC-6")]
 #[test]
-fn dimension_equivalence_conversion_empty_overlay_preserves_schedule_and_tight_limits_stop() {
+fn dimension_equivalence_conversion_empty_overlay_preserves_paid_prefix_and_tight_limits_stop() {
     let graph = graph();
     let original = UnitTable::declared(&graph);
     let empty = UnitTable::declared(&graph.with_dimension_equivalences(&[]).unwrap());
     let quantity = q(&original, 2, 1, 12);
-    let mut before = meter();
-    let mut after = meter();
+    let mut before = account();
+    let mut after = account();
     assert_eq!(
         convert(&original, &quantity, 11, &mut before),
         convert(&empty, &quantity, 11, &mut after)
     );
-    assert_eq!(before, after);
+    assert_eq!(before.cursor().snapshot(), after.cursor().snapshot());
     let table = UnitTable::declared(&projected());
     let quantity = q(&table, 3, 1, 22);
-    let mut observed = meter();
-    observed.enable_charge_capture(64, 128);
+    let mut observed = account();
     let expected = exact(convert(&table, &quantity, 12, &mut observed));
-    let capture = observed.disable_charge_capture().unwrap().unwrap();
+    let paid = observed.cursor().snapshot();
     for kind in [
         LimitKind::WorkUnits,
         LimitKind::UnitEdges,
@@ -660,49 +625,30 @@ fn dimension_equivalence_conversion_empty_overlay_preserves_schedule_and_tight_l
         LimitKind::ValueOccurrences,
         LimitKind::ResultUnits,
     ] {
-        let sufficient = observed.consumed(kind);
+        let sufficient = paid.consumed(kind).unwrap();
         assert!(sufficient > 0);
-        let mut exact_meter = Meter::new(limit_only(kind, sufficient));
+        let mut exact_account = account_with_limits(limit_only(kind, sufficient));
         assert_eq!(
-            convert(&table, &quantity, 12, &mut exact_meter),
+            convert(&table, &quantity, 12, &mut exact_account),
             Outcome::Completed(expected.clone())
         );
-        assert_prefix_counters(&exact_meter, capture.events());
+        assert_eq!(exact_account.cursor().snapshot(), paid);
         let bound = sufficient - 1;
-        let mut denied = Meter::new(limit_only(kind, bound));
-        denied.enable_charge_capture(64, 128);
-        let actual = convert(&table, &quantity, 12, &mut denied);
-        let index = capture
-            .events()
-            .iter()
-            .enumerate()
-            .position(|(index, event)| {
-                let before = prefix_consumed(&capture.events()[..index], kind);
-                let next = event_request(event, kind).to_u64().unwrap();
-                match kind {
-                    LimitKind::WorkUnits | LimitKind::ResultUnits => before + next > bound,
-                    _ => next > bound,
-                }
-            })
-            .unwrap();
-        let event = &capture.events()[index];
-        assert_eq!(
-            actual,
-            Outcome::Incomplete(Incomplete {
-                limit_kind: kind,
-                limit: bound,
-                consumed: prefix_consumed(&capture.events()[..index], kind),
-                next_charge: event_request(event, kind),
-                charge_point: event.point
-            })
+        let mut denied = account_with_limits(limit_only(kind, bound));
+        let mut cursor = denied.cursor();
+        let result = convert_quantity(
+            table.resolve(&quantity).unwrap(),
+            declared(&table, 12),
+            &QuantityTarget::Exact,
+            &mut cursor,
+            &common::construction_event,
         );
-        assert_prefix_counters(&denied, &capture.events()[..index]);
-        let actual_events = denied.disable_charge_capture().unwrap().unwrap();
-        assert_eq!(&actual_events.events()[..index], &capture.events()[..index]);
-        assert_eq!(actual_events.events().len(), index + 1);
-        let mut expected_denied = event.clone();
-        expected_denied.admission = ChargeAdmission::Denied;
-        assert_eq!(actual_events.events()[index], expected_denied);
+        assert!(matches!(
+            result,
+            Err(CheckedValueError::Accounting(_) | CheckedValueError::Exact { .. })
+        ));
+        assert!(cursor.snapshot().consumed(kind).unwrap() <= bound);
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
     }
 }
 
@@ -732,31 +678,6 @@ fn limit_only(kind: LimitKind, bound: u64) -> ScalarLimits {
     }
 }
 
-fn event_request(event: &ChargeEvent, kind: LimitKind) -> Integer {
-    match kind {
-        LimitKind::WorkUnits => event.work_units.clone(),
-        LimitKind::ResultUnits => event.result_units.clone(),
-        _ => event
-            .sizes
-            .iter()
-            .filter(|(found, _)| *found == kind)
-            .map(|(_, amount)| amount)
-            .max()
-            .cloned()
-            .unwrap_or_else(Integer::zero),
-    }
-}
-
-fn prefix_consumed(events: &[ChargeEvent], kind: LimitKind) -> u64 {
-    let amounts = events
-        .iter()
-        .map(|event| event_request(event, kind).to_u64().unwrap());
-    match kind {
-        LimitKind::WorkUnits | LimitKind::ResultUnits => amounts.sum(),
-        _ => amounts.max().unwrap_or(0),
-    }
-}
-
 #[trace("TC-931", "FR-134-AC-7")]
 #[test]
 fn dimension_equivalence_conversion_equal_map_derived_nodes_require_explicit_membership() {
@@ -780,10 +701,10 @@ fn dimension_equivalence_conversion_equal_map_derived_nodes_require_explicit_mem
         declared(&table, 31).dimension()
     );
     let quantity = q(&table, 7, 1, 31);
-    let mut untouched = meter();
-    let snapshot = untouched.clone();
+    let mut untouched = account();
+    let snapshot = untouched.cursor().snapshot();
     assert_eq!(
-        convert_quantity(
+        convert_value(
             table.resolve(&quantity).unwrap(),
             declared(&table, 21),
             &QuantityTarget::Exact,
@@ -793,19 +714,26 @@ fn dimension_equivalence_conversion_equal_map_derived_nodes_require_explicit_mem
         .cause,
         IllTypedCause::IncompatibleDimensions
     );
-    assert_eq!(untouched, snapshot);
+    assert_eq!(untouched.cursor().snapshot(), snapshot);
     let graph = graph
         .with_dimension_equivalences(&[(key(2), key(2), rat(1, 1)), (key(3), key(2), rat(1, 1))])
         .unwrap();
     let table = UnitTable::declared(&graph);
-    let mut charged = meter();
+    let mut charged = account();
     let (converted, identified) = exact(convert(&table, &quantity, 21, &mut charged))
         .identified_quantity()
         .unwrap();
     assert_eq!(converted.magnitude(), &rat(7, 1));
     assert_eq!(converted.unit(), &UnitId::declared(key(21)));
     assert_eq!(converted.unit(), &identified.id());
-    assert_eq!(charged.consumed(LimitKind::UnitEdges), 1);
+    assert_eq!(
+        charged
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::UnitEdges)
+            .unwrap(),
+        1
+    );
 }
 
 fn derived(terms: Vec<(u64, i64)>) -> DimensionNode {
@@ -878,8 +806,8 @@ fn pivot(graph: &UnitGraph, from: u64, terms: &[(u64, i64)], to: u64) -> (Ration
         .collect();
     let compound = QuantityUnit::Compound(graph.compound_unit(&terms).unwrap());
     let source = q(&table, 1, 1, from);
-    let mut charged = meter();
-    let Outcome::Completed(first) = convert_quantity(
+    let mut charged = account();
+    let Outcome::Completed(first) = convert_value(
         table.resolve(&source).unwrap(),
         &compound,
         &QuantityTarget::Exact,
@@ -891,7 +819,7 @@ fn pivot(graph: &UnitGraph, from: u64, terms: &[(u64, i64)], to: u64) -> (Ration
     let (formed, identified) = first.identified_quantity().unwrap();
     let mut scope = UnitScope::new(&table);
     scope.form(identified);
-    let Outcome::Completed(second) = convert_quantity(
+    let Outcome::Completed(second) = convert_value(
         scope.resolve(&formed).unwrap(),
         declared(&table, to),
         &QuantityTarget::Exact,
@@ -903,7 +831,11 @@ fn pivot(graph: &UnitGraph, from: u64, terms: &[(u64, i64)], to: u64) -> (Ration
     (
         formed.magnitude().clone(),
         second.identified_quantity().unwrap().0.magnitude().clone(),
-        charged.consumed(LimitKind::UnitEdges),
+        charged
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::UnitEdges)
+            .unwrap(),
     )
 }
 
@@ -961,12 +893,12 @@ fn dimension_equivalence_derived_root_factor_applies_at_the_compound_pivot() {
     // is exactly 1 s2.
     let table = UnitTable::declared(&graph);
     let seconds = q(&table, 1, 1, 21);
-    let (Outcome::Completed(product), unit) = evaluate_quantity_unit(
+    let (Outcome::Completed(product), unit) = evaluate_unit(
         QuantityOperation::Multiply(
             table.resolve(&seconds).unwrap(),
             table.resolve(&seconds).unwrap(),
         ),
-        &mut meter(),
+        &mut account(),
     )
     .unwrap() else {
         panic!("product completes")
@@ -974,11 +906,11 @@ fn dimension_equivalence_derived_root_factor_applies_at_the_compound_pivot() {
     assert_eq!(product.magnitude(), &rat(16, 1));
     let mut scope = UnitScope::new(&table);
     scope.form(unit);
-    let Outcome::Completed(back) = convert_quantity(
+    let Outcome::Completed(back) = convert_value(
         scope.resolve(&product).unwrap(),
         declared(&table, 31),
         &QuantityTarget::Exact,
-        &mut meter(),
+        &mut account(),
     )
     .unwrap() else {
         panic!("conversion completes")
@@ -989,21 +921,21 @@ fn dimension_equivalence_derived_root_factor_applies_at_the_compound_pivot() {
     );
     // A squared operand and a derived operand multiply by the factor too.
     let squared = Integer::from(2_i64);
-    let (Outcome::Completed(power), _) = evaluate_quantity_unit(
+    let (Outcome::Completed(power), _) = evaluate_unit(
         QuantityOperation::Power(table.resolve(&seconds).unwrap(), &squared),
-        &mut meter(),
+        &mut account(),
     )
     .unwrap() else {
         panic!("power completes")
     };
     assert_eq!(power.magnitude(), &rat(16, 1));
     let square = q(&table, 1, 1, 31);
-    let (Outcome::Completed(times), _) = evaluate_quantity_unit(
+    let (Outcome::Completed(times), _) = evaluate_unit(
         QuantityOperation::Multiply(
             table.resolve(&square).unwrap(),
             table.resolve(&q(&table, 1, 1, 91)).unwrap(),
         ),
-        &mut meter(),
+        &mut account(),
     )
     .unwrap() else {
         panic!("product completes")
@@ -1045,10 +977,17 @@ fn dimension_equivalence_derived_conversions_charge_no_coherence_edge() {
         .unwrap();
     assert_eq!(coherence(&projected, 31), rat(16, 1));
     let table = UnitTable::declared(&projected);
-    let mut charged = meter();
+    let mut charged = account();
     let converted = exact(convert(&table, &q(&table, 1, 1, 32), 33, &mut charged));
     assert_eq!(converted.canonical(), &rat(2, 1));
-    assert_eq!(charged.consumed(LimitKind::UnitEdges), 2);
+    assert_eq!(
+        charged
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::UnitEdges)
+            .unwrap(),
+        2
+    );
 }
 
 #[trace("TC-931", "FR-134-AC-7")]

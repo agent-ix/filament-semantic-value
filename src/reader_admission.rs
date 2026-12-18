@@ -11,19 +11,22 @@
 
 use ix_trace_rs::implements;
 
-use crate::native_funding::{FundedStop, FundingFailure, NativeFunding};
+use crate::native_funding::{FundingFailure, NativeFunding};
 
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::cell::Cell;
+use filament_exact::accounting_v2::{Cursor, EventDescriptor, EventKind, SizeIncrement};
 use filament_exact::{
-    Charge, ChargePoint, Incomplete, Integer, LimitKind, Meter, NodeKey, Rational,
-    RationalArithmetic,
+    Integer, IntegerReserveError, IntegerSeamV2Error, LimitKind, NodeKey, Rational,
+    RationalArithmetic, RationalArithmeticV2Error, RationalReserveError, RationalV2Error,
+    ValueCopyV2Error, ValueFundingError,
 };
 
+use crate::accounting::GrantStop;
 use crate::declaration::{
-    materialize_admitted, AdmittedEqualityDecision, EqualityDecisionDescriptor,
-    EqualityUnitDescriptor, EqualityUnitForm,
+    materialize_admitted, AdmittedEqualityDecision, CheckedAccounting, CheckedExactError,
+    CheckedValueError, EqualityDecisionDescriptor, EqualityUnitDescriptor, EqualityUnitForm,
 };
 use crate::enumeration::{EnumDeclaration, EnumMemberIndex, EnumValue};
 use crate::quantity::{QuantityUnit, UnitTable};
@@ -141,7 +144,7 @@ impl EqualityMaterializationCode {
 }
 
 /// No opaque or partial decision is returned on these failures. The caller's
-/// read meter retains its admitted prefix and original first denied charge.
+/// Cursor retains its admitted prefix and original pending descriptor.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum EqualityMaterializationError {
     /// The trusted descriptor's representation arm or enum member disagrees
@@ -152,13 +155,25 @@ pub enum EqualityMaterializationError {
         /// Original descriptor position.
         locus: EqualityMaterializationLocus,
     },
-    /// Original typed meter denial, without a manufactured semantic refusal.
-    #[error("equality materialization exhausted at {locus:?}: {cause:?}")]
-    Resource {
+    /// Original Cursor preflight or commit refusal.
+    #[error("equality materialization accounting stopped at {locus:?}: {cause:?}")]
+    Accounting {
         /// Original descriptor/event position.
         locus: EqualityMaterializationLocus,
-        /// Original scalar resource record.
-        cause: Incomplete,
+        /// Original accounting stop with the paid prefix and pending descriptor.
+        cause: GrantStop,
+    },
+    /// Original Exact arithmetic stop with its fixed pending descriptor.
+    #[error("equality materialization exact arithmetic stopped at {locus:?}: {cause:?}")]
+    Exact {
+        /// Original descriptor/event position.
+        locus: EqualityMaterializationLocus,
+        /// Exact failure category.
+        cause: CheckedExactError,
+        /// Fixed pending descriptor and paid prefix.
+        pending: EventDescriptor,
+        /// Previously committed counters.
+        paid: filament_exact::accounting_v2::PaidSnapshot,
     },
     /// Original exact arithmetic stop, without a fallback value.
     #[error("equality materialization arithmetic failed at {locus:?}: {cause:?}")]
@@ -191,11 +206,56 @@ impl EqualityMaterializationError {
     pub fn code(&self) -> EqualityMaterializationCode {
         match self {
             Self::IdentityForm { .. } => EqualityMaterializationCode::IdentityForm,
-            Self::Resource { .. } => EqualityMaterializationCode::Resource,
+            Self::Accounting { .. } => EqualityMaterializationCode::Resource,
+            Self::Exact { cause, .. } => exact_materialization_code(cause),
             Self::Arithmetic { .. } => EqualityMaterializationCode::Arithmetic,
             Self::Allocation { .. } => EqualityMaterializationCode::Allocation,
             Self::Capacity { .. } => EqualityMaterializationCode::Capacity,
         }
+    }
+}
+
+fn exact_materialization_code(cause: &CheckedExactError) -> EqualityMaterializationCode {
+    use EqualityMaterializationCode as Code;
+    match cause {
+        CheckedExactError::IntegerSeam(
+            IntegerSeamV2Error::Preflight(_)
+            | IntegerSeamV2Error::Admission(_)
+            | IntegerSeamV2Error::CancellationObserved,
+        )
+        | CheckedExactError::ValueCopy(
+            ValueCopyV2Error::Preflight(_)
+            | ValueCopyV2Error::Admission(_)
+            | ValueCopyV2Error::CancellationObserved,
+        ) => Code::Resource,
+        CheckedExactError::IntegerSeam(IntegerSeamV2Error::Kernel(
+            IntegerReserveError::Allocation { .. },
+        ))
+        | CheckedExactError::ValueCopy(ValueCopyV2Error::Physical(
+            ValueFundingError::Allocation { .. },
+        ))
+        | CheckedExactError::RationalArithmetic(RationalArithmeticV2Error::Arithmetic(
+            IntegerReserveError::Allocation { .. },
+        )) => Code::Allocation,
+        CheckedExactError::IntegerSeam(IntegerSeamV2Error::SizeOverflow)
+        | CheckedExactError::ValueCopy(
+            ValueCopyV2Error::SizeOverflow
+            | ValueCopyV2Error::Physical(ValueFundingError::Capacity { .. }),
+        ) => Code::Capacity,
+        CheckedExactError::RationalArithmetic(RationalArithmeticV2Error::Normalization(cause))
+        | CheckedExactError::RationalOrder(cause) => match cause {
+            RationalV2Error::Admission(_)
+            | RationalV2Error::Preflight(_)
+            | RationalV2Error::CancellationObserved => Code::Resource,
+            RationalV2Error::Kernel(RationalReserveError::Reserve(
+                IntegerReserveError::Allocation { .. },
+            )) => Code::Allocation,
+            RationalV2Error::SizeOverflow | RationalV2Error::CapacityBoundExceeded => {
+                Code::Capacity
+            }
+            _ => Code::Arithmetic,
+        },
+        _ => Code::Arithmetic,
     }
 }
 
@@ -215,24 +275,25 @@ pub enum EqualityMaterializationFundingError<E: core::error::Error> {
     Materialization(#[from] EqualityMaterializationError),
 }
 
-struct Materialization<'f, 'a, E> {
-    funding: &'f NativeFunding<'a, E>,
+struct Materialization<'f, 'a, 'cursor, E> {
+    accounting: &'f CheckedAccounting<'a, 'cursor, E>,
     locus: &'f Cell<EqualityMaterializationLocus>,
 }
 
-impl<E: core::error::Error> Materialization<'_, '_, E> {
+impl<E: core::error::Error> Materialization<'_, '_, '_, E> {
     #[implements("FR-137-AC-3")]
     fn at(&self, locus: EqualityMaterializationLocus) {
         self.locus.set(locus);
     }
 
     #[implements("FR-137-AC-3", "FR-137-AC-5")]
-    fn native(&self, failure: FundingFailure<E>) -> EqualityMaterializationFundingError<E> {
+    fn native_failure(
+        &self,
+        failure: FundingFailure<CheckedValueError<E>>,
+    ) -> EqualityMaterializationFundingError<E> {
         let locus = self.locus.get();
         match failure {
-            FundingFailure::Caller(cause) => {
-                EqualityMaterializationFundingError::Caller { locus, cause }
-            }
+            FundingFailure::Caller(cause) => self.checked(cause),
             FundingFailure::Storage(crate::declaration::StorageFailure::Allocation(request)) => {
                 EqualityMaterializationError::Allocation {
                     locus,
@@ -250,36 +311,67 @@ impl<E: core::error::Error> Materialization<'_, '_, E> {
         }
     }
 
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    fn native<T>(
+        &self,
+        operation: impl FnOnce(
+            &NativeFunding<'_, CheckedValueError<E>>,
+        ) -> Result<T, FundingFailure<CheckedValueError<E>>>,
+    ) -> Result<T, EqualityMaterializationFundingError<E>> {
+        self.accounting
+            .native(operation)
+            .map_err(|failure| self.checked(failure))
+    }
+
     #[implements("FR-137-AC-3", "FR-137-AC-5")]
-    fn stopped(&self, failure: FundedStop<E>) -> EqualityMaterializationFundingError<E> {
+    fn checked(&self, cause: CheckedValueError<E>) -> EqualityMaterializationFundingError<E> {
         let locus = self.locus.get();
-        match failure {
-            FundedStop::Funding(failure) => self.native(failure),
-            FundedStop::Semantic(Stop::Incomplete(cause)) => {
-                EqualityMaterializationError::Resource { locus, cause }.into()
+        match cause {
+            CheckedValueError::Accounting(cause) => {
+                EqualityMaterializationError::Accounting { locus, cause }.into()
             }
-            FundedStop::Semantic(cause @ (Stop::Undefined(_) | Stop::Refused(_))) => {
+            CheckedValueError::Exact {
+                error,
+                pending,
+                paid,
+            } => EqualityMaterializationError::Exact {
+                locus,
+                cause: error,
+                pending,
+                paid,
+            }
+            .into(),
+            CheckedValueError::Semantic(cause) => {
                 EqualityMaterializationError::Arithmetic { locus, cause }.into()
+            }
+            CheckedValueError::Native(filament_exact::ValueFundingError::Policy(cause)) => {
+                EqualityMaterializationFundingError::Caller { locus, cause }
+            }
+            CheckedValueError::Native(ValueFundingError::Allocation { requested }) => {
+                EqualityMaterializationError::Allocation { locus, requested }.into()
+            }
+            CheckedValueError::Native(ValueFundingError::Capacity { requested }) => {
+                EqualityMaterializationError::Capacity {
+                    locus,
+                    count: requested,
+                }
+                .into()
             }
         }
     }
 
     #[implements("FR-137-AC-3", "FR-137-AC-5")]
-    fn work(&self) -> Result<(), EqualityMaterializationFundingError<E>> {
-        self.funding.work(1).map_err(|failure| self.native(failure))
-    }
-
-    #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn charge(
         &self,
-        meter: &mut Meter,
-        event: Charge,
+        kind: EventKind,
+        work: u64,
+        sizes: Vec<SizeIncrement>,
         locus: EqualityMaterializationLocus,
     ) -> Result<(), EqualityMaterializationFundingError<E>> {
         self.at(locus);
-        self.funding
-            .charge(meter, event)
-            .map_err(|failure| self.stopped(failure))
+        self.accounting
+            .grant(kind, work, 0, sizes)
+            .map_err(|failure| self.checked(failure))
     }
 
     #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
@@ -288,9 +380,7 @@ impl<E: core::error::Error> Materialization<'_, '_, E> {
             locus: self.locus.get(),
             count,
         })?;
-        self.funding
-            .vector(count)
-            .map_err(|failure| self.native(failure))
+        self.native(|funding| funding.vector(count))
     }
 }
 
@@ -313,42 +403,38 @@ fn terms<E: core::error::Error>(
     source: &[(NodeKey, Integer)],
     row: usize,
     kind: TermKind,
-    meter: &mut Meter,
-    control: &Materialization<'_, '_, E>,
+    control: &Materialization<'_, '_, '_, E>,
 ) -> Result<Vec<(NodeKey, Integer)>, EqualityMaterializationFundingError<E>> {
     control.at(EqualityMaterializationLocus::Unit { row });
     let mut values = control.reserved(source.len())?;
     let mut original = source.iter();
-    while !original.as_slice().is_empty() {
+    while let Some((_, exponent)) = original.as_slice().first() {
         let term = source.len() - original.len();
         let locus = term_locus(row, term, kind);
-        control.at(locus);
-        control.work()?;
+        control.charge(
+            EventKind::CollectionVisit,
+            1,
+            alloc::vec![SizeIncrement {
+                kind: LimitKind::IntegerBits,
+                amount: exponent.magnitude_bits(),
+            }],
+            locus,
+        )?;
         let (key, exponent) = original
             .next()
             .expect("nonempty original terms have a next term");
-        control.charge(
-            meter,
-            Charge::new(ChargePoint::UnitIdentityRead)
-                .size(LimitKind::IntegerBits, exponent.magnitude_bits()),
-            locus,
-        )?;
         let exponent = control
-            .funding
-            .integer(exponent)
-            .map_err(|failure| control.native(failure))?;
-        let key = control
-            .funding
-            .node(key)
-            .map_err(|failure| control.native(failure))?;
-        control
-            .funding
-            .push_with_retention(
+            .accounting
+            .copy_integer(exponent)
+            .map_err(|failure| control.checked(failure))?;
+        let key = control.native(|funding| funding.node(key))?;
+        control.native(|funding| {
+            funding.push_with_retention(
                 &mut values,
                 (key, exponent),
                 filament_exact::ValueRetention::Temporary,
             )
-            .map_err(|failure| control.native(failure))?;
+        })?;
     }
     Ok(values)
 }
@@ -357,25 +443,24 @@ fn terms<E: core::error::Error>(
 fn dimension<E: core::error::Error>(
     source: &[(NodeKey, Integer)],
     row: usize,
-    meter: &mut Meter,
-    control: &Materialization<'_, '_, E>,
+    control: &Materialization<'_, '_, '_, E>,
 ) -> Result<Dimension, EqualityMaterializationFundingError<E>> {
-    let values = terms(source, row, TermKind::Dimension, meter, control)?;
-    Dimension::from_admitted_with_funding(values, control.funding, &mut |term| {
-        control.at(term_locus(row, term, TermKind::Dimension))
+    let values = terms(source, row, TermKind::Dimension, control)?;
+    control.native(|funding| {
+        Dimension::from_admitted_with_funding(values, funding, &mut |term| {
+            control.at(term_locus(row, term, TermKind::Dimension))
+        })
     })
-    .map_err(|failure| control.native(failure))
 }
 
-struct MeteredAffine<'m, 'f, 'a, E> {
-    meter: &'m mut Meter,
-    control: &'m Materialization<'f, 'a, E>,
+struct AccountedAffine<'m, 'f, 'a, 'cursor, E> {
+    control: &'m Materialization<'f, 'a, 'cursor, E>,
     row: usize,
     edge: usize,
     multiplication: usize,
 }
 
-impl<E: core::error::Error> MeteredAffine<'_, '_, '_, E> {
+impl<E: core::error::Error> AccountedAffine<'_, '_, '_, '_, E> {
     #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn event(
         &mut self,
@@ -387,12 +472,12 @@ impl<E: core::error::Error> MeteredAffine<'_, '_, '_, E> {
             edge: self.edge,
             step,
         });
-        crate::quantity::rational_event_with_funding(operation, self.meter, self.control.funding)
-            .map_err(|failure| self.control.stopped(failure))
+        crate::quantity::rational_event_accounted(operation, self.control.accounting)
+            .map_err(|failure| self.control.checked(failure))
     }
 }
 
-impl<E: core::error::Error> AffineArithmetic for MeteredAffine<'_, '_, '_, E> {
+impl<E: core::error::Error> AffineArithmetic for AccountedAffine<'_, '_, '_, '_, E> {
     type Error = EqualityMaterializationFundingError<E>;
     #[implements("FR-137-AC-3", "FR-137-AC-5")]
     fn multiply(&mut self, left: &Rational, right: &Rational) -> Result<Rational, Self::Error> {
@@ -415,74 +500,75 @@ fn unit<E: core::error::Error>(
     source: &EqualityUnitDescriptor,
     row: usize,
     edges: &mut u64,
-    meter: &mut Meter,
-    control: &Materialization<'_, '_, E>,
+    control: &Materialization<'_, '_, '_, E>,
 ) -> Result<QuantityUnit, EqualityMaterializationFundingError<E>> {
     let locus = EqualityMaterializationLocus::Unit { row };
-    control.charge(meter, Charge::new(ChargePoint::UnitIdentityRead), locus)?;
     match &source.form {
         EqualityUnitForm::Declared {
             dimension_node,
             dimension_terms,
             path,
         } => {
-            control.work()?;
+            control.charge(EventKind::Lookup, 1, Vec::new(), locus)?;
             let key = source
                 .id
                 .declared_key()
                 .ok_or(EqualityMaterializationError::IdentityForm { locus })?;
             let root = path.last().map_or(key, |edge| &edge.target);
-            let dimension = dimension(dimension_terms, row, meter, control)?;
+            let dimension = dimension(dimension_terms, row, control)?;
             control.at(locus);
             let mut native_path = control.reserved(path.len())?;
-            let mut canonical = UnitEdge::identity_with_funding(control.funding)
-                .map_err(|failure| control.native(failure))?;
+            let mut canonical = control.native(UnitEdge::identity_with_funding)?;
             let mut originals = path.iter();
-            while !originals.as_slice().is_empty() {
+            while let Some(original) = originals.as_slice().first() {
                 let edge = path.len() - originals.len();
                 let locus = EqualityMaterializationLocus::Edge {
                     row,
                     edge,
                     step: AffineStep::Edge,
                 };
-                control.at(locus);
-                control.work()?;
-                let original = originals
-                    .next()
-                    .expect("nonempty original path has a next edge");
-                *edges = edges
-                    .checked_add(1)
-                    .ok_or(EqualityMaterializationError::Capacity {
-                        locus,
-                        count: usize::MAX,
-                    })?;
+                let next_edge_count =
+                    edges
+                        .checked_add(1)
+                        .ok_or(EqualityMaterializationError::Capacity {
+                            locus,
+                            count: usize::MAX,
+                        })?;
                 control.charge(
-                    meter,
-                    Charge::new(ChargePoint::UnitEdge)
-                        .size(LimitKind::UnitEdges, *edges)
-                        .size(
-                            LimitKind::IntegerBits,
-                            original
+                    EventKind::UnitPathEdge,
+                    1,
+                    alloc::vec![
+                        SizeIncrement {
+                            kind: LimitKind::UnitEdges,
+                            amount: next_edge_count,
+                        },
+                        SizeIncrement {
+                            kind: LimitKind::IntegerBits,
+                            amount: original
                                 .scale
                                 .max_part_bits()
                                 .max(original.offset.max_part_bits()),
-                        ),
+                        },
+                    ],
                     locus,
                 )?;
+                *edges = next_edge_count;
+                let original = originals
+                    .next()
+                    .expect("nonempty original path has a next edge");
                 let native = UnitEdge::from_admitted(
                     control
-                        .funding
-                        .rational(&original.scale)
-                        .map_err(|failure| control.native(failure))?,
+                        .accounting
+                        .copy_rational(&original.scale)
+                        .map_err(|failure| control.checked(failure))?,
                     control
-                        .funding
-                        .rational(&original.offset)
-                        .map_err(|failure| control.native(failure))?,
+                        .accounting
+                        .copy_rational(&original.offset)
+                        .map_err(|failure| control.checked(failure))?,
                 );
                 canonical = canonical.followed_by(
                     &native,
-                    &mut MeteredAffine {
-                        meter,
+                    &mut AccountedAffine {
                         control,
                         row,
                         edge,
@@ -490,52 +576,50 @@ fn unit<E: core::error::Error>(
                     },
                 )?;
                 control.at(locus);
-                control
-                .funding
-                    .push(&mut native_path, native)
-                    .map_err(|failure| control.native(failure))?;
+                control.native(|funding| funding.push(&mut native_path, native))?;
             }
             control.at(locus);
-            let native = Unit::from_admitted_by(control.funding, || {
-                Ok((
-                    control.funding.node(key)?,
-                    control.funding.node(dimension_node)?,
-                    dimension,
-                    control.funding.node(root)?,
-                    native_path,
-                    canonical,
-                ))
-            })
-            .map_err(|failure| control.native(failure))?;
+            let native = control.native(|funding| {
+                Unit::from_admitted_by(funding, || {
+                    Ok((
+                        funding.node(key)?,
+                        funding.node(dimension_node)?,
+                        dimension,
+                        funding.node(root)?,
+                        native_path,
+                        canonical,
+                    ))
+                })
+            })?;
             control
-                .funding
-                .boxed(native)
+                .native(|funding| funding.boxed(native))
                 .map(QuantityUnit::Declared)
-                .map_err(|failure| control.native(failure))
         }
         EqualityUnitForm::Compound { dimension_terms } => {
-            control.work()?;
+            control.charge(EventKind::Lookup, 1, Vec::new(), locus)?;
             let roots = source
                 .id
                 .compound_terms()
                 .ok_or(EqualityMaterializationError::IdentityForm { locus })?;
-            let dimension = dimension(dimension_terms, row, meter, control)?;
-            let roots = terms(roots, row, TermKind::Compound, meter, control)?;
-            CompoundUnit::from_admitted_with_funding(
-                roots,
-                dimension,
-                control.funding,
-                &mut |term| control.at(term_locus(row, term, TermKind::Compound)),
-            )
-            .map(QuantityUnit::Compound)
-            .map_err(|failure| control.native(failure))
+            let dimension = dimension(dimension_terms, row, control)?;
+            let roots = terms(roots, row, TermKind::Compound, control)?;
+            control
+                .native(|funding| {
+                    CompoundUnit::from_admitted_with_funding(
+                        roots,
+                        dimension,
+                        funding,
+                        &mut |term| control.at(term_locus(row, term, TermKind::Compound)),
+                    )
+                })
+                .map(QuantityUnit::Compound)
         }
     }
 }
 
 /// Materialize only facts already joined/admitted by the original IR reader.
-/// The remaining semantic meter is unchanged; this ordinary route permits
-/// mechanical control through the same native owner as the funded route.
+/// The original caller Cursor admits all materialization events. This ordinary
+/// route permits native requests through the same owner as the funded route.
 /// # Errors
 /// Returns the original resource/arithmetic/storage/identity failure and locus.
 #[doc(hidden)]
@@ -543,11 +627,16 @@ fn unit<E: core::error::Error>(
 pub fn mint_admitted_equality_decision(
     seal: ReaderSeal,
     descriptor: EqualityDecisionDescriptor,
-    meter: &mut Meter,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
 ) -> Result<AdmittedEqualityDecision, EqualityMaterializationError> {
-    match mint_admitted_equality_decision_with_funding(seal, descriptor, meter, &mut |_, _| {
-        Ok::<_, core::convert::Infallible>(())
-    }) {
+    match mint_admitted_equality_decision_with_funding(
+        seal,
+        descriptor,
+        cursor,
+        describe,
+        &mut |_, _| Ok::<_, core::convert::Infallible>(()),
+    ) {
         Ok(value) => Ok(value),
         Err(EqualityMaterializationFundingError::Materialization(error)) => Err(error),
         Err(EqualityMaterializationFundingError::Caller { cause, .. }) => match cause {},
@@ -560,14 +649,15 @@ pub fn mint_admitted_equality_decision(
 /// boundary and must not be re-exported through consumer facades.
 /// # Errors
 /// Returns the exact caller error with its current native locus, or the
-/// original typed materialization failure. All original scalar limits and
-/// ordered semantic charges remain on `meter`.
+/// original typed materialization failure. All ordered accounting grants
+/// remain on `cursor`, including its first pending descriptor on refusal.
 #[doc(hidden)]
 #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 pub fn mint_admitted_equality_decision_with_funding<E: core::error::Error>(
     _seal: ReaderSeal,
     descriptor: EqualityDecisionDescriptor,
-    meter: &mut Meter,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
     before: &mut impl FnMut(
         EqualityMaterializationLocus,
         filament_exact::ValueFundingRequest,
@@ -575,36 +665,41 @@ pub fn mint_admitted_equality_decision_with_funding<E: core::error::Error>(
 ) -> Result<AdmittedEqualityDecision, EqualityMaterializationFundingError<E>> {
     let locus = Cell::new(EqualityMaterializationLocus::Decision);
     let mut original = |request| before(locus.get(), request);
-    let funding = NativeFunding::new(&mut original);
+    let accounting = CheckedAccounting::new(cursor, describe, &mut original);
     let control = Materialization {
-        funding: &funding,
+        accounting: &accounting,
         locus: &locus,
     };
-    materialize(descriptor, meter, &control)
+    materialize(descriptor, &control)
 }
 
 #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
 fn materialize<E: core::error::Error>(
     mut descriptor: EqualityDecisionDescriptor,
-    meter: &mut Meter,
-    control: &Materialization<'_, '_, E>,
+    control: &Materialization<'_, '_, '_, E>,
 ) -> Result<AdmittedEqualityDecision, EqualityMaterializationFundingError<E>> {
     let mut units = UnitTable::default();
     let mut edges = 0;
     let mut original_units = descriptor.units.iter();
     while !original_units.as_slice().is_empty() {
         let row = descriptor.units.len() - original_units.len();
-        control.at(EqualityMaterializationLocus::Unit { row });
-        control.work()?;
+        control.charge(
+            EventKind::CollectionVisit,
+            1,
+            Vec::new(),
+            EqualityMaterializationLocus::Unit { row },
+        )?;
         let original = original_units
             .next()
             .expect("nonempty original units have a next row");
-        units.insert_materialized(
-            &original.id,
-            control.funding,
-            &|failure| control.native(failure),
-            || unit(original, row, &mut edges, meter, control),
-        )?;
+        control.native(|funding| {
+            Ok(units.insert_materialized(
+                &original.id,
+                funding,
+                &|failure| control.native_failure(failure),
+                || unit(original, row, &mut edges, control),
+            ))
+        })??;
     }
     control.at(EqualityMaterializationLocus::EnumDeclaration { row: 0, case: None });
     let mut declarations: Vec<EnumDeclaration> =
@@ -613,72 +708,66 @@ fn materialize<E: core::error::Error>(
     while !originals.as_slice().is_empty() {
         let row = declarations.len();
         let locus = EqualityMaterializationLocus::EnumDeclaration { row, case: None };
-        control.at(locus);
-        control.work()?;
+        control.charge(EventKind::CollectionVisit, 1, Vec::new(), locus)?;
         let original = originals
             .next()
             .expect("a nonempty original declaration iterator has a next row");
-        control.charge(meter, Charge::new(ChargePoint::EnumIdentityRead), locus)?;
         for case in 0..original.members.len() {
             let locus = EqualityMaterializationLocus::EnumDeclaration {
                 row,
                 case: Some(case),
             };
-            control.charge(meter, Charge::new(ChargePoint::EnumIdentityRead), locus)?;
+            control.charge(EventKind::CollectionVisit, 1, Vec::new(), locus)?;
         }
         control.at(EqualityMaterializationLocus::EnumDeclaration { row, case: None });
-        let declaration = EnumDeclaration::from_admitted_with_funding(
-            original.key,
-            original.ordered,
-            original.members,
-            control.funding,
-        )
-        .map_err(|failure| control.native(failure))?;
-        control
-            .funding
-            .push(&mut declarations, declaration)
-            .map_err(|failure| control.native(failure))?;
+        let declaration = control.native(|funding| {
+            EnumDeclaration::from_admitted_with_funding(
+                original.key,
+                original.ordered,
+                original.members,
+                funding,
+            )
+        })?;
+        control.native(|funding| funding.push(&mut declarations, declaration))?;
     }
     control.at(EqualityMaterializationLocus::EnumIndex);
-    let mut members = EnumMemberIndex::empty_with_funding(control.funding)
-        .map_err(|failure| control.native(failure))?;
+    let mut members = control.native(EnumMemberIndex::empty_with_funding)?;
     let mut original_members = descriptor.enum_members.iter();
-    while !original_members.as_slice().is_empty() {
+    while let Some(original) = original_members.as_slice().first() {
         let row = descriptor.enum_members.len() - original_members.len();
         let locus = EqualityMaterializationLocus::EnumMember { row };
-        control.at(locus);
-        control.work()?;
+        control.charge(
+            EventKind::CollectionVisit,
+            1,
+            alloc::vec![SizeIncrement {
+                kind: LimitKind::TextInputBytes,
+                amount: u64::try_from(original.case.len()).map_err(|_| {
+                    EqualityMaterializationError::Capacity {
+                        locus,
+                        count: original.case.len(),
+                    }
+                })?,
+            }],
+            locus,
+        )?;
         let original = original_members
             .next()
             .expect("nonempty original members have a next row");
-        control.charge(
-            meter,
-            Charge::new(ChargePoint::EnumIdentityRead).exact_size(
-                LimitKind::TextInputBytes,
-                Integer::from(original.case.len()),
-            ),
-            locus,
-        )?;
         let mut declaration: Option<&EnumDeclaration> = None;
         let mut candidates = declarations.iter();
         while !candidates.as_slice().is_empty() {
-            control.work()?;
+            control.charge(EventKind::Lookup, 1, Vec::new(), locus)?;
             let candidate = candidates
                 .next()
                 .expect("nonempty native declarations have a next row");
             if !control
-                .funding
-                .compare(candidate.key_ref(), &original.declaration)
-                .map_err(|failure| control.native(failure))?
+                .native(|funding| funding.compare(candidate.key_ref(), &original.declaration))?
                 .is_eq()
             {
                 continue;
             }
             if let Some(selected) = declaration {
-                if !selected
-                    .same_with_funding(candidate, control.funding)
-                    .map_err(|failure| control.native(failure))?
-                {
+                if !control.native(|funding| selected.same_with_funding(candidate, funding))? {
                     return Err(EqualityMaterializationError::IdentityForm { locus }.into());
                 }
             } else {
@@ -687,37 +776,39 @@ fn materialize<E: core::error::Error>(
         }
         let declaration =
             declaration.ok_or(EqualityMaterializationError::IdentityForm { locus })?;
-        control.work()?;
+        control.charge(EventKind::Lookup, 1, Vec::new(), locus)?;
         if declaration.is_ordered() != original.ordered {
             return Err(EqualityMaterializationError::IdentityForm { locus }.into());
         }
         let valid_case = match declaration.members().get(original.position) {
             Some(case) => control
-                .funding
-                .compare(case.as_str(), original.case.as_ref())
-                .map_err(|failure| control.native(failure))?
+                .native(|funding| funding.compare(case.as_str(), original.case.as_ref()))?
                 .is_eq(),
             None => false,
         };
         if !valid_case {
             return Err(EqualityMaterializationError::IdentityForm { locus }.into());
         }
-        members
-            .record_materialized(&original.variant, control.funding, || {
-                let member = control.funding.node(&original.member)?;
-                let case = control.funding.text(&original.case)?;
+        control.native(|funding| {
+            members.record_materialized(&original.variant, funding, || {
+                let member = funding.node(&original.member)?;
+                let case = funding.text(&original.case)?;
                 EnumValue::from_admitted_with_funding(
                     declaration,
                     member,
                     original.position,
                     case,
-                    control.funding,
+                    funding,
                 )
             })
-            .map_err(|failure| control.native(failure))?;
+        })?;
     }
-    control.at(EqualityMaterializationLocus::Decision);
-    control.work()?;
+    control.charge(
+        EventKind::Span,
+        1,
+        Vec::new(),
+        EqualityMaterializationLocus::Decision,
+    )?;
     Ok(materialize_admitted(
         descriptor,
         units,
