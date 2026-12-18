@@ -345,7 +345,7 @@ fn projection_budget_has_independent_exact_written_length_and_work_bounds() {
         catalog_fields_with_cursor, ProjectionAdmission,
     };
     let describe = |_, ordinal| common::construction_event(ordinal);
-    let projection = u64::try_from(initialized).unwrap();
+    let projection = u64::try_from("π".len()).unwrap();
     let mut exact = common::account(0, 0, projection);
     let permit = &mut |_| Ok::<(), core::convert::Infallible>(());
     let fields = catalog_fields_with_cursor(&Single, &mut exact.cursor(), &describe, permit)
@@ -376,8 +376,92 @@ fn projection_budget_has_independent_exact_written_length_and_work_bounds() {
             .cursor()
             .snapshot()
             .consumed(LimitKind::ProjectionBytes),
-        Some(2)
+        Some(0)
     );
+}
+
+#[trace("FR-138-AC-7")]
+#[test]
+fn projection_field_grant_is_independent_of_formatter_fragments() {
+    use filament_exact::accounting_v2::{AdmissionResult, EventKind};
+    use filament_exact::LimitKind;
+    use filament_semantic_value::accounting::GrantStop;
+    use filament_semantic_value::catalog::projection::{
+        catalog_fields_with_cursor, ProjectionAdmission,
+    };
+
+    #[derive(Debug)]
+    struct Fragments(bool);
+    impl CatalogCoded for Fragments {
+        fn catalog_code(&self) -> CatalogCode {
+            CatalogCode::new("invalid_runtime_input", "wrong-value-kind")
+        }
+        fn catalog_fields(&self) -> Option<BTreeMap<&'static str, String>> {
+            Some(BTreeMap::from([("field", "abc".into())]))
+        }
+        fn project_catalog_fields(
+            &self,
+            out: &mut FieldFormatter<'_>,
+        ) -> Result<Option<()>, ProjectionFailure> {
+            if self.0 {
+                out.field("field", &mut |formatter| {
+                    formatter.text("a")?;
+                    formatter.text("bc")
+                })?;
+            } else {
+                out.text("field", "abc")?;
+            }
+            Ok(Some(()))
+        }
+    }
+
+    let describe = |_, ordinal| common::construction_event(ordinal);
+    let mut stops = Vec::new();
+    for split in [false, true] {
+        let mut exact = common::account(0, 0, 3);
+        let fields = catalog_fields_with_cursor(
+            &Fragments(split),
+            &mut exact.cursor(),
+            &describe,
+            &mut |_| Ok::<(), core::convert::Infallible>(()),
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(fields.get("field"), Some("abc"));
+        assert_eq!(
+            exact
+                .cursor()
+                .snapshot()
+                .consumed(LimitKind::ProjectionBytes),
+            Some(3)
+        );
+        assert_eq!(exact.cursor().pending().stream_ordinal, 1);
+        let mut short = common::account(0, 0, 2);
+        let Err(ValueFundingError::Policy(ProjectionAdmission::Accounting(stop))) =
+            catalog_fields_with_cursor(
+                &Fragments(split),
+                &mut short.cursor(),
+                &describe,
+                &mut |_| Ok::<(), core::convert::Infallible>(()),
+            )
+        else {
+            panic!("one-short projection must stop before retaining the field")
+        };
+        assert!(
+            matches!(&stop, GrantStop::Commit { result: AdmissionResult::Denied(denial), .. }
+            if denial.event.kind == EventKind::ProjectionRetention && denial.denied.next == 3)
+        );
+        assert_eq!(
+            short
+                .cursor()
+                .snapshot()
+                .consumed(LimitKind::ProjectionBytes),
+            Some(0)
+        );
+        stops.push(stop);
+    }
+    assert_eq!(stops[0], stops[1]);
 }
 
 #[trace("FR-138-AC-3", "FR-138-AC-4")]

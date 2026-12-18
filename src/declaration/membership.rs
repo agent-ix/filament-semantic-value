@@ -918,7 +918,7 @@ impl TypeEnvironment {
         )
     }
 
-    #[implements("FR-106-AC-16", "FR-106-AC-17")]
+    #[implements("FR-106-AC-16", "FR-106-AC-17", "FR-113-AC-20")]
     pub(super) fn admits_walk_with_closure_funding<'a, E>(
         &'a self,
         expected: &'a ValueType,

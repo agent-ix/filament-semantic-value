@@ -26,7 +26,7 @@
 //!
 //! [`FieldDeclaration`], [`Component`], [`ConstructionCause`] and
 //! [`ConstructionRefusal`] are not kernel types: a field is identified here by
-//! its declared *name* (a `str`-keyed lookup, `match_names`/`fill_slots`), not by
+//! its declared *name* (a `str`-keyed lookup, `match_names_with_funding`/`fill_slots`), not by
 //! the kernel's opaque `MemberId` (`filament_exact::FieldDeclaration`'s own key).
 //! `ConstructionCause` also carries `UnknownDeclaration`, which the kernel's own
 //! `ConstructionCause` has no need of: the kernel's `record`/`tuple` take their
@@ -36,7 +36,7 @@
 //! Because of this, `TypeEnvironment` cannot call the kernel's checked
 //! `record`/`tuple` constructors either (they need the kernel's `MemberId`-keyed
 //! `FieldDeclaration`); it does its own name-keyed checking through
-//! `fill_slots`/`match_names`, and then calls the kernel's trusted, unchecked
+//! `fill_slots`/`match_names_with_funding`, and then calls the kernel's trusted, unchecked
 //! [`from_admitted_slots`] to materialize the result -- mirroring
 //! `filament_exact::OptionValue::from_admitted`'s identical bypass role.
 //!
@@ -1036,6 +1036,24 @@ impl From<StorageFailure> for CompositeEvaluationError {
     }
 }
 
+impl From<FundingFailure<GrantStop>> for CompositeEvaluationError {
+    fn from(failure: FundingFailure<GrantStop>) -> Self {
+        match failure {
+            FundingFailure::Caller(stop) => Self::Accounting(stop),
+            FundingFailure::Storage(failure) => failure.into(),
+        }
+    }
+}
+
+impl From<SlotFundingRefusal<GrantStop>> for CompositeEvaluationError {
+    fn from(failure: SlotFundingRefusal<GrantStop>) -> Self {
+        match failure {
+            SlotFundingRefusal::Funding(failure) => failure.into(),
+            SlotFundingRefusal::Invalid(refusal) => Self::Construction(refusal),
+        }
+    }
+}
+
 fn composite_descriptor(
     describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
     checkpoint: CompositeCheckpoint,
@@ -1237,26 +1255,6 @@ fn refuse<T>(component: Component, cause: ConstructionCause) -> Result<T, Constr
     Err(ConstructionRefusal { component, cause })
 }
 
-/// Index supplied entries by declared name, refusing an undeclared or
-/// repeated name. This module's own `TypeEnvironment::evaluate_record` uses
-/// it to match supplied `FieldExpression`s to declared fields the same way
-/// [`fill_slots`] matches supplied `FieldValue`s.
-#[implements("FR-106-AC-16", "FR-106-AC-17")]
-fn match_names<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>, T>(
-    declared: D,
-    supplied: Vec<(&str, T)>,
-) -> Result<OrderedIndex<&str, T>, ConstructionRefusal> {
-    let mut permit = |_| Ok::<_, core::convert::Infallible>(());
-    let funding = NativeFunding::legacy(&mut permit);
-    let mut fields = Vec::new();
-    for field in declared {
-        funding
-            .push_with_retention(&mut fields, field, filament_exact::ValueRetention::Temporary)
-            .map_err(slot_storage_refusal)?;
-    }
-    match_names_with_funding(&fields, supplied, &funding).map_err(legacy_slot_refusal)
-}
-
 pub(crate) enum SlotFundingRefusal<E> {
     Funding(FundingFailure<E>),
     Invalid(ConstructionRefusal),
@@ -1328,7 +1326,9 @@ fn field_refusal<E>(
     }))
 }
 
-#[implements("FR-106-AC-16", "FR-106-AC-17")]
+/// Index the original supplied fields before any expression executes. The
+/// caller's native callback admits each reached lookup and refusal payload.
+#[implements("FR-106-AC-16", "FR-106-AC-17", "FR-113-AC-19")]
 fn match_names_with_funding<'n, F: AsRef<FieldDeclaration>, T, E>(
     declared: &[F],
     supplied: Vec<(&'n str, T)>,
@@ -4279,7 +4279,7 @@ impl TypeEnvironment {
         )
     }
 
-    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5", "FR-113-AC-20")]
     fn same_type_with_comparison<E>(
         &self,
         left: &ValueType,
@@ -4335,7 +4335,7 @@ impl TypeEnvironment {
         }
     }
 
-    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5", "FR-113-AC-20")]
     fn same_composite_with_comparison<E>(
         &self,
         left: &NodeKey,
@@ -4832,6 +4832,7 @@ impl TypeEnvironment {
         self.admits_for_closure_observed(expected, value, funding, &mut |_, _| Ok(()))
     }
 
+    #[implements("FR-113-AC-20")]
     fn admits_for_closure_observed<E>(
         &self,
         expected: &ValueType,
@@ -6417,7 +6418,7 @@ impl TypeEnvironment {
     /// Evaluate payload positions in order on the caller's exclusive cursor.
     /// `describe` provides each checked locus and the fixed continuation of
     /// the current grant. Retain a completed union once, before publication.
-    #[implements("FR-113-AC-19")]
+    #[implements("FR-113-AC-19", "FR-113-AC-20")]
     pub fn evaluate_union(
         &self,
         declaration: NodeKey,
@@ -6491,7 +6492,7 @@ impl TypeEnvironment {
     /// not complete becomes the outcome and no later one runs. A completed
     /// record's slots and final retention are admitted on the caller's
     /// exclusive cursor. `describe` binds their checked loci and continuations.
-    #[implements("FR-113-AC-4", "FR-113-AC-19")]
+    #[implements("FR-113-AC-4", "FR-113-AC-19", "FR-113-AC-20")]
     pub fn evaluate_record(
         &self,
         declaration: NodeKey,
@@ -6500,52 +6501,84 @@ impl TypeEnvironment {
         describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
     ) -> Result<Outcome<Value>, CompositeEvaluationError> {
         accounting::check_cancellation(cursor)?;
-        let Some(CompositeShape::Record(declared)) = self.shape(declaration.clone()) else {
-            return Err(ConstructionRefusal {
-                component: Component::Value,
-                cause: ConstructionCause::UnknownDeclaration,
+        let plan = {
+            // Admission and name matching perform no logical slot visits.
+            // The existing native walker nevertheless observes the original
+            // cursor at each actual comparison, reservation and refusal copy.
+            let mut poll = |_| accounting::check_cancellation(cursor);
+            let funding = NativeFunding::new(&mut poll);
+            let shape = self
+                .composite_with_comparison(
+                    &declaration,
+                    &mut || funding.work(1),
+                    &mut |left, right| funding.compare(left, right),
+                )?
+                .map(CompositeDeclaration::shape);
+            funding.work(1)?;
+            let Some(CompositeShape::Record(declared)) = shape else {
+                return Err(ConstructionRefusal {
+                    component: Component::Value,
+                    cause: ConstructionCause::UnknownDeclaration,
+                }
+                .into());
+            };
+            let mut supplied = match match_names_with_funding(declared, fields, &funding) {
+                Err(SlotFundingRefusal::Invalid(refusal)) => {
+                    // A refusal's diagnostic may have required native copy
+                    // work. Observe cancellation again before returning it.
+                    funding.work(0)?;
+                    return Err(refusal.into());
+                }
+                other => other?,
+            };
+            let mut plan = funding.vector(declared.len())?;
+            for field in declared {
+                funding.work(1)?;
+                let expression = supplied.remove_with_comparison(
+                    &field.name(),
+                    &mut |amount| funding.work(amount),
+                    &mut |left, right| funding.compare(left, right),
+                )?;
+                let refusal = match (&expression, field.presence()) {
+                    (None, Presence::Required) => Some(ConstructionCause::MissingField),
+                    (Some(FieldExpression::Null), Presence::Required) => {
+                        Some(ConstructionCause::NullForRequiredField)
+                    }
+                    (None | Some(FieldExpression::Null | FieldExpression::Evaluate(_)), _) => None,
+                };
+                if let Some(cause) = refusal {
+                    let refusal = field_refusal(field.name(), cause, &funding)?;
+                    funding.work(0)?;
+                    return Err(refusal.into());
+                }
+                funding.push_with_retention(
+                    &mut plan,
+                    (field, expression),
+                    filament_exact::ValueRetention::Temporary,
+                )?;
             }
-            .into());
+            plan
         };
-        let mut supplied = match_names(declared, fields)?;
-        let mut plan = Vec::new();
-        reserve_elements(&mut plan, declared.len(), &GlobalReservations)?;
-        for field in declared {
-            let expression = supplied.remove(&field.name());
-            let component = || Component::Field(field.name().to_owned());
-            match (&expression, field.presence()) {
-                (None, Presence::Required) => {
-                    return Err(ConstructionRefusal {
-                        component: component(),
-                        cause: ConstructionCause::MissingField,
-                    }
-                    .into())
-                }
-                (Some(FieldExpression::Null), Presence::Required) => {
-                    return Err(ConstructionRefusal {
-                        component: component(),
-                        cause: ConstructionCause::NullForRequiredField,
-                    }
-                    .into())
-                }
-                (None | Some(FieldExpression::Null | FieldExpression::Evaluate(_)), _) => {}
-            }
-            plan.push((field, expression));
-        }
         let mut slots = Vec::new();
         let mut occurrences = Some(1);
         let mut plan = plan.into_iter();
-        while let Some((field, expression)) = plan.next() {
+        loop {
+            accounting::check_cancellation(cursor)?;
+            let Some((field, expression)) = plan.next() else {
+                break;
+            };
             let index = slots.len();
             let slot = match expression {
                 None => FieldValue::Absent,
                 Some(FieldExpression::Null) => {
-                    let next = plan
-                        .as_slice()
-                        .iter()
-                        .position(|(_, expression)| expression.is_some())
-                        .map(|offset| CompositeCheckpoint::Slot(index + offset + 1))
-                        .unwrap_or(CompositeCheckpoint::Retention);
+                    let mut next = CompositeCheckpoint::Retention;
+                    for (offset, (_, expression)) in plan.as_slice().iter().enumerate() {
+                        accounting::check_cancellation(cursor)?;
+                        if expression.is_some() {
+                            next = CompositeCheckpoint::Slot(index + offset + 1);
+                            break;
+                        }
+                    }
                     visit_composite_slot(cursor, describe, index, next)?;
                     FieldValue::Null
                 }
@@ -6580,9 +6613,15 @@ impl TypeEnvironment {
                     }
                 }
             };
-            try_push(&mut slots, slot, &GlobalReservations)?;
+            let mut poll = |_| accounting::check_cancellation(cursor);
+            NativeFunding::new(&mut poll).push_with_retention(
+                &mut slots,
+                slot,
+                filament_exact::ValueRetention::Temporary,
+            )?;
         }
         retain_composite_occurrences(cursor, describe, occurrences)?;
+        accounting::check_cancellation(cursor)?;
         materialized_composite(filament_exact::from_admitted_slots_with_funding(
             declaration,
             slots.into_boxed_slice(),
@@ -6594,7 +6633,7 @@ impl TypeEnvironment {
     /// arguments run in position order under the first-stopped rule, then a
     /// completed tuple pays its retention on the caller's cursor. `describe`
     /// supplies checked loci and the next continuation.
-    #[implements("FR-113-AC-4", "FR-113-AC-19")]
+    #[implements("FR-113-AC-4", "FR-113-AC-19", "FR-113-AC-20")]
     pub fn evaluate_tuple(
         &self,
         declaration: NodeKey,
@@ -7088,7 +7127,7 @@ fn duplicate_name<'a, R: ReservationPolicy>(
 /// without running another membership check. The native conformance walk
 /// retains its independent storage errors and observes the original cursor's
 /// cancellation at its native boundaries.
-#[implements("FR-113-AC-4")]
+#[implements("FR-113-AC-4", "FR-113-AC-20")]
 fn admitted(
     types: &TypeEnvironment,
     value_type: &ValueType,

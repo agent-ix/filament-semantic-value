@@ -87,32 +87,30 @@ pub struct ProjectedUndefinedRecord {
     pub fields: ProjectedFields,
 }
 
-/// The retained allocation owned by the runtime projection.
+/// The logical copy owned by the runtime projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProjectionReservation {
-    /// The output buffer of the named projected field.
+    /// The complete canonical UTF-8 bytes of a named projected field's value.
     FieldString(&'static str),
-    /// The projected field map's ordered index.
-    FieldMap,
 }
 
 /// A reached projection reservation or the fixed continuation it establishes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProjectionCheckpoint {
-    /// The next retained storage request, before reservation or copying.
+    /// The next logical field retention, before copying its staged value.
     Reserve {
-        /// Zero-based ordinal of the actual retained request.
+        /// Zero-based ordinal of the reached logical copy.
         index: u64,
-        /// The buffer or map owning this request.
+        /// The field owning this request.
         reservation: ProjectionReservation,
-        /// Full bytes requested by the retained storage owner.
+        /// Exact UTF-8 bytes requested by the logical copy.
         bytes: usize,
     },
     /// Static continuation after the preceding grant.
     Resume {
         /// Zero-based ordinal of that retained storage request.
         after: u64,
-        /// Its owning buffer or field map.
+        /// Its owning field.
         reservation: ProjectionReservation,
     },
 }
@@ -135,6 +133,8 @@ type RetainedReserve<'a> =
 pub struct FieldFormatter<'a> {
     before: &'a mut dyn FnMut(ValueFundingRequest) -> Result<(), ReservationDenied>,
     retained: &'a mut RetainedReserve<'a>,
+    poll: &'a mut dyn FnMut() -> Result<(), ReservationDenied>,
+    field_retention: filament_exact::ValueRetention,
     fields: ProjectedFields,
     stop: Option<ProjectionFailure>,
 }
@@ -143,7 +143,7 @@ impl FieldFormatter<'_> {
     /// value, as the ordinary map does, without rebilling an initialized slot.
     /// # Errors
     /// The first native/caller failure, before any later write or allocation.
-    #[implements("FR-138-AC-3", "FR-138-AC-4")]
+    #[implements("FR-138-AC-3", "FR-138-AC-4", "FR-138-AC-7")]
     pub fn field(
         &mut self,
         name: &'static str,
@@ -154,8 +154,8 @@ impl FieldFormatter<'_> {
         }
         let mut output = NativeFormatter {
             funding: NativeFunding::new(&mut *self.before),
-            retained: &mut *self.retained,
-            field: Some(name),
+            poll: &mut *self.poll,
+            retention: self.field_retention,
             text: String::new(),
             stop: &mut self.stop,
         };
@@ -169,23 +169,43 @@ impl FieldFormatter<'_> {
         }
         let NativeFormatter {
             funding,
-            retained,
-            field: _,
+            poll,
+            retention,
             text,
             stop,
         } = output;
-        let mut index_admission = |request| {
-            if let ValueFundingRequest::Reserve { bytes } = request {
-                retained(ProjectionReservation::FieldMap, bytes).map_err(FundingFailure::Caller)?;
-            }
-            funding.request(request)
-        };
-        let index_funding = NativeFunding::new(&mut index_admission);
-        if let Err(failure) = index_funding.insert(&mut self.fields.entries, name, text) {
-            let failure = match failure {
-                FundingFailure::Caller(failure) => failure,
-                FundingFailure::Storage(failure) => FundingFailure::Storage(failure),
+        // Runtime projection formats once into temporary workspace. Admit
+        // the complete logical field before making its retained copy. Native
+        // temporary and retained allocations keep their original admission
+        // requests, independently of P and the formatter's fragments.
+        let (funding, text, stop) =
+            if retention == filament_exact::ValueRetention::Temporary && !text.is_empty() {
+                if let Err(error) =
+                    (self.retained)(ProjectionReservation::FieldString(name), text.len())
+                {
+                    let failure = ProjectionFailure::from(FundingFailure::Caller(error));
+                    stop.get_or_insert(failure.clone());
+                    return Err(failure);
+                }
+                let mut kept = NativeFormatter {
+                    funding,
+                    poll,
+                    retention: filament_exact::ValueRetention::Kept,
+                    text: String::new(),
+                    stop,
+                };
+                kept.text(&text)?;
+                let NativeFormatter {
+                    funding,
+                    text,
+                    stop,
+                    ..
+                } = kept;
+                (funding, text, stop)
+            } else {
+                (funding, text, stop)
             };
+        if let Err(failure) = funding.insert(&mut self.fields.entries, name, text) {
             let failure = ProjectionFailure::from(failure);
             stop.get_or_insert(failure.clone());
             return Err(failure);
@@ -224,8 +244,8 @@ impl FieldFormatter<'_> {
 /// treat an arbitrary opaque Display implementation as funded scalar work.
 pub struct NativeFormatter<'a> {
     funding: NativeFunding<'a, ReservationDenied>,
-    retained: &'a mut RetainedReserve<'a>,
-    field: Option<&'static str>,
+    poll: &'a mut dyn FnMut() -> Result<(), ReservationDenied>,
+    retention: filament_exact::ValueRetention,
     text: String,
     stop: &'a mut Option<ProjectionFailure>,
 }
@@ -244,7 +264,7 @@ impl NativeFormatter<'_> {
             failure
         })
     }
-    #[implements("FR-138-AC-3", "FR-138-AC-4")]
+    #[implements("FR-138-AC-3", "FR-138-AC-4", "FR-138-AC-7")]
     fn append(&mut self, text: &str) -> Result<(), FundingFailure<ReservationDenied>> {
         let needed = self
             .text
@@ -261,12 +281,7 @@ impl NativeFormatter<'_> {
             StorageRequest::new(usize::MAX, StorageUnit::Bytes),
         )?;
         self.funding.work(text.len())?;
-        if let (Some((_, bytes)), Some(name)) = (growth, self.field) {
-            (self.retained)(ProjectionReservation::FieldString(name), bytes)
-                .map_err(FundingFailure::Caller)?;
-        }
-        self.funding
-            .initialize(filament_exact::ValueRetention::Kept, text.len())?;
+        self.funding.initialize(self.retention, text.len())?;
         if let Some((additional, bytes)) = growth {
             self.funding.work(self.text.len())?;
             self.funding.allocation(bytes)?;
@@ -275,9 +290,22 @@ impl NativeFormatter<'_> {
             })?;
         }
         debug_assert!(needed <= self.text.capacity());
-        self.text.push_str(text);
+        // Physical cancellation observations do not add any P or W grants.
+        // Split only at valid UTF-8 boundaries so each staging copy is bounded.
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            (self.poll)().map_err(FundingFailure::Caller)?;
+            let mut end = remaining.len().min(256);
+            while !remaining.is_char_boundary(end) {
+                end -= 1;
+            }
+            let (chunk, rest) = remaining.split_at(end);
+            self.text.push_str(chunk);
+            remaining = rest;
+        }
         Ok(())
     }
+
     /// Admit `units` of the family's own traversal work, such as one path step,
     /// through the original caller before the step.
     /// # Errors
@@ -294,7 +322,7 @@ impl NativeFormatter<'_> {
     /// Append the exact borrowed UTF-8 text after its original native grants.
     /// # Errors
     /// Original first stop; an already failed formatter performs no action.
-    #[implements("FR-138-AC-3", "FR-138-AC-4")]
+    #[implements("FR-138-AC-3", "FR-138-AC-4", "FR-138-AC-7")]
     pub fn text(&mut self, text: &str) -> Result<(), ProjectionFailure> {
         if let Some(stop) = self.stop.as_ref() {
             return Err(stop.clone());
@@ -337,7 +365,7 @@ impl NativeFormatter<'_> {
     /// at most39 digits and no hidden scalar heap or unbounded native loop.
     /// # Errors
     /// Original first funding/storage stop.
-    #[implements("FR-138-AC-3", "FR-138-AC-4")]
+    #[implements("FR-138-AC-3", "FR-138-AC-4", "FR-138-AC-7")]
     pub fn unsigned(&mut self, value: u128) -> Result<(), ProjectionFailure> {
         if let Some(stop) = self.stop.as_ref() {
             return Err(stop.clone());
@@ -362,7 +390,7 @@ impl NativeFormatter<'_> {
     /// each input-byte visit has prior admission, including invalid prefixes.
     /// # Errors
     /// Original first native/caller stop.
-    #[implements("FR-126-AC-6", "FR-138-AC-3", "FR-138-AC-4")]
+    #[implements("FR-126-AC-6", "FR-138-AC-3", "FR-138-AC-4", "FR-138-AC-7")]
     pub fn identity(&mut self, identity: &[u8]) -> Result<(), ProjectionFailure> {
         if let Some(stop) = self.stop.as_ref() {
             return Err(stop.clone());
@@ -442,13 +470,21 @@ fn run<E, T>(
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
     operation: impl FnOnce(&mut FieldFormatter<'_>) -> Result<T, ProjectionFailure>,
 ) -> Result<Result<(T, ProjectedFields), ProjectionUnavailable>, ValueFundingError<E>> {
-    run_with_retention(before, &mut |_, _| Ok(()), operation)
+    run_with_retention(
+        before,
+        &mut |_, _| Ok(()),
+        &mut || Ok(()),
+        filament_exact::ValueRetention::Kept,
+        operation,
+    )
 }
 
 #[implements("FR-138-AC-7")]
 fn run_with_retention<E, T>(
     before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
     retained: &mut impl FnMut(ProjectionReservation, usize) -> Result<(), E>,
+    poll: &mut impl FnMut() -> Result<(), E>,
+    field_retention: filament_exact::ValueRetention,
     operation: impl FnOnce(&mut FieldFormatter<'_>) -> Result<T, ProjectionFailure>,
 ) -> Result<Result<(T, ProjectedFields), ProjectionUnavailable>, ValueFundingError<E>> {
     let original = RefCell::new(None);
@@ -471,9 +507,20 @@ fn run_with_retention<E, T>(
                 ReservationDenied
             })
         };
+        let mut erased_poll = || {
+            if original.borrow().is_some() {
+                return Err(ReservationDenied);
+            }
+            poll().map_err(|error| {
+                *original.borrow_mut() = Some(error);
+                ReservationDenied
+            })
+        };
         let mut output = FieldFormatter {
             before: &mut erased,
             retained: &mut erased_retained,
+            poll: &mut erased_poll,
+            field_retention,
             fields: ProjectedFields::default(),
             stop: None,
         };
@@ -582,7 +629,17 @@ fn run_with_cursor<E, T>(
         )
         .map_err(ProjectionAdmission::Accounting)
     };
-    run_with_retention(&mut native, &mut retained, operation)
+    let mut poll = || {
+        accounting::check_cancellation(&mut cursor.borrow_mut())
+            .map_err(ProjectionAdmission::Accounting)
+    };
+    run_with_retention(
+        &mut native,
+        &mut retained,
+        &mut poll,
+        filament_exact::ValueRetention::Temporary,
+        operation,
+    )
 }
 
 /// Project an opaque native refusal without invoking an unadmitted legacy map.
@@ -705,11 +762,11 @@ pub fn undefined_catalog_code_with_funding<E>(
                 ReservationDenied
             })
         };
-        let mut no_retained = |_, _| Ok(());
+        let mut no_poll = || Ok(());
         let mut output = NativeFormatter {
             funding: NativeFunding::new(&mut erased),
-            retained: &mut no_retained,
-            field: None,
+            poll: &mut no_poll,
+            retention: filament_exact::ValueRetention::Kept,
             text: String::new(),
             stop: &mut stop,
         };
@@ -763,12 +820,12 @@ fn legacy_text(
     write: impl FnOnce(&mut NativeFormatter<'_>) -> Result<(), ProjectionFailure>,
 ) -> String {
     let mut permit = |_| Ok(());
-    let mut no_retained = |_, _| Ok(());
+    let mut no_poll = || Ok(());
     let mut stop = None;
     let mut output = NativeFormatter {
         funding: NativeFunding::new(&mut permit),
-        retained: &mut no_retained,
-        field: None,
+        poll: &mut no_poll,
+        retention: filament_exact::ValueRetention::Kept,
         text: String::new(),
         stop: &mut stop,
     };
@@ -806,5 +863,41 @@ mod tests {
                 Err(StorageFailure::Capacity(request))
             );
         }
+    }
+
+    #[trace("FR-138-AC-7")]
+    #[test]
+    fn long_utf8_staging_copy_observes_stop_between_bounded_chunks() {
+        let input = "é".repeat(200);
+        let mut native = |_| Ok(());
+        let mut polls = 0;
+        let mut poll = || {
+            polls += 1;
+            if polls == 2 {
+                Err(ReservationDenied)
+            } else {
+                Ok(())
+            }
+        };
+        let mut stop = None;
+        {
+            let mut formatter = NativeFormatter {
+                funding: NativeFunding::new(&mut native),
+                poll: &mut poll,
+                retention: filament_exact::ValueRetention::Temporary,
+                text: String::new(),
+                stop: &mut stop,
+            };
+            assert!(matches!(
+                formatter.text(&input),
+                Err(ProjectionFailure::Funding(ValueFundingError::Policy(_)))
+            ));
+            // Only the first at-most-256-byte chunk completed. The next failed
+            // poll latches before another copy or a retained projection exists.
+            assert_eq!(formatter.text, input[..256]);
+            assert!(formatter.text("later").is_err());
+            assert_eq!(formatter.text.len(), 256);
+        }
+        assert_eq!(polls, 2);
     }
 }
