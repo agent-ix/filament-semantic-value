@@ -23,14 +23,14 @@ other than the selected case.
 
 - Two enum values built from admitted declarations, each with a caller-supplied
   declaration key, ordered flag, and complete ordered member list.
-- A comparison operator and meter.
+- A comparison operator and the caller's Cursor.
 
 ## Behavior
 
 1. `filament-semantic-value` SHALL retain its declaration's complete member list
    through `EnumDeclaration::member`
    in the resulting `EnumValue`, in the same order and with exact case names.
-2. Before performing the member comparison or charging the meter,
+2. Before performing the member comparison or granting a Cursor event,
    `filament-semantic-value` SHALL compare through `compare_enum` the operands'
    admitted declaration keys, ordered flags, and
    complete member lists. If any component differs, it SHALL return

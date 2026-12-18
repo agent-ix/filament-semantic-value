@@ -276,15 +276,71 @@ fn convert_to_exact_grants_the_walk_the_target_copies_and_one_retention() {
     assert_eq!(paid.consumed(LimitKind::UnitEdges), Some(1));
 }
 
+/// The events and work of placing `value` at an integer or decimal target,
+/// measured by calling Exact's own entry on a scratch account: the placement
+/// is Exact's schedule, so the route's expectation takes it from the kernel.
+fn placed(target: &QuantityTarget, value: &Rational) -> (u64, u64) {
+    let mut scratch = account(u64::MAX, u64::MAX);
+    let mut cursor = scratch.cursor();
+    let mut before =
+        |_: filament_exact::ValueFundingRequest| Ok::<(), std::convert::Infallible>(());
+    match target {
+        QuantityTarget::Decimal(decimal) => {
+            let outcome = filament_exact::rational_to_decimal_unretained_v2_with_funding(
+                decimal,
+                value,
+                &mut cursor,
+                common::construction_event,
+                &mut before,
+            )
+            .unwrap();
+            assert!(matches!(outcome, Outcome::Completed(_)));
+        }
+        QuantityTarget::Integer { domain, rounding } => {
+            let placement = DecimalType::new(
+                domain.lower().clone(),
+                domain.upper().clone(),
+                0,
+                0,
+                *rounding,
+            )
+            .unwrap();
+            let outcome = filament_exact::rational_to_integer_v2_with_funding(
+                &placement,
+                value,
+                &mut cursor,
+                common::construction_event,
+                &mut before,
+            )
+            .unwrap();
+            assert!(matches!(outcome, Outcome::Completed(_)));
+        }
+        _ => unreachable!("only placement targets are measured"),
+    }
+    (
+        cursor.pending().stream_ordinal,
+        cursor.snapshot().consumed(LimitKind::WorkUnits).unwrap(),
+    )
+}
+
 /// A conversion owner retains its result once whatever the target family: the
-/// Decimal and Integer placements are unretained Exact entries (R 0), so one
-/// result unit admits each conversion and exactly one is consumed.
+/// Decimal and Integer placements are unretained Exact entries (R 0). The
+/// route's events are the identity read, the edge event, the walk, the copy of
+/// the exact value, the placement (Exact's own count), the copy of the source
+/// value and one retention; a wide integer domain adds no event, because its
+/// bounds are copied natively.
 #[trace("FR-137-AC-7")]
 #[test]
 fn convert_to_decimal_and_integer_targets_retain_once_in_the_owner() {
     let table = table();
     let source = quantity(3, 12);
+    let exact = rat(3, 1000);
     let int = |n: i64| Integer::from(n);
+    let walk = grants(RationalArithmetic::Multiply(&rat(3, 1), &rat(1, 1000)))
+        + grants(RationalArithmetic::Add(&exact, &rat(0, 1)));
+    let (exact_copy, exact_copy_work) = copy(&exact);
+    let (source_copy, source_copy_work) = copy(&rat(3, 1));
+    let wide = Integer::power_of_ten(60);
     for target in [
         QuantityTarget::Decimal(
             DecimalType::new(int(0), int(10_000), 3, 3, RoundingMode::Exact).unwrap(),
@@ -293,8 +349,18 @@ fn convert_to_decimal_and_integer_targets_retain_once_in_the_owner() {
             domain: IntegerInterval::spanning(int(0), int(10)),
             rounding: RoundingMode::NearestEven,
         },
+        QuantityTarget::Integer {
+            domain: IntegerInterval::spanning(int(0), wide),
+            rounding: RoundingMode::NearestEven,
+        },
     ] {
-        let mut account = account(u64::MAX, 1);
+        let (placement_events, placement_work) = placed(&target, &exact);
+        // Events: identity read, one edge event (W 1), the walk, the copy of
+        // the exact value, the placement, the copy of the source value, the
+        // retention (W 0, R 1).
+        let events = 1 + 1 + walk + exact_copy + placement_events + source_copy + 1;
+        let work = 1 + walk + exact_copy_work + placement_work + source_copy_work;
+        let mut account = account(work, 1);
         let mut cursor = account.cursor();
         let outcome = convert_quantity(
             table.resolve(&source).unwrap(),
@@ -308,11 +374,61 @@ fn convert_to_decimal_and_integer_targets_retain_once_in_the_owner() {
         .unwrap()
         .unwrap();
         assert!(matches!(outcome, Outcome::Completed(_)), "{target:?}");
+        assert_eq!(cursor.pending().stream_ordinal, events, "{target:?}");
+        let paid = cursor.snapshot();
         assert_eq!(
-            cursor.snapshot().consumed(LimitKind::ResultUnits),
-            Some(1),
+            paid.consumed(LimitKind::WorkUnits),
+            Some(work),
             "{target:?}"
         );
+        assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(1), "{target:?}");
+        assert_eq!(paid.consumed(LimitKind::UnitEdges), Some(1), "{target:?}");
+    }
+}
+
+/// With no value occurrence the first event, the source identity read, is
+/// denied: nothing is paid, nothing is retained and no value is returned.
+#[trace("FR-124-AC-7", "FR-137-AC-7")]
+#[test]
+fn zero_occurrences_deny_the_identity_read_before_any_later_event() {
+    let table = table();
+    let source = quantity(3, 11);
+    let mut account = SelectedAccount::new(
+        ScalarLimits {
+            value_occurrences: 0,
+            ..limits_without_bounds()
+        },
+        common::construction_event(0),
+    )
+    .unwrap();
+    let mut cursor = account.cursor();
+    let result = convert_quantity(
+        table.resolve(&source).unwrap(),
+        table.get(UnitId::declared(key(11))).unwrap(),
+        &QuantityTarget::Exact,
+        &mut cursor,
+        &common::construction_event,
+    );
+    assert!(result.is_err());
+    assert_eq!(cursor.pending().stream_ordinal, 0);
+    let paid = cursor.snapshot();
+    assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(0));
+    assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(0));
+}
+
+fn limits_without_bounds() -> ScalarLimits {
+    ScalarLimits {
+        integer_bits: u64::MAX,
+        decimal_digits: u64::MAX,
+        scale_expansion: u64::MAX,
+        text_input_bytes: u64::MAX,
+        text_scalars: u64::MAX,
+        normalized_scalars: u64::MAX,
+        unit_edges: u64::MAX,
+        value_occurrences: u64::MAX,
+        work_units: u64::MAX,
+        result_units: u64::MAX,
+        projection_bytes: 0,
     }
 }
 
