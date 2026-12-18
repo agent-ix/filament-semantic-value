@@ -1063,7 +1063,7 @@ fn composite_descriptor(
     descriptor.stream_ordinal = ordinal;
     match checkpoint {
         CompositeCheckpoint::Slot(_) => {
-            descriptor.kind = EventKind::StructuralVisit;
+            descriptor.kind = EventKind::CollectionVisit;
             descriptor.phase_block = None;
         }
         CompositeCheckpoint::Retention => {

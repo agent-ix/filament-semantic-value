@@ -30,7 +30,7 @@ pub enum StructuralVisit {
 impl StructuralVisit {
     fn event_kind(self) -> EventKind {
         match self {
-            Self::TypeLink | Self::ValueOccurrence => EventKind::StructuralVisit,
+            Self::TypeLink | Self::ValueOccurrence => EventKind::CollectionVisit,
             Self::KeyComparison | Self::DescriptorQuery => EventKind::Lookup,
         }
     }
