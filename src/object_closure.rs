@@ -665,9 +665,21 @@ impl ObjectClosure {
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
     ) -> Result<bool, CheckedValueError<E>> {
         let accounting = CheckedAccounting::new(cursor, describe, before);
+        let same = self.same_representation_walk(other, &accounting)?;
+        accounting.grant(EventKind::ResultRetention, 0, 1, Vec::new())?;
+        Ok(same)
+    }
+
+    /// The pair walk of the comparison, with no result retention: the owner
+    /// retains its one answer after the walk.
+    fn same_representation_walk<E>(
+        &self,
+        other: &Self,
+        accounting: &CheckedAccounting<'_, '_, E>,
+    ) -> Result<bool, CheckedValueError<E>> {
         let names_equal = self.names.same_with_comparison(
             &other.names,
-            &mut || visit_pair(&accounting),
+            &mut || visit_pair(accounting),
             &mut |a, b| {
                 accounting.native(|funding| funding.compare(a, b).map(core::cmp::Ordering::is_eq))
             },
@@ -676,7 +688,7 @@ impl ObjectClosure {
                     return Ok(false);
                 }
                 for (a, b) in a.iter().zip(b) {
-                    visit_pair(&accounting)?;
+                    visit_pair(accounting)?;
                     if !accounting
                         .native(|funding| funding.compare(a, b).map(core::cmp::Ordering::is_eq))?
                     {
@@ -691,11 +703,11 @@ impl ObjectClosure {
         }
         self.objects.same_with_comparison(
             &other.objects,
-            &mut || visit_pair(&accounting),
+            &mut || visit_pair(accounting),
             &mut |a, b| {
                 accounting.native(|funding| funding.compare(a, b).map(core::cmp::Ordering::is_eq))
             },
-            &mut |a, b| same_slots(a, b, &accounting),
+            &mut |a, b| same_slots(a, b, accounting),
         )
     }
 }
@@ -879,7 +891,7 @@ fn same_map_value<E>(
 ) -> Result<bool, CheckedValueError<E>> {
     match accounting.provider(
         |cursor, before| {
-            filament_exact::planned_equality_v2_with_funding(
+            filament_exact::planned_equality_unretained_v2_with_funding(
                 left,
                 right,
                 cursor,
@@ -2015,6 +2027,82 @@ mod tests {
         };
 
         assert!(same_closure(&closure(first), &closure(reversed)));
+    }
+
+    /// The closure comparison retains its one answer once, however many map
+    /// values it compares: each map pair is the unretained Exact walk, and the
+    /// retention is the route's last event with W 0 and R 1.
+    #[trace("TC-904", "FR-106-AC-14", "FR-106-AC-15")]
+    #[test]
+    fn closure_identity_retains_once_for_any_number_of_maps() {
+        let types = map_field_types(ValueType::String, ValueType::Integer);
+        let map_type = || {
+            MapType::new(ValueType::String, ValueType::Integer, None)
+                .expect("leaf string keys admit")
+        };
+        let map = |key: &str, value: i64| {
+            from_admitted_map(
+                map_type(),
+                vec![(Value::String(key.into()), Value::Integer(value.into()))],
+            )
+            .expect("integer map entries admit")
+        };
+        // Three map-valued objects: a per-map retention would cost R = 3.
+        let closure = || {
+            ObjectClosure::new(
+                &types,
+                [
+                    (
+                        reference(A, "one"),
+                        vec![("x", FieldValue::Present(map("a", 1)))],
+                    ),
+                    (
+                        reference(A, "two"),
+                        vec![("x", FieldValue::Present(map("b", 2)))],
+                    ),
+                    (
+                        reference(A, "three"),
+                        vec![("x", FieldValue::Present(map("c", 3)))],
+                    ),
+                ],
+                &[],
+            )
+            .expect("map-valued objects close")
+        };
+        let (left, right) = (closure(), closure());
+        let mut account = crate::test_identity::construction_account(u64::MAX, 1);
+        let mut cursor = account.cursor();
+        assert!(left
+            .same_representation(
+                &right,
+                &mut cursor,
+                &crate::test_identity::construction_event
+            )
+            .unwrap());
+        let paid = cursor.snapshot();
+        assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(1));
+        let events = cursor.pending().stream_ordinal;
+
+        // With no result unit the walk is still paid and the answer is
+        // refused at the retention, the one event after it.
+        let mut account = crate::test_identity::construction_account(u64::MAX, 0);
+        let mut cursor = account.cursor();
+        let denied = left.same_representation(
+            &right,
+            &mut cursor,
+            &crate::test_identity::construction_event,
+        );
+        let Err(CheckedValueError::Accounting(GrantStop::Commit {
+            result: AdmissionResult::Denied(record),
+            ..
+        })) = denied
+        else {
+            panic!("the retention must be denied: {denied:?}");
+        };
+        assert_eq!(record.event.kind, EventKind::ResultRetention);
+        assert_eq!(record.denied.counter, Counter::Results);
+        assert_eq!(cursor.pending().stream_ordinal, events - 1);
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
     }
 
     /// A float key is compared by numeric equality, so `-0.0` and `+0.0`

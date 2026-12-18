@@ -396,27 +396,41 @@ fn integer_conversion_retention_boundaries_are_atomic() {
         .unwrap(),
         Outcome::Completed(_)
     ));
+    // Result retention adds no W: the whole conversion fits in the work its
+    // other events paid, so only the result unit gates the retention.
     let work = complete
         .cursor()
         .snapshot()
         .consumed(LimitKind::WorkUnits)
         .unwrap();
-    for (limits, counter) in [
-        (
-            ScalarLimits {
-                work_units: work - 1,
-                ..limits()
-            },
-            Counter::Work,
-        ),
-        (
-            ScalarLimits {
-                result_units: 0,
-                ..limits()
-            },
-            Counter::Results,
-        ),
-    ] {
+    let mut exact_work = account_with_limits(ScalarLimits {
+        work_units: work,
+        ..limits()
+    });
+    assert!(matches!(
+        convert_value(
+            table.resolve(&source).unwrap(),
+            &target_unit,
+            &target,
+            &mut exact_work
+        )
+        .unwrap(),
+        Outcome::Completed(_)
+    ));
+    assert_eq!(
+        exact_work
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::WorkUnits),
+        Some(work)
+    );
+    for (limits, counter) in [(
+        ScalarLimits {
+            result_units: 0,
+            ..limits()
+        },
+        Counter::Results,
+    )] {
         let mut account = account_with_limits(limits);
         let mut cursor = account.cursor();
         let result = convert_quantity(
