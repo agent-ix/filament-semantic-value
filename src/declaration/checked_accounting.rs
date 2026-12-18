@@ -345,7 +345,9 @@ impl<'a, 'cursor, E> CheckedAccounting<'a, 'cursor, E> {
         )
     }
 
-    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    /// Convert an Integer to the target Decimal without retaining it: the
+    /// equality owner retains its one result.
+    #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-7")]
     pub(super) fn integer_to_decimal(
         &self,
         value: &Integer,
@@ -353,7 +355,7 @@ impl<'a, 'cursor, E> CheckedAccounting<'a, 'cursor, E> {
     ) -> Result<Decimal, CheckedValueError<E>> {
         let result: Outcome<DecimalResult> = self.provider(
             |cursor, before| {
-                filament_exact::integer_to_decimal_v2_with_funding(
+                filament_exact::integer_to_decimal_unretained_v2_with_funding(
                     value,
                     target,
                     cursor,
@@ -385,7 +387,9 @@ impl<'a, 'cursor, E> CheckedAccounting<'a, 'cursor, E> {
         outcome_into_stop(result).map_err(Into::into)
     }
 
-    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    /// Round a Decimal to the target without retaining it: the equality owner
+    /// retains its one result.
+    #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-7")]
     pub(super) fn round_decimal(
         &self,
         value: &Decimal,
@@ -393,7 +397,7 @@ impl<'a, 'cursor, E> CheckedAccounting<'a, 'cursor, E> {
     ) -> Result<Decimal, CheckedValueError<E>> {
         let result: Outcome<DecimalResult> = self.provider(
             |cursor, before| {
-                filament_exact::round_decimal_v2_with_funding(
+                filament_exact::round_decimal_unretained_v2_with_funding(
                     value,
                     target,
                     cursor,

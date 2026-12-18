@@ -2588,6 +2588,79 @@ fn native_checked_operands_keep_integer_rational_decimal_conversion_and_refusal_
     }
 }
 
+/// A converted Decimal operand is unretained, whichever conversion produced
+/// it (Integer to Decimal, integral Rational to Decimal, Decimal rounding to a
+/// smaller scale): the equality retains its Boolean once, so one result unit
+/// admits it and exactly one is consumed.
+#[trace("FR-137-AC-7")]
+#[test]
+fn converted_decimal_operand_equality_retains_once_for_its_boolean() {
+    use filament_exact::{Decimal, DecimalType, IntegerInterval, RationalDomain, RoundingMode};
+    let interval = || IntegerInterval::spanning(Integer::from(-100_i64), Integer::from(100_i64));
+    let integral_type = || {
+        ValueType::Rational(
+            RationalDomain::new(
+                interval(),
+                IntegerInterval::spanning(Integer::one(), Integer::one()),
+            )
+            .unwrap(),
+        )
+    };
+    let decimal_type = |scale, rounding| {
+        ValueType::Decimal(
+            DecimalType::new(
+                Integer::from(-100_000_i64),
+                Integer::from(100_000_i64),
+                scale,
+                scale,
+                rounding,
+            )
+            .unwrap(),
+        )
+    };
+    let cases = [
+        (
+            ValueType::Int(interval()),
+            decimal_type(2, RoundingMode::Exact),
+            Value::Integer(Integer::from(2_i64)),
+            Value::Decimal(Decimal::new(Integer::from(200_i64), 2)),
+        ),
+        (
+            integral_type(),
+            decimal_type(2, RoundingMode::Exact),
+            Value::Rational(rational(2)),
+            Value::Decimal(Decimal::new(Integer::from(200_i64), 2)),
+        ),
+        (
+            decimal_type(2, RoundingMode::Exact),
+            decimal_type(1, RoundingMode::NearestEven),
+            Value::Decimal(Decimal::new(Integer::from(125_i64), 2)),
+            Value::Decimal(Decimal::new(Integer::from(12_i64), 1)),
+        ),
+    ];
+    for (source, target, left, right) in cases {
+        let mut original = descriptor();
+        original.left = EqualityOperand::converted(source, target.clone());
+        original.right = EqualityOperand::typed(target);
+        let decision = mint_fixture(original, 10_000).unwrap();
+        let mut account = common::construction_account(100_000, 1);
+        let mut cursor = account.cursor();
+        assert_eq!(
+            CheckedEquality::from_admitted_decision(&decision)
+                .evaluate(
+                    &TypeEnvironment::default(),
+                    &left,
+                    &right,
+                    &mut cursor,
+                    &common::construction_event,
+                )
+                .unwrap(),
+            Outcome::Completed(true)
+        );
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(1));
+    }
+}
+
 #[trace("FR-113-AC-18", "FR-137-AC-5", "FR-137-AC-6")]
 #[test]
 fn native_runtime_type_query_preserves_union_joins_and_admits_each_real_comparison() {
