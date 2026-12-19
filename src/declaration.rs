@@ -157,6 +157,31 @@ impl FieldDeclaration {
         self.redefines.as_ref()
     }
 
+    /// Copy this declaration under the caller's bounds and storage budget.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds; no copied byte stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        self.copy_in(&Scratch::new(bounds, storage))
+    }
+
+    fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        Ok(Self {
+            name: scratch.text(&self.name)?,
+            value_type: self
+                .value_type
+                .checked_copy(scratch.bounds(), scratch.storage())?,
+            presence: self.presence,
+            redefines: self
+                .redefines
+                .as_ref()
+                .map(|target| try_clone_field_ref(target, scratch))
+                .transpose()?,
+        })
+    }
+
     /// The field identifier.
     pub fn name(&self) -> &str {
         &self.name
@@ -507,6 +532,30 @@ impl UnionMemberDeclaration {
     pub fn positions(&self) -> &[ValueType] {
         &self.positions
     }
+
+    /// Copy this member under the caller's bounds and storage budget.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds; no copied byte stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        self.copy_in(&Scratch::new(bounds, storage))
+    }
+
+    fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        scratch.poll()?;
+        let identity = match &self.identity {
+            UnionMemberIdentity::Resolved(identifier) => {
+                UnionMemberIdentity::Resolved(identifier.clone())
+            }
+            UnionMemberIdentity::Verified(member) => UnionMemberIdentity::Verified(member.clone()),
+        };
+        Ok(Self {
+            identity,
+            positions: copy_types(&self.positions, scratch)?,
+        })
+    }
 }
 
 /// The shape of a composite declaration.
@@ -573,6 +622,51 @@ impl CompositeDeclaration {
     /// The directly declared composite supertypes, in declaration order.
     pub fn supertypes(&self) -> &[NodeKey] {
         &self.supertypes
+    }
+
+    /// Copy this declaration under the caller's bounds and storage budget.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds; no copied byte stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        self.copy_in(&Scratch::new(bounds, storage))
+    }
+
+    fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        let shape = match &self.shape {
+            CompositeShape::Record(fields) => {
+                let mut copied = scratch.vector(fields.len())?;
+                for field in fields {
+                    let field = field.copy_in(scratch)?;
+                    scratch.push(&mut copied, field)?;
+                }
+                CompositeShape::Record(copied)
+            }
+            CompositeShape::Tuple(positions) => {
+                CompositeShape::Tuple(copy_types(positions, scratch)?)
+            }
+            CompositeShape::Union(members) => {
+                let mut copied = scratch.vector(members.len())?;
+                for member in members {
+                    let member = member.copy_in(scratch)?;
+                    scratch.push(&mut copied, member)?;
+                }
+                CompositeShape::Union(copied)
+            }
+        };
+        let mut supertypes = scratch.vector(self.supertypes.len())?;
+        for supertype in &self.supertypes {
+            let supertype = scratch.node(supertype)?;
+            scratch.push(&mut supertypes, supertype)?;
+        }
+        Ok(Self {
+            key: scratch.node(&self.key)?,
+            name: scratch.text(&self.name)?,
+            shape,
+            supertypes,
+        })
     }
 }
 
@@ -645,6 +739,44 @@ impl ObjectTypeDeclaration {
     pub fn supertypes(&self) -> &[EffectiveId] {
         &self.supertypes
     }
+
+    /// Copy this declaration under the caller's bounds and storage budget.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds; no copied byte stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        self.copy_in(&Scratch::new(bounds, storage))
+    }
+
+    fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        let mut attributes = scratch.vector(self.attributes.len())?;
+        for field in &self.attributes {
+            let field = field.copy_in(scratch)?;
+            scratch.push(&mut attributes, field)?;
+        }
+        let mut supertypes = scratch.vector(self.supertypes.len())?;
+        for supertype in &self.supertypes {
+            let supertype = scratch.effective(supertype)?;
+            scratch.push(&mut supertypes, supertype)?;
+        }
+        Ok(Self {
+            key: scratch.effective(&self.key)?,
+            name: scratch.text(&self.name)?,
+            attributes,
+            supertypes,
+        })
+    }
+}
+
+fn copy_types(types: &[ValueType], scratch: &Scratch<'_>) -> Result<Vec<ValueType>, Stop> {
+    let mut copied = scratch.vector(types.len())?;
+    for ty in types {
+        let ty = ty.checked_copy(scratch.bounds(), scratch.storage())?;
+        scratch.push(&mut copied, ty)?;
+    }
+    Ok(copied)
 }
 
 /// One attribute of an object type's effective attribute set: a field the
@@ -2015,6 +2147,58 @@ impl TypeEnvironment {
             true,
         )?
         .complete()
+    }
+
+    /// Admit this environment's declarations and units together with more
+    /// composites, object types and units as one closed environment, as if
+    /// [`Self::bounded`] had admitted the union. This environment is left
+    /// unchanged; its declarations are copied under the same bounds.
+    ///
+    /// A key both this environment and the additions declare is a
+    /// duplicate declaration. A unit id both tables hold keeps one entry
+    /// when the two units are equal and is refused as a duplicate
+    /// declaration of the `unit table` when they differ.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::bounded`], including the kernel stop of a cancelled or
+    /// storage-denied copy; nothing stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn extended(
+        &self,
+        composites: impl IntoIterator<Item = CompositeDeclaration>,
+        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
+        units: UnitTable,
+        limits: TypeEnvironmentLimits,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Admission<Self> {
+        let scratch = Scratch::new(bounds, storage);
+        let mut all_composites = scratch.vector(self.composites.len())?;
+        for declaration in self.composites.values() {
+            let copied = declaration.copy_in(&scratch)?;
+            scratch.push(&mut all_composites, copied)?;
+        }
+        let mut all_objects = scratch.vector(self.object_types.len())?;
+        for declaration in self.object_types.values() {
+            let copied = declaration.copy_in(&scratch)?;
+            scratch.push(&mut all_objects, copied)?;
+        }
+        let mut table = self.units.copy_in(&scratch)?;
+        if table.merge_in(units, &scratch)?.is_err() {
+            return Err(EnvironmentFailure::Refused(InvalidDeclaration {
+                declaration: scratch.text("unit table")?,
+                cause: DeclarationCause::DuplicateKey,
+            })
+            .into());
+        }
+        for declaration in composites {
+            scratch.push(&mut all_composites, declaration)?;
+        }
+        for declaration in object_types {
+            scratch.push(&mut all_objects, declaration)?;
+        }
+        Ok(Self::bounded(all_composites, all_objects, limits, bounds, storage)?.with_units(table))
     }
 
     /// Begin admission for FSL's model assembly under the same limits and
