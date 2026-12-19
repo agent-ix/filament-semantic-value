@@ -5811,7 +5811,45 @@ impl TypeEnvironment {
     }
 }
 
+impl EqualityOperand {
+    fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        Ok(Self {
+            source: self
+                .source
+                .checked_copy(scratch.bounds(), scratch.storage())?,
+            target: self
+                .target
+                .as_ref()
+                .map(|target| target.checked_copy(scratch.bounds(), scratch.storage()))
+                .transpose()?,
+        })
+    }
+}
+
 impl CheckedEquality {
+    /// Copy this checked equality under the caller's bounds and storage
+    /// budget: operands, unit table and enum member index, all reserved
+    /// before they grow and held under one lease for the operation.
+    ///
+    /// The copy reproduces the checked state as held; it re-runs no checking.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds or storage budget; no copied
+    /// byte stays reserved after a failure.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        Ok(Self {
+            operator: self.operator,
+            left: self.left.copy_in(&scratch)?,
+            right: self.right.copy_in(&scratch)?,
+            schedule: self.schedule,
+            units: self.units.copy_in(&scratch)?,
+            enum_members: self.enum_members.copy_in(&scratch)?,
+        })
+    }
+
     /// The selected schedule.
     pub fn schedule(&self) -> EqualitySchedule {
         self.schedule

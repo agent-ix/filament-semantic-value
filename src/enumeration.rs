@@ -470,6 +470,18 @@ impl EnumMemberIndex {
         .fuse())
     }
 
+    /// A fresh owner holding a copy of every row, each reserved from the
+    /// scratch before it grows.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub(crate) fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        let copied = self.0.try_copy_with(
+            &mut || scratch.poll(),
+            &mut |key, value| Ok((scratch.variant(key)?, value.copy(scratch)?)),
+            |entries, additional| scratch.reserve(entries, additional),
+        )?;
+        scratch.shared(copied).map(Self)
+    }
+
     #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn record_materialized(
         &mut self,
