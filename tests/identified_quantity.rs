@@ -396,15 +396,40 @@ fn integer_conversion_retention_boundaries_are_atomic() {
         .unwrap(),
         Outcome::Completed(_)
     ));
-    // Result retention adds no W: the whole conversion fits in the work its
-    // other events paid, so only the result unit gates the retention.
-    let work = complete
-        .cursor()
-        .snapshot()
-        .consumed(LimitKind::WorkUnits)
-        .unwrap();
+    // A result limit of zero denies the retention event with every earlier
+    // event paid: that paid work is what all events except the retention cost.
+    let mut denied = account_with_limits(ScalarLimits {
+        result_units: 0,
+        ..limits()
+    });
+    let mut cursor = denied.cursor();
+    let result = convert_quantity(
+        table.resolve(&source).unwrap(),
+        &target_unit,
+        &target,
+        &mut cursor,
+        &common::construction_event,
+    );
+    let Err(CheckedValueError::Accounting(GrantStop::Commit {
+        result: AdmissionResult::Denied(record),
+        pending,
+        paid,
+    })) = result
+    else {
+        panic!("retention must deny: {result:?}");
+    };
+    assert_eq!(record.event.kind, EventKind::ResultRetention);
+    assert_eq!(record.denied.counter, Counter::Results);
+    assert_eq!(&pending, cursor.pending());
+    assert_eq!(paid, cursor.snapshot());
+    assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(0));
+    let before_retention = paid.consumed(LimitKind::WorkUnits).unwrap();
+
+    // Retention adds no W: a work limit of exactly that paid work (zero for
+    // this metre-to-metre integer placement) admits the whole conversion,
+    // retention included; a retention charging W 1 would be denied.
     let mut exact_work = account_with_limits(ScalarLimits {
-        work_units: work,
+        work_units: before_retention,
         ..limits()
     });
     assert!(matches!(
@@ -422,38 +447,8 @@ fn integer_conversion_retention_boundaries_are_atomic() {
             .cursor()
             .snapshot()
             .consumed(LimitKind::WorkUnits),
-        Some(work)
+        Some(before_retention)
     );
-    for (limits, counter) in [(
-        ScalarLimits {
-            result_units: 0,
-            ..limits()
-        },
-        Counter::Results,
-    )] {
-        let mut account = account_with_limits(limits);
-        let mut cursor = account.cursor();
-        let result = convert_quantity(
-            table.resolve(&source).unwrap(),
-            &target_unit,
-            &target,
-            &mut cursor,
-            &common::construction_event,
-        );
-        let Err(CheckedValueError::Accounting(GrantStop::Commit {
-            result: AdmissionResult::Denied(record),
-            pending,
-            paid,
-        })) = result
-        else {
-            panic!("retention must deny: {result:?}");
-        };
-        assert_eq!(record.event.kind, EventKind::ResultRetention);
-        assert_eq!(record.denied.counter, counter);
-        assert_eq!(&pending, cursor.pending());
-        assert_eq!(paid, cursor.snapshot());
-        assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(0));
-    }
 }
 
 /// Exact rational and decimal conversion each retain a single final result.

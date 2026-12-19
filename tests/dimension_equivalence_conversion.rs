@@ -2,10 +2,16 @@
 //! FR-134 / TC-931 public graph projection and Cursor quantity evaluation.
 mod common;
 
-use filament_exact::accounting_v2::{Counter, EventKind, PreflightStop, SelectedAccount};
+use filament_exact::accounting_v2::{
+    AdmissionResult, Counter, DenialRecord, EventKind, PreflightStop, SelectedAccount,
+};
 use filament_exact::{
-    ComparisonOperator, IllTyped, IllTypedCause, Integer, LimitKind, NodeKey, Outcome, Quantity,
-    Rational, ScalarLimits, UnitId,
+    copy_rational_v2_schedule, rational_arithmetic_unretained_v2_grants,
+    rational_to_decimal_unretained_v2_with_funding, rational_to_integer_v2_with_funding,
+    ComparisonOperator, DecimalType, DecimalV2Error, IllTyped, IllTypedCause, Integer,
+    IntegerInterval, LimitKind, NodeKey, Outcome, Quantity, Rational, RationalArithmetic,
+    RationalArithmeticV2Error, RationalV2Error, RoundingMode, ScalarLimits, UnitId,
+    ValueFundingRequest,
 };
 use filament_semantic_value::quantity::{
     compare_quantity, convert_quantity, evaluate_quantity_unit, result_unit, Conversion,
@@ -15,7 +21,10 @@ use filament_semantic_value::quantity::{
 use filament_semantic_value::unit::{
     DimensionEquivalenceCause as Cause, DimensionNode, NominalDeclaration, UnitGraph, UnitNode,
 };
-use filament_semantic_value::{accounting::GrantStop, declaration::CheckedValueError};
+use filament_semantic_value::{
+    accounting::GrantStop,
+    declaration::{CheckedExactError, CheckedValueError},
+};
 use ix_trace_rs::trace;
 use std::collections::BTreeMap;
 
@@ -371,7 +380,10 @@ fn dimension_equivalence_conversion_scale_one_still_traverses_identification_eve
         1
     );
     assert_eq!(
-        selected.cursor().snapshot().consumed(LimitKind::ResultUnits),
+        selected
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::ResultUnits),
         Some(1)
     );
 }
@@ -613,68 +625,318 @@ fn dimension_equivalence_conversion_empty_overlay_preserves_paid_prefix_and_tigh
         convert(&empty, &quantity, 11, &mut after)
     );
     assert_eq!(before.cursor().snapshot(), after.cursor().snapshot());
-    let table = UnitTable::declared(&projected());
-    let quantity = q(&table, 3, 1, 22);
-    let mut observed = account();
-    let expected = exact(convert(&table, &quantity, 12, &mut observed));
-    let paid = observed.cursor().snapshot();
-    for kind in [
-        LimitKind::WorkUnits,
-        LimitKind::UnitEdges,
-        LimitKind::IntegerBits,
-        LimitKind::ValueOccurrences,
-        LimitKind::ResultUnits,
-    ] {
-        let sufficient = paid.consumed(kind).unwrap();
-        assert!(sufficient > 0);
-        let mut exact_account = account_with_limits(limit_only(kind, sufficient));
-        assert_eq!(
-            convert(&table, &quantity, 12, &mut exact_account),
-            Outcome::Completed(expected.clone())
-        );
-        assert_eq!(exact_account.cursor().snapshot(), paid);
-        let bound = sufficient - 1;
-        let mut denied = account_with_limits(limit_only(kind, bound));
-        let mut cursor = denied.cursor();
-        let result = convert_quantity(
-            table.resolve(&quantity).unwrap(),
-            declared(&table, 12),
-            &QuantityTarget::Exact,
-            &mut cursor,
-            &common::construction_event,
-        );
-        assert!(matches!(
-            result,
-            Err(CheckedValueError::Accounting(_) | CheckedValueError::Exact { .. })
-        ));
-        assert!(cursor.snapshot().consumed(kind).unwrap() <= bound);
-        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
+}
+
+fn grant_denial(result: AdmissionResult) -> Option<DenialRecord> {
+    match result {
+        AdmissionResult::Denied(record) => Some(record),
+        _ => None,
     }
 }
 
-fn limit_only(kind: LimitKind, bound: u64) -> ScalarLimits {
-    match kind {
-        LimitKind::WorkUnits => ScalarLimits {
-            work_units: bound,
-            ..limits()
+fn preflight_denial(stop: PreflightStop) -> Option<DenialRecord> {
+    match stop {
+        PreflightStop::Denied(record) => Some(record),
+        _ => None,
+    }
+}
+
+fn rational_denial(error: RationalV2Error) -> Option<DenialRecord> {
+    match error {
+        RationalV2Error::Admission(result) => grant_denial(result),
+        RationalV2Error::Preflight(stop) => preflight_denial(stop),
+        _ => None,
+    }
+}
+
+/// The record of the denial that stopped a conversion, whether the semantic
+/// owner or an Exact entry on the same Cursor was denied.
+fn denial<T: std::fmt::Debug, E: std::fmt::Debug>(
+    result: Result<T, CheckedValueError<E>>,
+) -> DenialRecord {
+    let record = match &result {
+        Err(CheckedValueError::Accounting(GrantStop::Preflight { stop, .. })) => {
+            preflight_denial(stop.clone())
+        }
+        Err(CheckedValueError::Accounting(GrantStop::Commit { result, .. })) => {
+            grant_denial(result.clone())
+        }
+        Err(CheckedValueError::Exact { error, .. }) => match error {
+            CheckedExactError::RationalArithmetic(RationalArithmeticV2Error::Normalization(
+                error,
+            )) => rational_denial(error.clone()),
+            CheckedExactError::Decimal(DecimalV2Error::Preflight(stop)) => {
+                preflight_denial(stop.clone())
+            }
+            CheckedExactError::Decimal(DecimalV2Error::Admission(result)) => {
+                grant_denial(result.clone())
+            }
+            CheckedExactError::Decimal(DecimalV2Error::RationalNormalization(error)) => {
+                rational_denial(error.clone())
+            }
+            _ => None,
         },
-        LimitKind::UnitEdges => ScalarLimits {
-            unit_edges: bound,
+        _ => None,
+    };
+    record.unwrap_or_else(|| panic!("the conversion must deny: {result:?}"))
+}
+
+/// The events and work Exact's own entry grants to place `value` at an
+/// integer or decimal target, measured on a scratch account: the placement
+/// schedule belongs to the kernel, so the route takes its count from it.
+fn placed(target: &QuantityTarget, value: &Rational) -> (u64, u64) {
+    let mut scratch = account();
+    let mut cursor = scratch.cursor();
+    let mut before = |_: ValueFundingRequest| Ok::<(), std::convert::Infallible>(());
+    match target {
+        QuantityTarget::Decimal(decimal) => {
+            let outcome = rational_to_decimal_unretained_v2_with_funding(
+                decimal,
+                value,
+                &mut cursor,
+                common::construction_event,
+                &mut before,
+            )
+            .unwrap();
+            assert!(matches!(outcome, Outcome::Completed(_)));
+        }
+        QuantityTarget::Integer { domain, rounding } => {
+            let placement = DecimalType::new(
+                domain.lower().clone(),
+                domain.upper().clone(),
+                0,
+                0,
+                *rounding,
+            )
+            .unwrap();
+            let outcome = rational_to_integer_v2_with_funding(
+                &placement,
+                value,
+                &mut cursor,
+                common::construction_event,
+                &mut before,
+            )
+            .unwrap();
+            assert!(matches!(outcome, Outcome::Completed(_)));
+        }
+        _ => unreachable!("only placement targets are measured"),
+    }
+    (
+        cursor.pending().stream_ordinal,
+        cursor.snapshot().consumed(LimitKind::WorkUnits).unwrap(),
+    )
+}
+
+/// `3 bar -> ms` walks three edges (bar to beat, the Beat identification edge,
+/// ms to second). Its events, by ordinal: 0 the identity read (W 0); 1 to 3
+/// the edge events (W 1 each); then the unretained Exact events of
+/// `3*4+0`, `12*(1/4)+0`, `3-0` and `3/(1/1000)` (one W per grant, the counts
+/// from Exact's schedule); then the target placement; then the copy of the
+/// source value; last the retention (W 0, R 1). Every limit below is derived
+/// from that list, never from a run of the route.
+#[trace("TC-931", "FR-134-AC-6")]
+#[test]
+fn dimension_equivalence_conversion_tight_limits_deny_at_each_conversion_event() {
+    let table = UnitTable::declared(&projected());
+    let quantity = q(&table, 3, 1, 22);
+    let grants = |operation| rational_arithmetic_unretained_v2_grants(operation).unwrap();
+    let (three, twelve, quarter) = (rat(3, 1), rat(12, 1), rat(1, 4));
+    let (zero, thousandth) = (rat(0, 1), rat(1, 1000));
+    let arithmetic = grants(RationalArithmetic::Multiply(&three, &rat(4, 1)))
+        + grants(RationalArithmetic::Add(&twelve, &zero))
+        + grants(RationalArithmetic::Multiply(&twelve, &quarter))
+        + grants(RationalArithmetic::Add(&three, &zero))
+        + grants(RationalArithmetic::Subtract(&three, &zero))
+        + grants(RationalArithmetic::Divide(&three, &thousandth));
+    let source_copy = copy_rational_v2_schedule(&three).unwrap();
+    let (copy_events, copy_work) = (source_copy.grants(), source_copy.work_grants());
+    let decimal = DecimalType::new(
+        Integer::from(0_i64),
+        Integer::from(10_000_i64),
+        0,
+        0,
+        RoundingMode::Exact,
+    )
+    .unwrap();
+    let integer = QuantityTarget::Integer {
+        domain: IntegerInterval::spanning(Integer::from(0_i64), Integer::from(10_000_i64)),
+        rounding: RoundingMode::Exact,
+    };
+    let thousands = rat(3000, 1);
+
+    for target in [
+        QuantityTarget::Exact,
+        QuantityTarget::Decimal(decimal),
+        integer,
+    ] {
+        let (place_events, place_work) = match &target {
+            QuantityTarget::Exact => (0, 0),
+            placement => placed(placement, &thousands),
+        };
+        let first_rational = 4;
+        let first_placement = first_rational + arithmetic;
+        let retention = first_placement + place_events + copy_events;
+        let work = 3 + arithmetic + place_work + copy_work;
+        let run = |limits: ScalarLimits| {
+            let mut denied = account_with_limits(limits);
+            let mut cursor = denied.cursor();
+            let result = convert_quantity(
+                table.resolve(&quantity).unwrap(),
+                declared(&table, 12),
+                &target,
+                &mut cursor,
+                &common::construction_event,
+            );
+            (result, cursor.snapshot())
+        };
+
+        // The completed run fits exactly the hand-derived work, edge and
+        // result limits (the occurrence high-water of Exact's events is
+        // Exact's own).
+        let (result, paid) = run(ScalarLimits {
+            work_units: work,
+            unit_edges: 3,
+            result_units: 1,
             ..limits()
-        },
-        LimitKind::IntegerBits => ScalarLimits {
-            integer_bits: bound,
+        });
+        assert!(
+            matches!(result, Ok(Ok(Outcome::Completed(_)))),
+            "{target:?}: {result:?}"
+        );
+        assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(work));
+        assert_eq!(paid.consumed(LimitKind::UnitEdges), Some(3));
+        assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(1));
+
+        // Identity read: no occurrence at all, and an integer part wider than
+        // the limit (3 is two bits).
+        for (limits, size) in [
+            (
+                ScalarLimits {
+                    value_occurrences: 0,
+                    ..limits()
+                },
+                LimitKind::ValueOccurrences,
+            ),
+            (
+                ScalarLimits {
+                    integer_bits: 1,
+                    ..limits()
+                },
+                LimitKind::IntegerBits,
+            ),
+        ] {
+            let (result, paid) = run(limits);
+            let record = denial(result);
+            assert_eq!(record.event.kind, EventKind::ScalarSize, "{target:?}");
+            assert_eq!(record.event.stream_ordinal, 0);
+            assert_eq!(record.denied.counter, Counter::Size(size));
+            assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(0));
+        }
+
+        // Edge events: the unit-edge limit and the work limit, at the first
+        // and at the last edge.
+        for (limits, counter, ordinal, edges_paid) in [
+            (
+                ScalarLimits {
+                    unit_edges: 0,
+                    ..limits()
+                },
+                Counter::Size(LimitKind::UnitEdges),
+                1,
+                0,
+            ),
+            (
+                ScalarLimits {
+                    unit_edges: 2,
+                    ..limits()
+                },
+                Counter::Size(LimitKind::UnitEdges),
+                3,
+                2,
+            ),
+            (
+                ScalarLimits {
+                    work_units: 0,
+                    ..limits()
+                },
+                Counter::Work,
+                1,
+                0,
+            ),
+            (
+                ScalarLimits {
+                    work_units: 2,
+                    ..limits()
+                },
+                Counter::Work,
+                3,
+                2,
+            ),
+        ] {
+            let (result, paid) = run(limits);
+            let record = denial(result);
+            assert_eq!(record.event.kind, EventKind::UnitPathEdge, "{target:?}");
+            assert_eq!(record.event.stream_ordinal, ordinal);
+            assert_eq!(record.denied.counter, counter);
+            assert_eq!(paid.consumed(LimitKind::UnitEdges), Some(edges_paid));
+        }
+
+        // Rational arithmetic: the work limit of the three edges denies the
+        // first Exact event, one W short of the arithmetic denies its last.
+        let (result, paid) = run(ScalarLimits {
+            work_units: 3,
             ..limits()
-        },
-        LimitKind::ValueOccurrences => ScalarLimits {
-            value_occurrences: bound,
+        });
+        let record = denial(result);
+        assert_eq!(record.denied.counter, Counter::Work);
+        assert_eq!(record.event.stream_ordinal, first_rational);
+        assert_ne!(record.event.kind, EventKind::UnitPathEdge);
+        assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(3));
+        let (result, paid) = run(ScalarLimits {
+            work_units: 3 + arithmetic - 1,
             ..limits()
-        },
-        LimitKind::ResultUnits => ScalarLimits {
-            result_units: bound,
+        });
+        let record = denial(result);
+        assert_eq!(record.denied.counter, Counter::Work);
+        assert_eq!(record.event.stream_ordinal, first_placement - 1);
+        assert_eq!(
+            paid.consumed(LimitKind::WorkUnits),
+            Some(3 + arithmetic - 1)
+        );
+
+        // Placement: one W short of the arithmetic plus the placement denies
+        // an event inside the placement's own span.
+        if place_work > 0 {
+            let (result, paid) = run(ScalarLimits {
+                work_units: 3 + arithmetic + place_work - 1,
+                ..limits()
+            });
+            let record = denial(result);
+            assert_eq!(record.denied.counter, Counter::Work, "{target:?}");
+            assert!(
+                (first_placement..first_placement + place_events)
+                    .contains(&record.event.stream_ordinal),
+                "{target:?}: {record:?}"
+            );
+            assert_ne!(record.event.kind, EventKind::ResultRetention);
+            assert_eq!(
+                paid.consumed(LimitKind::WorkUnits),
+                Some(3 + arithmetic + place_work - 1)
+            );
+        }
+
+        // Retention: the result limit denies the last event, with every
+        // earlier grant paid.
+        let (result, paid) = run(ScalarLimits {
+            result_units: 0,
             ..limits()
-        },
-        _ => panic!("fixture measures five quantity limits"),
+        });
+        let record = denial(result);
+        assert_eq!(record.event.kind, EventKind::ResultRetention, "{target:?}");
+        assert_eq!(record.event.stream_ordinal, retention);
+        assert_eq!(record.denied.counter, Counter::Results);
+        assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(work));
+        assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(0));
     }
 }
 

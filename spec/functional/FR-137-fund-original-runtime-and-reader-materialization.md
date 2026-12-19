@@ -30,8 +30,8 @@ preserving their consumed prefixes and exact first refusal.
 
 - A checked equality, its original type environment, operands and the
   caller's Cursor, or resolved quantity operands and the original quantity/unit scope.
-- A privileged reader's original admitted-equality descriptor, seal and read
-  meter, before the completed decision is published to its consumer.
+- A privileged reader's original admitted-equality descriptor, seal and the
+  caller's Cursor, before the completed decision is published to its consumer.
 - The same original caller control through native work, initialization,
   physical reservation, traversal, comparison, copy and result ownership.
 

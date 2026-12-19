@@ -8,7 +8,7 @@
 //! from a run of the route under test), and one retention of W 0 and R 1.
 mod common;
 
-use filament_exact::accounting_v2::SelectedAccount;
+use filament_exact::accounting_v2::{Counter, EventKind, PreflightStop, SelectedAccount};
 use filament_exact::{
     compare_unretained_v2_schedule, copy_rational_v2_schedule,
     rational_arithmetic_unretained_v2_grants, rational_pow_unretained_v2_grants,
@@ -20,6 +20,7 @@ use filament_semantic_value::quantity::{
     UnitTable,
 };
 use filament_semantic_value::unit::{DimensionNode, NominalDeclaration, UnitGraph, UnitNode};
+use filament_semantic_value::{accounting::GrantStop, declaration::CheckedValueError};
 use ix_trace_rs::trace;
 use std::collections::BTreeMap;
 
@@ -409,7 +410,19 @@ fn zero_occurrences_deny_the_identity_read_before_any_later_event() {
         &mut cursor,
         &common::construction_event,
     );
-    assert!(result.is_err());
+    let Err(CheckedValueError::Accounting(GrantStop::Preflight {
+        stop: PreflightStop::Denied(record),
+        ..
+    })) = result
+    else {
+        panic!("the identity read must deny: {result:?}");
+    };
+    assert_eq!(record.event.kind, EventKind::ScalarSize);
+    assert_eq!(record.event.stream_ordinal, 0);
+    assert_eq!(
+        record.denied.counter,
+        Counter::Size(LimitKind::ValueOccurrences)
+    );
     assert_eq!(cursor.pending().stream_ordinal, 0);
     let paid = cursor.snapshot();
     assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(0));

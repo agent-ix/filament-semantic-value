@@ -734,7 +734,9 @@ fn enum_ordering_native<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounting::GrantStop;
     use alloc::vec;
+    use filament_exact::accounting_v2::{AdmissionResult, Counter};
     use ix_trace_rs::trace;
 
     #[allow(
@@ -1366,6 +1368,10 @@ mod tests {
             Some(2)
         );
         assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(1));
+        // Two operand reads (W 0) and the retention (W 0, R 1): three events,
+        // no work, so the refusals above granted nothing before them.
+        assert_eq!(cursor.pending().stream_ordinal, 3);
+        assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(0));
         let later = equal.member("B", key(4)).unwrap();
         assert_eq!(
             compare_enum(
@@ -1379,5 +1385,57 @@ mod tests {
             Ok(Outcome::Completed(true))
         );
         assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(2));
+    }
+
+    /// The comparison's Cursor events carry no work: with a work limit of zero
+    /// and a result limit of one it completes, and a result limit of zero
+    /// denies its last event, the retention.
+    #[trace("FR-131-AC-4")]
+    #[test]
+    fn enum_comparison_events_need_no_work() {
+        let declaration = EnumDeclaration::new(key(1), true, cases(&["A", "B"])).unwrap();
+        let (left, right) = (
+            declaration.member("A", key(3)).unwrap(),
+            declaration.member("A", key(3)).unwrap(),
+        );
+        let mut account = crate::test_identity::construction_account(0, 1);
+        let mut cursor = account.cursor();
+        assert_eq!(
+            compare_enum(
+                ComparisonOperator::Equal,
+                &left,
+                &right,
+                &mut cursor,
+                &crate::test_identity::construction_event
+            )
+            .unwrap(),
+            Ok(Outcome::Completed(true))
+        );
+        assert_eq!(cursor.pending().stream_ordinal, 3);
+        assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(0));
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(1));
+
+        let mut account = crate::test_identity::construction_account(0, 0);
+        let mut cursor = account.cursor();
+        let denied = compare_enum(
+            ComparisonOperator::Equal,
+            &left,
+            &right,
+            &mut cursor,
+            &crate::test_identity::construction_event,
+        );
+        assert!(matches!(
+            denied,
+            Err(CheckedValueError::Accounting(GrantStop::Commit {
+                result: AdmissionResult::Denied(record),
+                ..
+            })) if record.event.kind == EventKind::ResultRetention
+                && record.event.stream_ordinal == 2
+                && record.denied.counter == Counter::Results
+        ));
+        assert_eq!(
+            cursor.snapshot().consumed(LimitKind::ValueOccurrences),
+            Some(2)
+        );
     }
 }

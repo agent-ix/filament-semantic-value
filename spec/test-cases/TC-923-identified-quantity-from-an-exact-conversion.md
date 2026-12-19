@@ -50,9 +50,11 @@ compound target, then into joules).
 7. Inspect the public method, `Cargo.toml` and `Cargo.lock` diff; run `make
    build-no-std`, `make lint` and `cargo build --locked` (AC-6).
 8. Convert exact `2 m` into `Int[-2,2]` on a Cursor with a result limit of one
-   and compare its integer, loss and consumed result units. Repeat with the
-   work limit equal to the work the conversion paid, with a result limit of
-   zero and with a value-occurrence limit of zero. Convert the same source
+   and compare its integer, loss and consumed result units. Repeat with a
+   result limit of zero and record the work paid when the retention is denied
+   (the work of every event before it); repeat with a work limit equal to that
+   recorded work and a result limit of one, and with a value-occurrence limit
+   of zero. Convert the same source
    to exact rational and decimal targets with a result limit of one (AC-7).
 
 ## Expected Results
@@ -71,8 +73,8 @@ compound target, then into joules).
 - Step 6: `NotExact`.
 - Step 7: only the new method and refusal type, and green gates.
 - Step 8: integer `2` with no loss completes and consumes one result unit.
-  The work limit equal to the paid work still completes, so retention adds no
-  work. A result limit of zero denies the result-retention event with every
+  The work limit equal to the work paid before the retention still completes,
+  so retention adds no work. A result limit of zero denies the result-retention event with every
   earlier grant paid and no value, and a value-occurrence limit of zero
   denies the identity read with nothing paid. Exact rational and decimal
   targets complete with one result unit and retain their original values.

@@ -40,11 +40,17 @@ root `pulse`. Use exact rational scales, not floating-point tolerances.
    `beat` with scale one and offset two: exact `1 shifted -> 3/4 s` must still
    complete via its ordinary affine edge and the zero-offset class edge
    (AC-5).
-6. Starting from a successful conversion's hand-derived schedule, reduce work,
-   unit-edge, integer-bit, occurrence and result ceilings at their individual
-   boundaries so each denies at identity-read, edge, rational-arithmetic,
-   placement or result-retention. Compare the returned record and counters
-   with the attempted event and assert absence of a completed conversion.
+6. Take the hand-derived event list of `3 bar -> ms` (identity read, three
+   edge events, the Exact events of the six edge operations, the target
+   placement and the retention) for an Exact, a Decimal and an Integer target,
+   with Exact's own grant counts. Set the occurrence and integer-bit ceilings
+   to deny the identity read, the unit-edge and work ceilings to deny the
+   first and the last edge event, the work ceiling to deny the first and the
+   last rational-arithmetic event and an event of the placement, and the
+   result ceiling to deny the retention. Compare the denied event kind,
+   ordinal and counter and the paid prefix with the list, and assert a
+   completed run at the exact work, edge and result ceilings and no completed
+   conversion at each denial.
    Compare an empty overlay's existing same-dimension conversion with the
    original graph's result and schedule (AC-6).
 7. Compare graph and table nominal preimages before and after projection,
