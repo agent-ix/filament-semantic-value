@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Model-owned redefinition conformance deferred to the caller's verdict:
 //! staged admission, pending reads and the direct strict entry.
+#![allow(
+    clippy::err_expect,
+    reason = "the admitted environments are not Debug, so expect_err does not apply"
+)]
 
 mod common;
 #[path = "common/environment.rs"]
@@ -297,8 +301,8 @@ fn a_reference_redefinition_by_a_subtype_completes_and_others_refuse() {
         "the most specific type is kept"
     );
 
-    for unrelated in ["U"] {
-        let pending = stage(reference_fields(unrelated), &bounds, &storage).expect("staged");
+    {
+        let pending = stage(reference_fields("U"), &bounds, &storage).expect("staged");
         assert_eq!(
             refused(pending.complete().err().expect("an unrelated type widens")),
             DeclarationCause::RedefinitionWidens(FieldRef::new(id("Holder"), "r"))

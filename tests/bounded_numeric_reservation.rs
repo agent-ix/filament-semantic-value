@@ -235,3 +235,128 @@ fn retained_numeric_type_link_comparison_reports_cancellation_through_stop() {
     };
     assert_eq!(cause, CancelCause::Deadline);
 }
+
+fn decimal_value(coefficient: i64) -> Value {
+    Value::Decimal(
+        Decimal::from_coefficient(
+            Integer::from(coefficient),
+            0,
+            &common::bounds(),
+            &common::storage(),
+        )
+        .expect("fixture decimal"),
+    )
+}
+
+type Admitted = Result<(), BoundedSuppliedAdmissionError<InvalidMembershipCause>>;
+
+fn admit_decimal(
+    value: &Value,
+    budget: &mut SuppliedMembershipBudget,
+    bounds: &Bounds,
+) -> (Admitted, MembershipPathArena, MembershipLocus) {
+    let environment = TypeEnvironment::bounded(
+        [],
+        [],
+        TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
+    )
+    .expect("empty environment admits");
+    let mut arena = MembershipPathArena::new().expect("arena");
+    let at = MembershipLocus {
+        path: arena.root(2),
+        part: MembershipPart::Value,
+    };
+    let result = environment.admit_supplied_bounded_numeric::<InvalidMembershipCause>(
+        &ValueType::Decimal(domain()),
+        value,
+        &mut arena,
+        at,
+        budget,
+        bounds,
+        &common::storage(),
+        64,
+    );
+    (result, arena, at)
+}
+
+/// A Decimal membership call at its owning value-visit event spends one
+/// cumulative budget, admits both inclusive bounds, refuses a nonmember at the
+/// value, stops at N-1 on the denied event's locus without spending it, and
+/// reports cancellation at the owning locus with nothing admitted.
+#[trace("TC-908", "FR-109-AC-8")]
+#[test]
+fn decimal_membership_spends_one_budget_and_keeps_its_phase_and_locus() {
+    let bounds = common::bounds();
+    let spent_for = |value: &Value| {
+        let mut budget = SuppliedMembershipBudget::new(64);
+        let (result, ..) = admit_decimal(value, &mut budget, &bounds);
+        (result, budget.spent())
+    };
+    let (member, needed) = spent_for(&decimal_value(0));
+    assert_eq!(member, Ok(()));
+    assert!(needed > 0, "the visit spends at least one event");
+    assert_eq!(
+        spent_for(&decimal_value(9)),
+        (Ok(()), needed),
+        "inclusive upper"
+    );
+
+    let (outside, spent) = spent_for(&decimal_value(10));
+    let Err(BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Invalid {
+        locus,
+        ..
+    })) = outside
+    else {
+        panic!("a nonmember is invalid, not a stop: {outside:?}");
+    };
+    assert_eq!(locus.part, MembershipPart::Value);
+    assert!(spent <= needed, "the refusal spends no more than a member");
+
+    let mut tight = SuppliedMembershipBudget::new(needed - 1);
+    let (result, arena, at) = admit_decimal(&decimal_value(3), &mut tight, &bounds);
+    let Err(BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Limit {
+        ceiling,
+        spent,
+        requested,
+        locus,
+        ..
+    })) = result
+    else {
+        panic!("N-1 stops on the budget: {result:?}");
+    };
+    assert_eq!((ceiling, spent, requested), (needed - 1, needed - 1, 1));
+    assert_eq!(tight.spent(), needed - 1, "the denied event is not spent");
+    assert_eq!(arena.resolve(locus).expect("rooted").argument(), 2);
+    let _ = at;
+
+    for cause in [CancelCause::Requested, CancelCause::Deadline] {
+        let cancel = Cancel::new();
+        cancel.cancel(cause);
+        let cancelled = Bounds::new(common::limits(), cancel);
+        let mut budget = SuppliedMembershipBudget::new(64);
+        let (result, arena, _) = admit_decimal(&decimal_value(3), &mut budget, &cancelled);
+        let Err(BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Stopped {
+            stop,
+            locus,
+        })) = result
+        else {
+            panic!("cancellation stops the admission: {result:?}");
+        };
+        assert_eq!(stop, Stop::Cancelled { cause });
+        assert_eq!(arena.resolve(locus).expect("rooted").argument(), 2);
+        assert_eq!(
+            result_phase(&Err(BoundedSuppliedAdmissionError::Admission(
+                SuppliedAdmissionError::Stopped { stop, locus }
+            ))),
+            filament_semantic_value::supplied_membership::SuppliedAdmissionPhase::Membership
+        );
+    }
+}
+
+fn result_phase(
+    result: &Admitted,
+) -> filament_semantic_value::supplied_membership::SuppliedAdmissionPhase {
+    result.as_ref().expect_err("a stop").phase()
+}

@@ -1090,3 +1090,51 @@ fn full_size_resolved_registry_can_be_sealed_without_replacing_topology() {
         .join()
         .unwrap();
 }
+
+fn seal_under(env: &mut TypeEnvironment, bound: u64) -> Result<(), EnvironmentError> {
+    env.seal_union_verified(
+        key(1),
+        key(40),
+        bindings(key(40)),
+        &common::bounds(),
+        &StorageBudget::new(StorageClass::Workspace, bound),
+    )
+}
+
+/// Under every storage bound below the exact fit, sealing is denied with the
+/// byte request of the reservation that failed and exposes no partial binding
+/// or join; the identical input then seals under the fit and under generous
+/// bounds.
+/// Trace: FR-115-AC-3
+#[trace("TC-915", "FR-115-AC-3")]
+#[test]
+fn a_denied_seal_reservation_exposes_nothing_and_retries_identically() {
+    let fits = |bound: u64| seal_under(&mut env([shape()]), bound).is_ok();
+    assert!(fits(1 << 20));
+    let fit = (0..1 << 20)
+        .find(|bound| fits(*bound))
+        .expect("a seal fits");
+    assert!(fit > 0, "sealing reserves storage");
+    for bound in 0..fit {
+        let mut env = env([shape()]);
+        let denied = seal_under(&mut env, bound).expect_err("a bound below the fit denies");
+        let EnvironmentError::Stopped(Stop::Physical(PhysicalStop::WorkspaceLimit {
+            bound: reported,
+            requested,
+            ..
+        })) = denied
+        else {
+            panic!("a workspace denial at bound {bound}: {denied:?}");
+        };
+        assert_eq!(reported, bound);
+        assert!(matches!(
+            requested,
+            filament_exact::Needed::Exact(bytes) | filament_exact::Needed::AtLeast(bytes)
+                if bytes > bound
+        ));
+        assert_unsealed(&env);
+        seal(&mut env, key(1), key(40), bindings(key(40)))
+            .expect("the identical input seals once the denial is removed");
+        assert_eq!(env.union_key(key(1)), Some(key(40)));
+    }
+}
