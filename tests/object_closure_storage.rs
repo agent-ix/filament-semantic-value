@@ -108,7 +108,7 @@ fn inner_map() -> Value {
     admitted_map(leaf_map_type(), vec![(int(10), int(2)), (int(9), int(3))])
 }
 
-#[trace("FR-106-AC-16", "FR-106-AC-17")]
+#[trace("FR-106-AC-16", "FR-106-AC-17", "FR-137-AC-8")]
 #[test]
 fn ordinary_scalar_nested_map_and_type_link_blocks_report_allocator_denial_in_bytes() {
     assert_native_blocks(&types(ValueType::Integer), &|| input(false, int(1)), false);
@@ -139,7 +139,7 @@ fn ordinary_scalar_nested_map_and_type_link_blocks_report_allocator_denial_in_by
     );
 }
 
-#[trace("FR-106-AC-16", "FR-106-AC-17")]
+#[trace("FR-106-AC-16", "FR-106-AC-17", "FR-137-AC-8")]
 #[test]
 fn native_refusal_copy_blocks_retain_the_actual_denied_request() {
     assert_native_blocks(&types(ValueType::Integer), &|| input(true, int(1)), true);

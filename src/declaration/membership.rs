@@ -179,7 +179,7 @@ impl<'a> Frontier<'_, 'a> {
         ))?;
         let path = self
             .arena
-            .append_child::<Cause>(parent, step, &self.scratch)
+            .append_child::<Cause>(parent, step, self.scratch)
             .map_err(|failure| {
                 Error::from(match failure {
                     PathAppendError::ForeignParent => {
@@ -874,7 +874,7 @@ impl TypeEnvironment {
         let mut frontier = Frontier {
             arena,
             pending: Vec::new(),
-            scratch: scratch,
+            scratch,
             occurrences,
         };
         let mut next = Some((expected, value, at.path));

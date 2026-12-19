@@ -647,7 +647,7 @@ fn compound_descriptor_keeps_original_identity_dimensions_and_root_powers() {
 /// A storage bound below the mint's need stops it with the workspace limit and
 /// no partial value; the first bound that admits is exact, and one byte under
 /// it stops again.
-#[trace("IR-1223")]
+#[trace("IR-1223", "FR-137-AC-3")]
 #[test]
 fn materialization_storage_bounds_stop_without_a_partial_decision() {
     let bounds = bounds();
@@ -677,7 +677,7 @@ fn materialization_storage_bounds_stop_without_a_partial_decision() {
     );
 }
 
-#[trace("IR-1223")]
+#[trace("IR-1223", "FR-137-AC-3")]
 #[test]
 fn a_cancelled_handle_stops_materialization_unchanged() {
     for cause in [CancelCause::Requested, CancelCause::Deadline] {
@@ -883,7 +883,7 @@ fn a_mismatched_unit_identity_arm_is_a_typed_materialization_failure() {
     }
 }
 
-#[trace("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[trace("FR-137-AC-4", "FR-137-AC-5")]
 #[test]
 fn native_enum_comparison_keeps_independent_payloads_and_the_kernel_stop() {
     use filament_exact::{ComparisonOperator, IllTyped, IllTypedCause};
@@ -933,7 +933,7 @@ fn native_enum_comparison_keeps_independent_payloads_and_the_kernel_stop() {
     );
 }
 
-#[trace("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-6")]
+#[trace("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
 #[test]
 fn runtime_indexes_keep_native_rows_and_report_the_caller_stop() {
     let mut original = affine_descriptor();
@@ -1000,7 +1000,7 @@ fn runtime_indexes_keep_native_rows_and_report_the_caller_stop() {
         .is_err());
 }
 
-#[trace("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[trace("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
 #[test]
 fn native_result_units_preserve_normalization() {
     use filament_semantic_value::quantity::{result_unit, QuantityUnit, UnitOperation};
@@ -1059,7 +1059,7 @@ fn native_result_units_preserve_normalization() {
     }
 }
 
-#[trace("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[trace("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
 #[test]
 fn native_quantity_arithmetic_keeps_original_unit_schedule_and_values() {
     use filament_semantic_value::quantity::{evaluate_quantity_unit, QuantityOperation};
@@ -1110,7 +1110,7 @@ fn native_quantity_arithmetic_keeps_original_unit_schedule_and_values() {
     }
 }
 
-#[trace("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[trace("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
 #[test]
 fn native_quantity_conversion_keeps_affine_stages_strict_refusals_and_owned_results() {
     use filament_exact::{QuantityCarrier, RoundingMode};
@@ -1254,7 +1254,7 @@ fn assert_checked_case(
     }
 }
 
-#[trace("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[trace("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5")]
 #[test]
 fn native_checked_equality_preserves_five_schedules_and_original_first_error() {
     use filament_exact::{FieldValue, FloatType, IeeeValue, IeeeWidth, Presence};
@@ -1398,7 +1398,7 @@ fn native_checked_equality_preserves_five_schedules_and_original_first_error() {
     );
 }
 
-#[trace("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+#[trace("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5")]
 #[test]
 fn native_checked_operands_keep_integer_rational_decimal_conversion_and_refusal_policy() {
     use filament_exact::RoundingMode;
@@ -1490,7 +1490,7 @@ fn native_checked_operands_keep_integer_rational_decimal_conversion_and_refusal_
     );
 }
 
-#[trace("FR-113-AC-18", "FR-137-AC-5", "FR-137-AC-6")]
+#[trace("FR-113-AC-18", "FR-137-AC-5")]
 #[test]
 fn native_runtime_type_query_preserves_union_joins_and_stops_with_the_kernel_stop() {
     use filament_exact::{CollectionKind, CollectionType, MapType};

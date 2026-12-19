@@ -167,7 +167,7 @@ fn a_zero_scale_div_divisor_is_division_by_zero_before_admission() {
     }
 }
 
-#[trace("FR-142-AC-42")]
+#[trace("FR-142-AC-42", "FR-137-AC-7")]
 #[test]
 fn a_scale_product_over_the_integer_bit_limit_stops_with_integer_bits() {
     let table = support::table_of(&graph());
@@ -192,7 +192,7 @@ fn a_scale_product_over_the_integer_bit_limit_stops_with_integer_bits() {
     ));
 }
 
-#[trace("FR-142-AC-42")]
+#[trace("FR-142-AC-42", "FR-137-AC-6")]
 #[test]
 fn an_edge_count_over_the_unit_edge_limit_stops_before_any_rational_event() {
     let table = support::table_of(&graph());
@@ -255,7 +255,7 @@ fn an_edge_whose_product_exceeds_the_integer_bit_limit_stops_at_that_edge() {
     assert_eq!(needed(40), 41, "40 bits stop the first edge");
 }
 
-#[trace("FR-142-AC-42")]
+#[trace("FR-142-AC-42", "FR-137-AC-4")]
 #[test]
 fn an_exact_fit_storage_budget_completes_and_one_byte_less_reports_the_bytes() {
     let table = support::table_of(&graph());
@@ -293,4 +293,60 @@ fn an_exact_fit_storage_budget_completes_and_one_byte_less_reports_the_bytes() {
         requested,
         Needed::Exact(bytes) | Needed::AtLeast(bytes) if bytes > bound
     ));
+}
+
+/// A handle cancelled before the call, or tripped by the caller's own
+/// callback mid-operation, stops every quantity operation with its cause.
+#[trace("FR-137-AC-5")]
+#[test]
+fn every_quantity_operation_stops_on_a_cancelled_handle() {
+    use filament_exact::{Bounds, Cancel, CancelCause, ComparisonOperator};
+    let table = support::table_of(&graph());
+    let start = quantity(&table, 3, 2, 12);
+    let other = quantity(&table, 1, 1, 11);
+    let target = table.get(UnitId::Declared(key(11))).unwrap();
+    for cause in [CancelCause::Requested, CancelCause::Deadline] {
+        let cancelled = || {
+            let cancel = Cancel::new();
+            cancel.cancel(cause);
+            Bounds::new(support::limits(), cancel)
+        };
+        let storage = support::storage();
+        let negate = quantity::evaluate_quantity(
+            QuantityOperation::Negate(table.resolve(&start).unwrap()),
+            &cancelled(),
+            &storage,
+        );
+        let add = quantity::evaluate_quantity(
+            QuantityOperation::Add(
+                table.resolve(&start).unwrap(),
+                table.resolve(&other).unwrap(),
+            ),
+            &cancelled(),
+            &storage,
+        );
+        let convert = quantity::convert_quantity(
+            table.resolve(&start).unwrap(),
+            target,
+            &QuantityTarget::Exact,
+            &cancelled(),
+            &storage,
+        );
+        let compare = quantity::compare_quantity(
+            ComparisonOperator::Less,
+            table.resolve(&start).unwrap(),
+            table.resolve(&other).unwrap(),
+            &cancelled(),
+            &storage,
+        );
+        for stop in [
+            stopped(negate),
+            stopped(add),
+            stopped(convert),
+            stopped(compare),
+        ] {
+            assert_eq!(stop, Stop::Cancelled { cause });
+        }
+        assert_eq!(storage.live(), 0);
+    }
 }

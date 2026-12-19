@@ -950,6 +950,31 @@ mod tests {
         }
     }
 
+    /// A handle the caller trips from inside its own object iterator stops
+    /// the closure at the next poll, with the cause unchanged and nothing live.
+    #[trace("FR-106-AC-17", "FR-137-AC-5")]
+    #[test]
+    fn a_handle_tripped_inside_the_caller_iterator_stops_the_closure() {
+        let types = types();
+        for cause in [CancelCause::Requested, CancelCause::Deadline] {
+            let bounds = bounds();
+            let budget = storage(1 << 30);
+            let owners = [reference(A, "first"), reference(A, "second")];
+            let cancel = bounds.cancel();
+            let objects = owners.iter().map(|owner| {
+                cancel.cancel(cause);
+                object(owner)
+            });
+            let stopped = ObjectClosure::new(&types, objects, &[], &bounds, &budget)
+                .expect_err("a handle tripped mid-operation stops the closure");
+            assert!(matches!(
+                stopped,
+                ObjectClosureError::Stopped(Stop::Cancelled { cause: actual }) if actual == cause
+            ));
+            assert_eq!(budget.live(), 0);
+        }
+    }
+
     /// Model object types `A` and `B`, each with one required `Int`
     /// attribute `x`.
     fn types() -> TypeEnvironment {

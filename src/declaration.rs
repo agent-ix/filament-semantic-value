@@ -849,7 +849,7 @@ impl PendingTypeEnvironment<'_> {
         }
         let scratch = &self.scratch;
         let unknown = || {
-            try_clone_field_ref(target, &scratch)
+            try_clone_field_ref(target, scratch)
                 .map(PendingFieldFailure::UnknownTarget)
                 .map_err(PendingFieldFailure::Stopped)
         };
@@ -887,7 +887,7 @@ impl PendingTypeEnvironment<'_> {
             }
             if selected.is_some() {
                 return Err(PendingFieldFailure::AmbiguousTarget(try_clone_field_ref(
-                    target, &scratch,
+                    target, scratch,
                 )?));
             }
             let Some(declaration) = self.environment.object_types.get(&slot.owner) else {
@@ -6356,7 +6356,7 @@ mod tests {
 
     /// Growth reports bytes, never an element count: three 32-byte elements
     /// over a bound of 95 bytes need exactly 96.
-    #[trace("FR-137-AC-4")]
+    #[trace("FR-137-AC-8")]
     #[test]
     fn growth_denial_reports_bytes_not_elements() {
         assert_eq!(native_growth::<[u64; 4]>(0, 0, 3), Ok(Some((3, 96))));
@@ -6376,6 +6376,12 @@ mod tests {
         let storage = self::storage(96);
         let scratch = Scratch::new(&bounds, &storage);
         assert_eq!(scratch.reserve(&mut values, 3), Ok(()));
+        assert_eq!(
+            storage.live(),
+            96,
+            "the operation holds its growth until the scratch drops"
+        );
+        drop(scratch);
         assert_eq!(storage.live(), 0);
     }
 

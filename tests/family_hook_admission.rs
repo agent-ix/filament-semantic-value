@@ -14,7 +14,6 @@ use filament_semantic_value::catalog::projection::{
 use filament_semantic_value::catalog::{
     CatalogCode, CatalogCoded, UndefinedCoded, UndefinedReason, UndefinedRecord,
 };
-use ix_trace_rs::trace;
 
 #[global_allocator]
 static ALLOCATOR: fsv_failing_allocator::FailingAllocator = fsv_failing_allocator::FailingAllocator;
@@ -143,7 +142,6 @@ fn grants(family: &MapFamily) -> (ProjectedFields, Vec<usize>) {
     (projected, asked)
 }
 
-#[trace("FR-139-AC-1")]
 #[test]
 fn permitting_admission_matches_the_ordinary_getter_for_empty_one_and_many() {
     for rows in inputs() {
@@ -166,7 +164,6 @@ fn permitting_admission_matches_the_ordinary_getter_for_empty_one_and_many() {
     assert_eq!(family.legacy.load(Ordering::Relaxed), 0);
 }
 
-#[trace("FR-139-AC-1")]
 #[test]
 fn a_path_family_matches_its_ordinary_record_through_native_formatter_admission() {
     for path in [vec![], vec!["雪"], vec!["雪", "ab", "cde"]] {
@@ -182,7 +179,6 @@ fn a_path_family_matches_its_ordinary_record_through_native_formatter_admission(
     }
 }
 
-#[trace("FR-139-AC-2")]
 #[test]
 fn denying_each_grant_returns_the_original_error_and_stops() {
     for rows in inputs() {
@@ -212,7 +208,6 @@ fn denying_each_grant_returns_the_original_error_and_stops() {
     }
 }
 
-#[trace("FR-139-AC-2")]
 #[test]
 fn a_denied_path_grant_returns_the_original_error() {
     let family = PathFamily {
@@ -241,7 +236,6 @@ fn a_denied_path_grant_returns_the_original_error() {
     }
 }
 
-#[trace("FR-139-AC-3")]
 #[test]
 fn byte_limits_deny_below_and_permit_at_the_measured_total() {
     let family = MapFamily::new(&[("a", "雪雪"), ("b", "native text"), ("c", "")]);
@@ -269,7 +263,6 @@ fn byte_limits_deny_below_and_permit_at_the_measured_total() {
     }
 }
 
-#[trace("FR-139-AC-3")]
 #[test]
 fn a_cancel_tripped_inside_the_grant_reports_its_cause_and_stops() {
     let family = MapFamily::new(&[("a", "1"), ("b", "2"), ("c", "3")]);
@@ -310,7 +303,6 @@ fn a_cancel_tripped_inside_the_grant_reports_its_cause_and_stops() {
     assert_eq!(grants_seen, 0, "an entry cancellation grants nothing");
 }
 
-#[trace("FR-139-AC-4")]
 #[test]
 fn storage_exact_fit_passes_and_one_byte_under_reports_the_workspace_limit() {
     let family = MapFamily::new(&[("a", "雪雪雪雪"), ("b", "native text")]);
@@ -335,7 +327,6 @@ fn storage_exact_fit_passes_and_one_byte_under_reports_the_workspace_limit() {
     assert!(exact.expect("a finite storage bound admits the family") > 0);
 }
 
-#[trace("FR-139-AC-4")]
 #[test]
 fn allocator_denial_reports_the_actual_block_in_bytes() {
     let family = MapFamily::new(&[("a", "雪雪雪雪"), ("b", "native text")]);
@@ -363,7 +354,6 @@ fn allocator_denial_reports_the_actual_block_in_bytes() {
     }
 }
 
-#[trace("FR-139-AC-4")]
 #[test]
 fn a_latched_error_blocks_later_actions() {
     // A family that ignores a stop keeps getting the first stop and no action.

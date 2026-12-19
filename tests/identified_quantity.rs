@@ -519,3 +519,63 @@ fn a_non_exact_conversion_into_an_unidentifiable_target_is_not_exact() {
         Err(HandoffRefusal::NotExact)
     );
 }
+
+fn metre_graph_table() -> UnitTable {
+    support::table_of(&energy_graph())
+}
+
+fn into_integer(bounds: &filament_exact::Bounds) -> Outcome<Conversion> {
+    let table = metre_graph_table();
+    let quantity = Quantity::new(rational(2), UnitId::Declared(key(METRE)));
+    filament_semantic_value::quantity::convert_quantity(
+        table.resolve(&quantity).unwrap(),
+        declared(&table, METRE),
+        &QuantityTarget::Integer {
+            domain: support::interval(int(-2), int(2)),
+            rounding: RoundingMode::Exact,
+        },
+        bounds,
+        &support::storage(),
+    )
+    .unwrap()
+}
+
+/// Exact `2 m` into `Int[-2, 2]` completes as the integer `2` with no loss; an
+/// occurrence limit of 0 stops with `ValueOccurrences` and returns nothing; a
+/// cancelled handle stops with the recorded cause.
+#[trace("TC-923", "FR-124-AC-7")]
+#[test]
+fn an_exact_integer_placement_completes_and_stops_on_a_limit_or_cancellation() {
+    let Outcome::Completed(conversion) = into_integer(&support::bounds()) else {
+        panic!("the conversion completes");
+    };
+    assert!(matches!(
+        conversion.value(),
+        ConvertedValue::Integer { value, .. } if value == &int(2)
+    ));
+    assert!(conversion.value().loss().is_none());
+
+    let mut limits = support::limits();
+    limits.value_occurrences = 0;
+    assert!(matches!(
+        into_integer(&support::bounds_with(limits)),
+        Outcome::Stopped(Stop::ValueLimit {
+            limit: filament_exact::LimitKind::ValueOccurrences,
+            ..
+        })
+    ));
+
+    for cause in [
+        filament_exact::CancelCause::Requested,
+        filament_exact::CancelCause::Deadline,
+    ] {
+        let cancel = filament_exact::Cancel::new();
+        cancel.cancel(cause);
+        let mut limits = support::limits();
+        limits.value_occurrences = u64::MAX;
+        assert!(matches!(
+            into_integer(&filament_exact::Bounds::new(limits, cancel)),
+            Outcome::Stopped(Stop::Cancelled { cause: seen }) if seen == cause
+        ));
+    }
+}
