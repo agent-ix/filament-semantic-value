@@ -20,8 +20,8 @@ use filament_canonical::Limits;
 use filament_exact::Undefined;
 use filament_exact::{
     evaluate_decimal, evaluate_integer_arithmetic, Decimal, DecimalLoss, DecimalOperation,
-    DecimalResult, DecimalType, Integer, IntegerArithmetic, IntegerInterval, LimitKind, Quantity,
-    RationalDomain, RoundingMode, UnitId,
+    DecimalResult, DecimalType, InexactTarget, Integer, IntegerArithmetic, IntegerInterval,
+    LimitKind, Quantity, RationalDomain, RoundingMode, UnitId,
 };
 use filament_exact::{
     evaluate_rational_arithmetic, Bounds, Needed, Rational, RationalArithmetic, SemanticStop, Stop,
@@ -1315,6 +1315,7 @@ fn place_rational(
 fn place_exact(
     exact: &Rational,
     placement: &DecimalType,
+    integer_domain: Option<&IntegerInterval>,
     inexact_conversion: bool,
     scratch: &Scratch<'_>,
 ) -> Result<DecimalResult, Stop> {
@@ -1340,9 +1341,18 @@ fn place_exact(
         Outcome::Completed(result) => Ok(result),
         Outcome::Stopped(Stop::Semantic(SemanticStop::Refused(
             filament_exact::Refusal::InexactDecimal { target },
-        ))) if inexact_conversion => Err(Stop::Semantic(SemanticStop::Refused(
-            filament_exact::Refusal::InexactConversion { target },
-        ))),
+        ))) => {
+            let target = match integer_domain {
+                Some(domain) => InexactTarget::integer(domain, bounds, storage)?,
+                None => target,
+            };
+            let refusal = if inexact_conversion {
+                filament_exact::Refusal::InexactConversion { target }
+            } else {
+                filament_exact::Refusal::InexactDecimal { target }
+            };
+            Err(Stop::Semantic(SemanticStop::Refused(refusal)))
+        }
         Outcome::Stopped(stop) => Err(stop),
     }
 }
@@ -1354,7 +1364,7 @@ fn place_decimal(
     inexact_conversion: bool,
     scratch: &Scratch<'_>,
 ) -> Result<DecimalResult, Stop> {
-    place_exact(exact, decimal, inexact_conversion, scratch)
+    place_exact(exact, decimal, None, inexact_conversion, scratch)
 }
 
 /// `exact` rounded to a scale-zero integer, then admitted into `domain`.
@@ -1387,7 +1397,7 @@ fn place_integer(
             )))
         }
     };
-    let placed = place_exact(exact, &placement, inexact_conversion, scratch)?;
+    let placed = place_exact(exact, &placement, Some(domain), inexact_conversion, scratch)?;
     let coefficient = placed.value().representation().coefficient();
     let zero = scratch.constant_integer(0)?;
     match evaluate_integer_arithmetic(
