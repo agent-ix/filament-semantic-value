@@ -22,7 +22,7 @@ fn refused(cause: IllTypedCause) -> Result<(), TypeCheckError> {
     Err(TypeCheckError::Refused(IllTyped { cause }))
 }
 
-#[trace("TC-929", "FR-132-AC-2", "FR-132-AC-4")]
+#[trace("TC-929", "FR-132-AC-2", "FR-132-AC-4", "FR-137-AC-8")]
 #[test]
 fn float_bearing_set_type_is_admitted_and_root_denials_retry() {
     let key = common::node(1);

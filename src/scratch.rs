@@ -403,4 +403,27 @@ mod tests {
         let live = (first.capacity() + second.capacity()) * core::mem::size_of::<u64>();
         assert_eq!(storage.live(), live as u64);
     }
+
+    /// A growth the allocator refuses reports `additional * size_of::<T>()`
+    /// A size no layout can hold is `Capacity`, never an allocator denial, and
+    /// reserves nothing.
+    #[trace("FR-108-AC-2", "FR-132-AC-3")]
+    #[test]
+    fn an_unrepresentable_growth_is_capacity_and_reserves_nothing() {
+        let (bounds, storage) = (
+            bounds(),
+            StorageBudget::new(StorageClass::Workspace, u64::MAX),
+        );
+        let scratch = Scratch::new(&bounds, &storage);
+        let mut values: Vec<u64> = Vec::new();
+        for additional in [usize::MAX, isize::MAX as usize] {
+            assert_eq!(
+                scratch.reserve(&mut values, additional),
+                Err(Stop::Physical(PhysicalStop::Capacity {
+                    requested: Needed::Unrepresentable
+                }))
+            );
+        }
+        assert_eq!(storage.live(), 0);
+    }
 }

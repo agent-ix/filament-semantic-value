@@ -1662,6 +1662,56 @@ mod tests {
         );
     }
 
+    /// Ordered roots keep their exact exponents in the returned id, and the
+    /// measured preimage holds each exponent's full canonical decimal text.
+    #[trace("TC-728", "FR-129-AC-1")]
+    #[test]
+    fn a_large_negative_exponent_is_carried_exactly_and_measured_in_full() {
+        let (first, second) = (id(1), id(2));
+        let one = Integer::from(1_i64);
+        let wide = Integer::from(-(1_i128 << 100));
+        let narrow = Integer::from(-1_i64);
+        let identified = compound_unit_id(
+            [(&first, &one), (&second, &wide)],
+            IDENTITY_LIMITS,
+            &bounds(),
+            &storage(),
+        );
+        assert_eq!(
+            identified,
+            Ok(Ok(UnitId::from_compound_terms(
+                vec![
+                    (first.clone(), Integer::from(1_i64)),
+                    (second.clone(), Integer::from(-(1_i128 << 100)))
+                ],
+                &bounds(),
+                &storage()
+            )
+            .unwrap()))
+        );
+        let fit = |exponent: &Integer| -> u64 {
+            (0..4096_u64)
+                .find(|limit| {
+                    matches!(
+                        compound_unit_id(
+                            [(&first, &one), (&second, exponent)],
+                            Limits::new(*limit),
+                            &bounds(),
+                            &storage()
+                        ),
+                        Ok(Ok(_))
+                    )
+                })
+                .expect("the preimage fits 4096 bytes")
+        };
+        let decimal = "-1267650600228229401496703205376";
+        assert_eq!(
+            fit(&wide) - fit(&narrow),
+            u64::try_from(decimal.len() - "-1".len()).unwrap(),
+            "the preimage carries the full decimal exponent"
+        );
+    }
+
     fn rational(numerator: i64) -> Rational {
         Rational::from_parts(
             &Integer::from(numerator),

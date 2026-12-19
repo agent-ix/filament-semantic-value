@@ -634,6 +634,29 @@ mod tests {
         assert!(large < middle * 5 / 2, "{middle} -> {large}");
     }
 
+    /// Distinct keys that share a package and path keep distinct positions, and
+    /// interning either again returns its first position.
+    #[trace("TC-933", "FR-140-AC-5")]
+    #[test]
+    fn distinct_keys_keep_distinct_positions_and_a_repeat_returns_the_first() {
+        let (first, second, other_package) =
+            (key("k", 1), key("k", 2), node_parts("other", "k", 1));
+        let mut table = NodeTable::new();
+        let positions = [
+            table.intern(&first),
+            table.intern(&second),
+            table.intern(&other_package),
+        ];
+        assert_ne!(positions[0], positions[1]);
+        assert_ne!(positions[0], positions[2]);
+        assert_ne!(positions[1], positions[2]);
+        assert_eq!(table.intern(&second), positions[1]);
+        assert_eq!(table.intern(&first), positions[0]);
+        let text = format!("{:?}", table.nodes());
+        assert!(text.contains("pkg:[\"k\",]:1") && text.contains("pkg:[\"k\",]:2"));
+        assert!(text.contains("other:[\"k\",]:1"));
+    }
+
     #[trace("TC-933", "FR-140-AC-6")]
     #[test]
     fn a_deep_key_interns_on_a_small_stack_one_entry_per_node() {

@@ -49,7 +49,7 @@ each distinct node is written once and referred to by position.
 | FR-140-AC-2 | Without `std`, the same value produces exactly `(NodeKey(pkg:["k",]:1), NodeKey(pkg:["k",]:1))`. | Test (TC-933) |
 | FR-140-AC-3 | A value formatted with `standalone` writes each key in full, and so does a value inside `scoped` that ignores the table, with no `#0` in its text. | Test (TC-933) |
 | FR-140-AC-4 | With `std`, for chains of nested keys of depth 250, 500 and 1,000, all listed through `NodeList`, each doubling of depth multiplies the text length by less than 2.5. | Test (TC-933) |
-| FR-140-AC-5 | Two distinct keys whose table entries share a hash bucket keep distinct positions and all their segments, and interning either again returns its first position. | Test (TC-933) |
+| FR-140-AC-5 | Two distinct keys that share a package or a path keep distinct positions and all their segments, and interning either again returns its first position. | Test (TC-933) |
 | FR-140-AC-6 | On a thread with a 512 KiB stack, a key nested 10,000 deep is interned, giving one table entry per distinct node. | Test (TC-933) |
 | FR-140-AC-7 | Under one table, a key held through `&`, `Box`, `Arc`, a `Vec`, an `Option`, a pair or a triple, `Seq`, `Maybe`, `ValueMap`, `NodeValueMap`, `NodeMap`, `NodeList` or a field of a `debug_with_struct!` type is written as the same position, inside that container's standard `Debug` layout. | Test (TC-933) |
 | FR-140-AC-8 | `Debug` of a `debug_with_struct!` type formatted on its own writes its struct name, its fields in declared order and every key in full. | Test (TC-933) |
@@ -57,4 +57,4 @@ each distinct node is written once and referred to by position.
 
 ## Dependencies
 
-- `filament-exact` supplies `NodeKey`, its path segments and its structural hash.
+- `filament-exact` supplies `NodeKey` and its path segments.
