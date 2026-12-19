@@ -10,7 +10,7 @@ use ix_trace_rs::implements;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use filament_exact::{Bounds, NumericMembershipOperand, Stop};
+use filament_exact::{Bounds, NumericMembershipOperand, Stop, StorageLease};
 
 /// A bound of a retained `BoundedQuantity` type link checked against the
 /// caller's admitted magnitude ceiling, in the stable measuring order.
@@ -37,6 +37,7 @@ pub enum DecimalMembershipOperand {
     Upper,
 }
 
+use crate::declaration::{native_growth, StorageFailure};
 use crate::scratch::Scratch;
 
 /// The phase that owns every result from supplied-value membership.
@@ -122,10 +123,17 @@ struct PathNode {
 /// Store it with the result until the consumer resolves any error locus. One
 /// node is stored per actually scheduled child; a denied scheduling event
 /// still resolves through its parent token and [`MembershipPart::Child`].
+///
+/// The arena owns the lease that covers its retained node capacity. Each
+/// growth reserves its bytes from the storage budget of the invocation that
+/// first grew the arena before the vector grows, and the lease is released
+/// when the arena is dropped, so the bytes stay counted while a diagnostic
+/// holds the arena after the admission returned.
 #[derive(Debug)]
 pub struct MembershipPathArena {
     id: usize,
     nodes: Vec<PathNode>,
+    lease: Option<StorageLease>,
     #[cfg(test)]
     growth_probe: Option<PathArenaGrowthProbe>,
 }
@@ -193,6 +201,7 @@ impl MembershipPathArena {
         Ok(Self {
             id,
             nodes: Vec::new(),
+            lease: None,
             #[cfg(test)]
             growth_probe: None,
         })
@@ -212,6 +221,7 @@ impl MembershipPathArena {
         Self {
             id: SCOPED_ARENA_ID,
             nodes: Vec::new(),
+            lease: None,
             #[cfg(test)]
             growth_probe: None,
         }
@@ -263,7 +273,7 @@ impl MembershipPathArena {
         let stopped = |stop| SuppliedAdmissionError::Stopped { stop, locus };
         #[cfg(test)]
         let previous_capacity = self.nodes.capacity();
-        scratch.reserve(&mut self.nodes, 1).map_err(stopped)?;
+        self.reserve_node(scratch).map_err(stopped)?;
         #[cfg(test)]
         if self.nodes.capacity() != previous_capacity {
             if let Some(probe) = &mut self.growth_probe {
@@ -283,6 +293,42 @@ impl MembershipPathArena {
         };
         self.nodes.push(PathNode { parent, step });
         Ok(token)
+    }
+
+    /// Reserve the bytes of one more node, then grow the vector. The arena's
+    /// own lease takes the grown capacity before the allocation; a denied
+    /// reservation or allocation leaves the nodes, their capacity and the
+    /// lease as they were.
+    #[implements("FR-109-AC-11")]
+    fn reserve_node(&mut self, scratch: &Scratch<'_>) -> Result<(), Stop> {
+        scratch.poll()?;
+        let Some((additional, bytes)) =
+            native_growth::<PathNode>(self.nodes.len(), self.nodes.capacity(), 1)?
+        else {
+            return Ok(());
+        };
+        let total = u64::try_from(bytes).map_err(|_| StorageFailure::Capacity)?;
+        let before = self.lease.as_ref().map(StorageLease::bytes);
+        match self.lease.as_mut() {
+            Some(lease) => lease.resize(total)?,
+            None => self.lease = Some(scratch.storage().reserve(total)?),
+        }
+        if self.nodes.try_reserve_exact(additional).is_err() {
+            match (before, self.lease.as_mut()) {
+                (Some(previous), Some(lease)) => {
+                    let _ = lease.resize(previous);
+                }
+                (None, _) => self.lease = None,
+                (Some(_), None) => {}
+            }
+            return Err(StorageFailure::Allocation(bytes).into());
+        }
+        Ok(())
+    }
+
+    /// Bytes this arena's own lease keeps reserved for its retained nodes.
+    pub fn retained_bytes(&self) -> u64 {
+        self.lease.as_ref().map_or(0, StorageLease::bytes)
     }
 
     /// Resolve a retained event locus without allocating or replaying work.
@@ -938,6 +984,67 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![PathStep::OptionPayload]
         );
+    }
+
+    /// The arena's retained node bytes are leased from the caller's storage
+    /// owner after the admitting scratch is gone, a denied growth keeps the
+    /// admitted prior capacity, and dropping the arena releases the lease.
+    #[ix_trace_rs::trace("FR-109-AC-11")]
+    #[test]
+    fn the_arena_leases_its_retained_nodes_until_it_drops() {
+        let node = u64::try_from(MembershipPathArena::path_node_size()).unwrap();
+        let bounds = bounds_with(&Cancel::new());
+        let storage = StorageBudget::new(StorageClass::Workspace, node);
+        let mut arena = MembershipPathArena::new().unwrap();
+        let root = arena.root(0);
+        let first = {
+            let scratch = Scratch::new(&bounds, &storage);
+            arena
+                .append_child::<InvalidMembershipCause>(root, PathStep::OptionPayload, &scratch)
+                .unwrap()
+        };
+        assert_eq!(arena.retained_bytes(), node);
+        assert_eq!(storage.live(), node);
+
+        let denied = {
+            let scratch = Scratch::new(&bounds, &storage);
+            arena
+                .append_child::<InvalidMembershipCause>(first, PathStep::OptionPayload, &scratch)
+                .unwrap_err()
+        };
+        assert!(matches!(
+            denied,
+            PathAppendError::Admission(SuppliedAdmissionError::Stopped {
+                stop: Stop::Physical(PhysicalStop::WorkspaceLimit { .. }),
+                ..
+            })
+        ));
+        assert_eq!(arena.retained_bytes(), node);
+        assert_eq!(storage.live(), node);
+        assert_eq!(
+            arena
+                .resolve(locus(first, MembershipPart::Value))
+                .unwrap()
+                .steps_from_leaf()
+                .collect::<Vec<_>>(),
+            vec![PathStep::OptionPayload]
+        );
+
+        let second = Scratch::new(&bounds, &storage);
+        let mut other = MembershipPathArena::new().unwrap();
+        let other_root = other.root(0);
+        assert!(other
+            .append_child::<InvalidMembershipCause>(other_root, PathStep::OptionPayload, &second)
+            .is_err());
+
+        drop(arena);
+        assert_eq!(storage.live(), 0);
+        assert!(other
+            .append_child::<InvalidMembershipCause>(other_root, PathStep::OptionPayload, &second)
+            .is_ok());
+        assert_eq!(storage.live(), node);
+        drop(other);
+        assert_eq!(storage.live(), 0);
     }
 
     /// Trace: FR-109-AC-4, FR-109-AC-5

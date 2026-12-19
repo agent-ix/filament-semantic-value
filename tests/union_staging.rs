@@ -401,11 +401,17 @@ fn supplied_admission_storage_and_cancellation_stops_keep_the_kernel_stop_and_lo
             &bounds,
             &storage,
         );
-        assert_eq!(storage.live(), 0, "every lease is released");
+        assert_eq!(
+            storage.live(),
+            arena.retained_bytes(),
+            "only the arena's own lease stays live"
+        );
         match result {
             Ok(()) => {
                 assert_eq!(budget.spent(), 6);
                 admitted = Some(bytes);
+                drop(arena);
+                assert_eq!(storage.live(), 0, "dropping the arena releases its lease");
                 break;
             }
             Err(SuppliedAdmissionError::Stopped {
@@ -417,6 +423,8 @@ fn supplied_admission_storage_and_cancellation_stops_keep_the_kernel_stop_and_lo
             }
             Err(other) => panic!("unexpected failure at {bytes} bytes: {other:?}"),
         }
+        drop(arena);
+        assert_eq!(storage.live(), 0, "dropping the arena releases its lease");
     }
     admitted.expect("a finite storage bound admits the value");
 
