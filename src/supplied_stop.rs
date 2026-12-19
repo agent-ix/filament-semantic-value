@@ -1019,7 +1019,7 @@ mod tests {
     /// cause in bytes: an allocator denial or a live-byte bound is `Storage`,
     /// a size that cannot be represented is `Capacity`, cancellation keeps
     /// its cause, and none is a type refusal or a limit.
-    #[trace("TC-925", "FR-126-AC-9")]
+    #[trace("TC-925", "FR-126-AC-9", "FR-109-AC-8")]
     #[test]
     fn storage_and_capacity_stops_map_to_their_own_typed_causes() {
         let run = run();
@@ -1065,6 +1065,10 @@ mod tests {
             assert_eq!(stop.cause, expected);
             assert!(stop.limit().is_none());
             assert_eq!(stop.context.consumed, 0);
+            assert!(
+                stop.context.locus.is_some(),
+                "the stop keeps the rooted locus of the failed event"
+            );
         }
     }
 

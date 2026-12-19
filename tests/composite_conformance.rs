@@ -2,6 +2,10 @@
 //! Composite and object conformance of values inside containers, record and
 //! tuple construction, equality operands and the cancellable lookups, through
 //! the public entries only.
+#![allow(
+    clippy::err_expect,
+    reason = "the admitted environments are not Debug, so expect_err does not apply"
+)]
 
 mod common;
 #[path = "common/environment.rs"]
@@ -659,4 +663,77 @@ fn stopped(outcome: Outcome<Value>) -> Stop {
         Outcome::Stopped(stop) => stop,
         other => panic!("the construction stops: {other:?}"),
     }
+}
+
+fn composite_with(key_n: u64, supers: &[u64]) -> CompositeDeclaration {
+    CompositeDeclaration::new(
+        key(key_n),
+        format!("C{key_n}"),
+        CompositeShape::Tuple(vec![ValueType::Boolean]),
+    )
+    .with_supertypes(supers.iter().map(|n| key(*n)).collect())
+}
+
+fn admit_composites(
+    composites: Vec<CompositeDeclaration>,
+    ancestor_steps: u64,
+) -> Result<TypeEnvironment, filament_semantic_value::declaration::EnvironmentError> {
+    TypeEnvironment::bounded(
+        composites,
+        [],
+        filament_semantic_value::declaration::TypeEnvironmentLimits { ancestor_steps },
+        &common::bounds(),
+        &common::storage(),
+    )
+}
+
+/// A missing composite supertype and a supertype cycle are refused with their
+/// typed causes; a chain longer than `ancestor_steps` stops at the typed limit
+/// and returns no environment.
+#[trace("TC-912", "FR-113-AC-2")]
+#[test]
+fn composite_supertypes_refuse_missing_and_cyclic_and_stop_at_the_ancestor_limit() {
+    use filament_semantic_value::declaration::{
+        DeclarationCause, EnvironmentError, EnvironmentFailure, EnvironmentLimitKind,
+    };
+    let cause = |error: EnvironmentError| match error {
+        EnvironmentError::Failure(EnvironmentFailure::Refused(invalid)) => invalid.cause,
+        other => panic!("a declaration refusal: {other:?}"),
+    };
+    assert_eq!(
+        cause(
+            admit_composites(vec![composite_with(1, &[9])], 100)
+                .err()
+                .expect("missing")
+        ),
+        DeclarationCause::UnknownDeclaration(key(9))
+    );
+    assert!(matches!(
+        cause(
+            admit_composites(vec![composite_with(1, &[2]), composite_with(2, &[1])], 100)
+                .err()
+                .expect("a cycle")
+        ),
+        DeclarationCause::CompositeGeneralizationCycle { .. }
+    ));
+
+    let chain = |length: u64| -> Vec<CompositeDeclaration> {
+        (1..=length)
+            .map(|n| {
+                let parent = [n + 1];
+                composite_with(n, if n < length { &parent[..] } else { &[] })
+            })
+            .collect()
+    };
+    assert!(
+        admit_composites(chain(4), 3).is_ok(),
+        "three edges fit three steps"
+    );
+    let Err(EnvironmentError::Failure(EnvironmentFailure::Limit(limit))) =
+        admit_composites(chain(5), 3)
+    else {
+        panic!("a four-edge chain exceeds three ancestor steps");
+    };
+    assert_eq!(limit.kind(), EnvironmentLimitKind::AncestorSteps);
+    assert_eq!(limit.configured_bound(), 3);
 }

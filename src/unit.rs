@@ -1517,7 +1517,7 @@ mod tests {
     use super::*;
     use crate::semantic_node::IDENTITY_LIMITS;
     use alloc::vec;
-    use filament_exact::{Cancel, StorageClass, ValueLimits};
+    use filament_exact::{Cancel, CancelCause, PhysicalStop, StorageClass, ValueLimits};
     use ix_trace_rs::trace;
 
     fn bounds() -> Bounds {
@@ -1709,6 +1709,80 @@ mod tests {
             fit(&wide) - fit(&narrow),
             u64::try_from(decimal.len() - "-1".len()).unwrap(),
             "the preimage carries the full decimal exponent"
+        );
+    }
+
+    /// The preimage with a large negative exponent fits exactly at its
+    /// complete canonical length `n`, and one byte under it refuses with
+    /// `InputBytes { bound: n - 1, required: n }` and no id.
+    #[trace("TC-728", "FR-129-AC-2")]
+    #[test]
+    fn one_byte_under_the_exact_fit_refuses_with_the_exact_requirement() {
+        let (first, second) = (id(1), id(2));
+        let (one, wide) = (Integer::from(1_i64), Integer::from(-(1_i128 << 100)));
+        let identify = |limit: u64| {
+            compound_unit_id(
+                [(&first, &one), (&second, &wide)],
+                Limits::new(limit),
+                &bounds(),
+                &storage(),
+            )
+        };
+        let exact = (0..4096_u64)
+            .find(|limit| matches!(identify(*limit), Ok(Ok(_))))
+            .expect("the preimage fits 4096 bytes");
+        assert!(exact > 0);
+        assert_eq!(
+            identify(exact - 1),
+            Ok(Err(IdentityRefusal::InputBytes {
+                bound: exact - 1,
+                required: exact,
+            }))
+        );
+    }
+
+    /// A storage bound too small for the exponent spelling or the term vector
+    /// stops with the kernel's storage stop, and a cancelled handle with its
+    /// cause; neither is an input refusal and no id is returned.
+    #[trace("TC-728", "FR-129-AC-3")]
+    #[test]
+    fn identity_construction_returns_the_kernel_stop_for_storage_and_cancellation() {
+        let (first, second) = (id(1), id(2));
+        let (one, wide) = (Integer::from(1_i64), Integer::from(-(1_i128 << 100)));
+        let terms = || [(&first, &one), (&second, &wide)];
+        let under = |bound: u64| {
+            compound_unit_id(
+                terms(),
+                IDENTITY_LIMITS,
+                &bounds(),
+                &StorageBudget::new(StorageClass::Workspace, bound),
+            )
+        };
+        let fit = (0..1 << 16)
+            .find(|bound| matches!(under(*bound), Ok(Ok(_))))
+            .expect("the identity fits 64 KiB");
+        assert!(fit > 0, "construction reserves storage");
+        for bound in 0..fit {
+            assert!(
+                matches!(
+                    under(bound),
+                    Err(Stop::Physical(PhysicalStop::WorkspaceLimit { bound: b, .. })) if b == bound
+                ),
+                "bound {bound} stops on the workspace limit"
+            );
+        }
+        let cancel = Cancel::new();
+        cancel.cancel(CancelCause::Requested);
+        assert_eq!(
+            compound_unit_id(
+                terms(),
+                IDENTITY_LIMITS,
+                &Bounds::new(*bounds().limits(), cancel),
+                &storage(),
+            ),
+            Err(Stop::Cancelled {
+                cause: CancelCause::Requested
+            })
         );
     }
 

@@ -285,7 +285,7 @@ fn admit_decimal(
 /// cumulative budget, admits both inclusive bounds, refuses a nonmember at the
 /// value, stops at N-1 on the denied event's locus without spending it, and
 /// reports cancellation at the owning locus with nothing admitted.
-#[trace("TC-908", "FR-109-AC-8")]
+#[trace("TC-908", "FR-109-AC-8", "FR-122-AC-2")]
 #[test]
 fn decimal_membership_spends_one_budget_and_keeps_its_phase_and_locus() {
     let bounds = common::bounds();
@@ -330,6 +330,26 @@ fn decimal_membership_spends_one_budget_and_keeps_its_phase_and_locus() {
     assert_eq!(tight.spent(), needed - 1, "the denied event is not spent");
     assert_eq!(arena.resolve(locus).expect("rooted").argument(), 2);
     let _ = at;
+
+    // Across arguments: a second argument continues the same cumulative budget.
+    let mut shared = SuppliedMembershipBudget::new(2 * needed - 1);
+    assert_eq!(
+        admit_decimal(&decimal_value(1), &mut shared, &bounds).0,
+        Ok(())
+    );
+    assert_eq!(shared.spent(), needed);
+    let (second, ..) = admit_decimal(&decimal_value(2), &mut shared, &bounds);
+    assert!(matches!(
+        second,
+        Err(BoundedSuppliedAdmissionError::Admission(
+            SuppliedAdmissionError::Limit { spent, .. }
+        )) if spent == 2 * needed - 1
+    ));
+    assert_eq!(
+        shared.spent(),
+        2 * needed - 1,
+        "the denied event is not spent"
+    );
 
     for cause in [CancelCause::Requested, CancelCause::Deadline] {
         let cancel = Cancel::new();
