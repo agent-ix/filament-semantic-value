@@ -5,10 +5,11 @@ mod common;
 mod support;
 
 use filament_exact::{
-    ComparisonOperator, IllTypedCause, Integer, NodeKey, Outcome, Quantity, Rational, UnitId,
+    ComparisonOperator, IllTypedCause, Integer, LimitKind, Needed, NodeKey, Outcome, Quantity,
+    Rational, Stop, UnitId,
 };
 use filament_semantic_value::quantity::{
-    Conversion, QuantityOperation, QuantityTarget, QuantityUnit, UnitOperation, UnitScope,
+    self, Conversion, QuantityOperation, QuantityTarget, QuantityUnit, UnitOperation, UnitScope,
     UnitTable,
 };
 use filament_semantic_value::unit::{
@@ -734,4 +735,137 @@ fn dimension_equivalence_derived_representative_must_agree_with_its_base_members
         assert_eq!(refusal.dimension, key(d), "order {d}{f}{r}");
         assert_eq!(refusal.cause, Cause::IncompatibleClass);
     }
+}
+
+fn edge_conversion(
+    table: &UnitTable,
+    source: &Quantity,
+    target: u64,
+    edge_limit: u64,
+) -> Outcome<Conversion> {
+    let mut limits = support::limits();
+    limits.unit_edges = edge_limit;
+    quantity::convert_quantity(
+        table.resolve(source).unwrap(),
+        declared(table, target),
+        &QuantityTarget::Exact,
+        &support::bounds_with(limits),
+        &support::storage(),
+    )
+    .unwrap()
+}
+
+/// The fewest unit edges under which the conversion completes; the stop one
+/// below it names the exact count the traversal needed.
+fn edges_traversed(table: &UnitTable, source: &Quantity, target: u64) -> u64 {
+    let least = (0..16)
+        .find(|limit| {
+            matches!(
+                edge_conversion(table, source, target, *limit),
+                Outcome::Completed(_)
+            )
+        })
+        .expect("the conversion completes within sixteen edges");
+    if least > 0 {
+        let Outcome::Stopped(Stop::ValueLimit {
+            limit: LimitKind::UnitEdges,
+            bound,
+            needed,
+        }) = edge_conversion(table, source, target, least - 1)
+        else {
+            panic!("one edge fewer stops on the unit-edge bound");
+        };
+        assert_eq!((bound, needed), (least - 1, Needed::Exact(least)));
+    }
+    least
+}
+
+/// A root-to-representative conversion traverses one identification edge, two
+/// nonrepresentative roots traverse two, and an ordinary-edge chain adds its
+/// own edges to the identification edge, even when the factor is one.
+#[trace("TC-931", "FR-134-AC-3")]
+#[test]
+fn identification_edges_are_counted_with_the_ordinary_edges() {
+    let table = support::table_of(&projected());
+    assert_eq!(edges_traversed(&table, &q(&table, 1, 1, 21), 11), 1);
+    assert_eq!(edges_traversed(&table, &q(&table, 1, 1, 11), 21), 1);
+    assert_eq!(edges_traversed(&table, &q(&table, 1, 1, 21), 31), 2);
+    assert_eq!(edges_traversed(&table, &q(&table, 1, 1, 22), 12), 3);
+
+    let unit_factor = graph()
+        .project(&[(key(1), key(1), rat(1, 1)), (key(2), key(1), rat(1, 1))])
+        .unwrap();
+    let same = support::table_of(&unit_factor);
+    assert_eq!(
+        edges_traversed(&same, &q(&same, 1, 1, 21), 11),
+        1,
+        "a factor of one still traverses the identification edge"
+    );
+    assert!(matches!(
+        edge_conversion(&same, &q(&same, 1, 1, 21), 11, 0),
+        Outcome::Stopped(Stop::ValueLimit {
+            limit: LimitKind::UnitEdges,
+            ..
+        })
+    ));
+}
+
+/// Tight unit-edge, integer-bit and occurrence limits and a cancelled handle
+/// stop with the kernel `Stop`; an ordinary conversion under an empty overlay
+/// keeps its value.
+#[trace("TC-931", "FR-134-AC-6")]
+#[test]
+fn tight_limits_and_cancellation_stop_an_equivalence_conversion() {
+    let table = support::table_of(&projected());
+    let start = q(&table, 3, 1, 22);
+    let with = |limits: filament_exact::ValueLimits| {
+        quantity::convert_quantity(
+            table.resolve(&start).unwrap(),
+            declared(&table, 12),
+            &QuantityTarget::Exact,
+            &support::bounds_with(limits),
+            &support::storage(),
+        )
+        .unwrap()
+    };
+    let stop_kind = |outcome: Outcome<Conversion>| match outcome {
+        Outcome::Stopped(Stop::ValueLimit { limit, .. }) => limit,
+        other => panic!("a tight limit stops the conversion: {other:?}"),
+    };
+    let mut edges = support::limits();
+    edges.unit_edges = 0;
+    assert_eq!(stop_kind(with(edges)), LimitKind::UnitEdges);
+    let mut bits = support::limits();
+    bits.integer_bits = 1;
+    assert_eq!(stop_kind(with(bits)), LimitKind::IntegerBits);
+    let mut occurrences = support::limits();
+    occurrences.value_occurrences = 0;
+    assert_eq!(stop_kind(with(occurrences)), LimitKind::ValueOccurrences);
+
+    let cancel = filament_exact::Cancel::new();
+    cancel.cancel(filament_exact::CancelCause::Requested);
+    let cancelled = quantity::convert_quantity(
+        table.resolve(&start).unwrap(),
+        declared(&table, 12),
+        &QuantityTarget::Exact,
+        &filament_exact::Bounds::new(support::limits(), cancel),
+        &support::storage(),
+    )
+    .unwrap();
+    assert!(matches!(
+        cancelled,
+        Outcome::Stopped(Stop::Cancelled {
+            cause: filament_exact::CancelCause::Requested
+        })
+    ));
+
+    let plain = support::table_of(&graph());
+    assert_eq!(
+        exact(convert(&plain, &q(&plain, 1, 1, 12), 11))
+            .handoff()
+            .unwrap()
+            .0
+            .magnitude(),
+        &rat(1, 1000)
+    );
 }
