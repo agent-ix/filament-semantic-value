@@ -2629,28 +2629,30 @@ impl TypeEnvironment {
     /// Compare resolved types using the explicit sealed union handle/key join.
     /// Option, collection and map nesting is iterative; Record/Tuple identity
     /// is unchanged.
-    #[implements("FR-106-AC-17")]
-    pub fn same_type(&self, left: &ValueType, right: &ValueType) -> bool {
-        match self.same_type_with_work(left, right, &mut || Ok::<_, core::convert::Infallible>(()))
-        {
-            Ok(equal) => equal,
-            Err(never) => match never {},
-        }
-    }
-
-    #[implements("FR-106-AC-17")]
-    fn same_type_with_work<E>(
+    ///
+    /// The walk allocates nothing, so it takes the invocation's [`Bounds`] and
+    /// no storage budget; `Bounds` carries the cancellation handle, which is
+    /// polled before every link and every ordered-index probe. A cancelled
+    /// handle returns its own [`Stop`], never `false`.
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
+    pub fn same_type(
         &self,
         left: &ValueType,
         right: &ValueType,
-        before: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<bool, E> {
+        bounds: &Bounds,
+    ) -> Result<bool, Stop> {
         self.same_type_with_comparison(
             left,
             right,
-            before,
-            &mut |a, b| Ok(a.cmp(b)),
-            &mut |a, b| Ok(a == b),
+            &mut || bounds.poll(),
+            &mut |a, b| {
+                bounds.poll()?;
+                Ok(a.cmp(b))
+            },
+            &mut |a, b| {
+                bounds.poll()?;
+                Ok(a == b)
+            },
         )
     }
 
@@ -2934,42 +2936,28 @@ impl TypeEnvironment {
     }
 
     /// Resolve a member only after sealing, by internal handle or final key.
-    /// Returns declaration position and the same retained descriptor and binding.
+    /// Returns declaration position and the same retained descriptor and
+    /// binding. The lookup allocates nothing, so it takes the invocation's
+    /// [`Bounds`] and polls its cancellation handle before every probe.
+    #[implements("FR-106-AC-16", "FR-106-AC-17", "FR-137-AC-5")]
     pub fn union_member(
         &self,
-        declaration: NodeKey,
-        variant: VariantId,
-    ) -> Option<(usize, &UnionMemberDeclaration)> {
-        self.union_member_ref(&declaration, &variant)
-    }
-
-    #[implements("FR-106-AC-16", "FR-106-AC-17")]
-    fn union_member_ref(
-        &self,
         declaration: &NodeKey,
         variant: &VariantId,
-    ) -> Option<(usize, &UnionMemberDeclaration)> {
-        match self.union_member_ref_with_work(declaration, variant, &mut || {
-            Ok::<_, core::convert::Infallible>(())
-        }) {
-            Ok(member) => member,
-            Err(never) => match never {},
-        }
-    }
-
-    #[implements("FR-106-AC-17")]
-    fn union_member_ref_with_work<E>(
-        &self,
-        declaration: &NodeKey,
-        variant: &VariantId,
-        before: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<(usize, &UnionMemberDeclaration)>, E> {
+        bounds: &Bounds,
+    ) -> Result<Option<(usize, &UnionMemberDeclaration)>, Stop> {
         self.union_member_ref_with_comparison(
             declaration,
             variant,
-            before,
-            &mut |left, right| Ok(left.cmp(right)),
-            &mut |left, right| Ok(left.cmp(right)),
+            &mut || bounds.poll(),
+            &mut |left, right| {
+                bounds.poll()?;
+                Ok(left.cmp(right))
+            },
+            &mut |left, right| {
+                bounds.poll()?;
+                Ok(left.cmp(right))
+            },
         )
     }
 
@@ -4537,7 +4525,7 @@ impl TypeEnvironment {
         storage: &filament_exact::StorageBudget,
     ) -> Result<Value, ConstructionError> {
         let scratch = Scratch::new(bounds, storage);
-        let member = self.union_positions(declaration, variant, payload.len())?;
+        let member = self.union_positions(&declaration, &variant, payload.len(), bounds)?;
         for (position, (value_type, value)) in member.positions.iter().zip(&payload).enumerate() {
             if !self.admits_checked(value_type, value, &scratch)? {
                 return refused(
@@ -4566,7 +4554,11 @@ impl TypeEnvironment {
         storage: &filament_exact::StorageBudget,
     ) -> Result<Outcome<Value>, ConstructionRefusal> {
         let scratch = Scratch::new(bounds, storage);
-        let member = self.union_positions(declaration, variant, payload.len())?;
+        let member = match self.union_positions(&declaration, &variant, payload.len(), bounds) {
+            Ok(member) => member,
+            Err(ConstructionError::Refused(refusal)) => return Err(refusal),
+            Err(ConstructionError::Stopped(stop)) => return Ok(Outcome::Stopped(stop)),
+        };
         let Some(binding) = member.member() else {
             return refuse(Component::Value, ConstructionCause::TypeMismatch);
         };
@@ -4585,15 +4577,16 @@ impl TypeEnvironment {
 
     fn union_positions(
         &self,
-        declaration: NodeKey,
-        variant: VariantId,
+        declaration: &NodeKey,
+        variant: &VariantId,
         supplied: usize,
-    ) -> Result<&UnionMemberDeclaration, ConstructionRefusal> {
-        let Some((_, member)) = self.union_member(declaration, variant) else {
-            return refuse(Component::Value, ConstructionCause::TypeMismatch);
+        bounds: &filament_exact::Bounds,
+    ) -> Result<&UnionMemberDeclaration, ConstructionError> {
+        let Some((_, member)) = self.union_member(declaration, variant, bounds)? else {
+            return refused(Component::Value, ConstructionCause::TypeMismatch);
         };
         if member.positions.len() != supplied {
-            return refuse(
+            return refused(
                 Component::Value,
                 ConstructionCause::WrongArity {
                     declared: member.positions.len(),
@@ -5497,7 +5490,7 @@ impl TypeEnvironment {
             (ValueType::Reference(l), ValueType::Reference(r)) if reference_conforms => {
                 EqualitySchedule::Plan
             }
-            (l, r) if self.same_type(l, r) => EqualitySchedule::Plan,
+            (l, r) if self.same_type(l, r, bounds)? => EqualitySchedule::Plan,
             _ => return ill_typed(IllTypedCause::TypeMismatch),
         };
         // Retain only the compared enum declaration's own

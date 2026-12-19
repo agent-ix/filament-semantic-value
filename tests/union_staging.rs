@@ -173,7 +173,8 @@ fn resolved_topology_is_visible_and_unsealed_union_grants_nothing() {
     assert_eq!(env.union_key(key(1)), None);
     assert_eq!(runtime(&env, &ValueType::Composite(key(1))), None);
     assert!(env
-        .union_member(key(1), variant(key(40), "Empty"))
+        .union_member(&key(1), &variant(key(40), "Empty"), &common::bounds())
+        .unwrap()
         .is_none());
     assert_eq!(
         equality_cause(
@@ -266,7 +267,10 @@ fn sealed_union_carrier_is_admitted_by_handle_and_final_key() {
             .key(),
         key(1)
     );
-    let (position, rect) = env.union_member(key(40), variant(key(40), "Rect")).unwrap();
+    let (position, rect) = env
+        .union_member(&key(40), &variant(key(40), "Rect"), &common::bounds())
+        .unwrap()
+        .unwrap();
     assert_eq!(position, 1);
     assert_eq!(rect.member().unwrap().declaration(), &key(40));
     assert_eq!(rect.member().unwrap().variant(), &variant(key(40), "Rect"));
@@ -552,7 +556,8 @@ fn invalid_seals_leave_every_descriptor_and_join_unchanged() {
     assert_eq!(env.union_key(key(1)), Some(key(40)));
     assert_eq!(env.union_handle(key(41)), None);
     assert!(env
-        .union_member(key(41), variant(key(41), "Rect"))
+        .union_member(&key(41), &variant(key(41), "Rect"), &common::bounds())
+        .unwrap()
         .is_none());
 }
 
@@ -1060,7 +1065,8 @@ fn full_size_resolved_registry_can_be_sealed_without_replacing_topology() {
             };
             seal(&mut env, key(1), key(40), bindings()).unwrap();
             assert_eq!(
-                env.union_member(key(40), variant(key(40), "Deep"))
+                env.union_member(&key(40), &variant(key(40), "Deep"), &common::bounds())
+                    .unwrap()
                     .unwrap()
                     .0,
                 4_999

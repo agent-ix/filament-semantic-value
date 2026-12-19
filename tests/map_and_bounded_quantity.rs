@@ -1643,25 +1643,50 @@ fn runtime_type_and_same_type_descend_map_links() {
         Some(bounded(unit_u(), Some(0), Some(1)))
     );
 
+    fn same_type(env: &TypeEnvironment, left: &ValueType, right: &ValueType) -> bool {
+        env.same_type(left, right, &common::bounds())
+            .expect("generous bounds")
+    }
+
     // `same_type` joins handles under a map and compares bound and value type.
-    assert!(sealed.same_type(
+    assert!(same_type(
+        &sealed,
         &map_of(handle(), bound(0, 4)),
         &map_of(final_key(), bound(0, 4))
     ));
-    assert!(sealed.same_type(&map_of(handle(), None), &map_of(final_key(), None)));
-    assert!(!sealed.same_type(
+    assert!(same_type(
+        &sealed,
+        &map_of(handle(), None),
+        &map_of(final_key(), None)
+    ));
+    assert!(!same_type(
+        &sealed,
         &map_of(handle(), bound(0, 4)),
         &map_of(final_key(), bound(0, 5))
     ));
-    assert!(!sealed.same_type(
+    assert!(!same_type(
+        &sealed,
         &map_of(handle(), bound(0, u64::MAX)),
         &map_of(final_key(), None)
     ));
-    assert!(!sealed.same_type(&map_of(handle(), None), &map_of(ValueType::Boolean, None)));
+    assert!(!same_type(
+        &sealed,
+        &map_of(handle(), None),
+        &map_of(ValueType::Boolean, None)
+    ));
     let map_with_key = |key| common::map(MapType::new(key, ValueType::Integer, None).unwrap());
-    assert!(sealed.same_type(&map_with_key(handle()), &map_with_key(final_key())));
-    assert!(!sealed.same_type(&map_of(handle(), None), &sequence_of(handle())));
-    assert!(!sealed.same_type(
+    assert!(same_type(
+        &sealed,
+        &map_with_key(handle()),
+        &map_with_key(final_key())
+    ));
+    assert!(!same_type(
+        &sealed,
+        &map_of(handle(), None),
+        &sequence_of(handle())
+    ));
+    assert!(!same_type(
+        &sealed,
         &map_of(ValueType::Boolean, None),
         &common::option(ValueType::Boolean)
     ));
@@ -1669,17 +1694,39 @@ fn runtime_type_and_same_type_descend_map_links() {
     // A bounded quantity is a leaf compared by unit and both bounds.
     let option_bounded = |min, max| common::option(bounded(unit_u(), min, max));
     let base = option_bounded(Some(0), Some(10));
-    assert!(sealed.same_type(&base, &option_bounded(Some(0), Some(10))));
-    assert!(!sealed.same_type(&base, &common::option(ValueType::Quantity(unit_u()))));
-    assert!(!sealed.same_type(&base, &option_bounded(Some(0), Some(20))));
-    assert!(!sealed.same_type(&base, &option_bounded(Some(1), Some(10))));
-    assert!(!sealed.same_type(&base, &option_bounded(None, Some(10))));
-    assert!(!sealed.same_type(&base, &common::option(bounded(unit_v(), Some(0), Some(10)))));
-    assert!(sealed.same_type(
+    assert!(same_type(
+        &sealed,
+        &base,
+        &option_bounded(Some(0), Some(10))
+    ));
+    assert!(!same_type(
+        &sealed,
+        &base,
+        &common::option(ValueType::Quantity(unit_u()))
+    ));
+    assert!(!same_type(
+        &sealed,
+        &base,
+        &option_bounded(Some(0), Some(20))
+    ));
+    assert!(!same_type(
+        &sealed,
+        &base,
+        &option_bounded(Some(1), Some(10))
+    ));
+    assert!(!same_type(&sealed, &base, &option_bounded(None, Some(10))));
+    assert!(!same_type(
+        &sealed,
+        &base,
+        &common::option(bounded(unit_v(), Some(0), Some(10)))
+    ));
+    assert!(same_type(
+        &sealed,
         &bounded(unit_u(), None, None),
         &bounded(unit_u(), None, None)
     ));
-    assert!(!sealed.same_type(
+    assert!(!same_type(
+        &sealed,
         &bounded(unit_u(), None, None),
         &ValueType::Quantity(unit_u())
     ));
