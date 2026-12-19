@@ -1269,19 +1269,6 @@ impl<E: From<Stop>> TypeWalkStorage<E> for FallibleTypeStorage<'_, '_> {
     }
 }
 
-struct EqualityTypeStorage;
-
-impl TypeWalkStorage<core::convert::Infallible> for EqualityTypeStorage {
-    fn reserve<T>(
-        &self,
-        values: &mut Vec<T>,
-        additional: usize,
-    ) -> Result<(), core::convert::Infallible> {
-        values.reserve_exact(additional);
-        Ok(())
-    }
-}
-
 /// Why type-environment admission produced no environment (FSL FR-082,
 /// FR-108): a refusal of the declarations or a reached structural ceiling.
 /// Cancellation, value limits and storage are a [`Stop`], see
@@ -5325,7 +5312,9 @@ impl TypeEnvironment {
             operator,
             left,
             right,
-            &|shape: &EnumShape| enum_members.filtered(shape.variants().cloned()),
+            &|shape: &EnumShape, bounds: &Bounds, storage: &StorageBudget| {
+                enum_members.filtered(shape.variants().cloned(), bounds, storage)
+            },
             bounds,
             storage,
         )
@@ -5342,7 +5331,7 @@ impl TypeEnvironment {
         operator: EqualityOperator,
         left: EqualityOperand,
         right: EqualityOperand,
-        enum_members: &dyn Fn(&EnumShape) -> EnumMemberIndex,
+        enum_members: &dyn Fn(&EnumShape, &Bounds, &StorageBudget) -> Result<EnumMemberIndex, Stop>,
         bounds: &Bounds,
         storage: &StorageBudget,
     ) -> Result<CheckedEquality, EqualityCheckError> {
@@ -5352,14 +5341,11 @@ impl TypeEnvironment {
         };
         for operand in [&left, &right] {
             for value_type in core::iter::once(&operand.source).chain(operand.target.iter()) {
-                let refusal = match self.walk_type_refusal(
+                let refusal = self.walk_type_refusal(
                     value_type,
-                    &mut |_| Ok::<(), core::convert::Infallible>(()),
-                    &EqualityTypeStorage,
-                ) {
-                    Ok(refusal) => refusal,
-                    Err(impossible) => match impossible {},
-                };
+                    &mut |_| scratch.poll(),
+                    &FallibleTypeStorage(&scratch),
+                )?;
                 if let Some(refusal) = refusal {
                     return ill_typed(refusal.cause());
                 }
@@ -5475,8 +5461,10 @@ impl TypeEnvironment {
         // the whole package's `enum_members` index. Computed before `left`
         // moves into the struct literal below, since `left_type` borrows it.
         let enum_members = match (schedule, left_type) {
-            (EqualitySchedule::Enum, ValueType::Enum(shape)) => enum_members(shape),
-            _ => EnumMemberIndex::default(),
+            (EqualitySchedule::Enum, ValueType::Enum(shape)) => {
+                enum_members(shape, bounds, storage)?
+            }
+            _ => EnumMemberIndex::empty(&scratch)?,
         };
         Ok(CheckedEquality {
             operator,

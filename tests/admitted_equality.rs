@@ -431,7 +431,8 @@ fn enum_materialization_preserves_utf8_cases_original_ids_positions_and_filter()
     for original in &expected {
         let retained = decision
             .resolved_enum_members()
-            .resolve(original.variant.clone())
+            .resolve(&original.variant, &bounds(), &storage())
+            .unwrap()
             .unwrap();
         assert_eq!(retained.declaration(), original.declaration);
         assert_eq!(retained.member(), original.member);
@@ -441,7 +442,11 @@ fn enum_materialization_preserves_utf8_cases_original_ids_positions_and_filter()
         assert_eq!(retained.declaration_members(), UTF8_CASES);
     }
     let foreign = environment::variant(common::node(999), "foreign");
-    assert!(decision.resolved_enum_members().resolve(foreign).is_none());
+    assert!(decision
+        .resolved_enum_members()
+        .resolve(&foreign, &bounds(), &storage())
+        .unwrap()
+        .is_none());
     let equality = CheckedEquality::from_admitted_decision(&decision);
     let variants = utf8_enum_variants();
     let first = environment::enum_value(variants[0].clone(), 0);
@@ -497,7 +502,8 @@ fn enum_materialization_refuses_ambiguous_same_key_declarations() {
     assert_eq!(
         decision
             .resolved_enum_members()
-            .resolve(variant)
+            .resolve(&variant, &bounds(), &storage())
+            .unwrap()
             .unwrap()
             .declaration_members(),
         ["A", "B"]
@@ -822,7 +828,8 @@ fn enum_case_copy_respects_the_callers_text_limit_without_normalizing() {
     assert_eq!(
         decision
             .resolved_enum_members()
-            .resolve(decision.enum_members()[0].variant.clone())
+            .resolve(&decision.enum_members()[0].variant, &bounds(), &storage())
+            .unwrap()
             .unwrap()
             .case(),
         case
@@ -950,11 +957,8 @@ fn runtime_indexes_keep_native_rows_and_report_the_caller_stop() {
     let decision = minted(original);
     let index = decision.resolved_enum_members();
     let (bounds, storage) = (bounds(), storage());
-    let expected = index.resolve(variant.clone()).unwrap();
-    let actual = index
-        .resolve_bounded(&variant, &bounds, &storage)
-        .unwrap()
-        .unwrap();
+    let expected = index.resolve(&variant, &bounds, &storage).unwrap().unwrap();
+    let actual = index.resolve(&variant, &bounds, &storage).unwrap().unwrap();
     assert!(
         std::ptr::eq(expected, actual),
         "the lookup lends the native row"
@@ -962,7 +966,7 @@ fn runtime_indexes_keep_native_rows_and_report_the_caller_stop() {
     for cause in [CancelCause::Requested, CancelCause::Deadline] {
         assert_eq!(
             index
-                .resolve_bounded(&variant, &cancelled(cause), &storage)
+                .resolve(&variant, &cancelled(cause), &storage)
                 .unwrap_err(),
             Stop::Cancelled { cause }
         );

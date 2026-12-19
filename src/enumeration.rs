@@ -241,6 +241,20 @@ impl EnumValue {
         })
     }
 
+    /// A copy whose every owned part is reserved from the scratch.
+    #[implements("FR-137-AC-4")]
+    pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        Ok(Self {
+            variant: scratch.variant(&self.variant)?,
+            declaration: scratch.node(&self.declaration)?,
+            member: scratch.node(&self.member)?,
+            ordered: self.ordered,
+            members: Arc::clone(&self.members),
+            position: self.position,
+            case: scratch.text(&self.case)?,
+        })
+    }
+
     /// Declaration node key.
     pub fn declaration(&self) -> NodeKey {
         self.declaration.clone()
@@ -361,7 +375,7 @@ impl EnumMemberIndex {
     /// # Errors
     /// Returns the kernel stop of a cancelled operation.
     #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub fn resolve_bounded(
+    pub fn resolve(
         &self,
         variant: &VariantId,
         bounds: &Bounds,
@@ -471,22 +485,6 @@ impl EnumMemberIndex {
         )
     }
 
-    /// Record `member` under `variant` through the controlled path (tests only).
-    #[cfg(test)]
-    pub(crate) fn insert(
-        &mut self,
-        variant: VariantId,
-        member: EnumValue,
-        scratch: &Scratch<'_>,
-    ) -> Result<(), Stop> {
-        self.record_candidate(
-            (variant, member),
-            scratch,
-            &mut |left, right| scratch.compare(left, &right.0),
-            Ok,
-        )
-    }
-
     #[implements("FR-136-AC-5", "FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
     fn record_candidate<C>(
         &mut self,
@@ -511,23 +509,7 @@ impl EnumMemberIndex {
             &mut || scratch.poll(),
             &mut |key, value| {
                 let key = scratch.variant(key)?;
-                let variant = key.clone();
-                let declaration = scratch.node(&value.declaration)?;
-                let member = scratch.node(&value.member)?;
-                let members = Arc::clone(&value.members);
-                let case = scratch.text(&value.case)?;
-                Ok((
-                    key,
-                    EnumValue {
-                        variant,
-                        declaration,
-                        member,
-                        ordered: value.ordered,
-                        members,
-                        position: value.position,
-                        case,
-                    },
-                ))
+                Ok((key, value.copy(scratch)?))
             },
             |entries, additional| scratch.reserve(entries, additional),
         )?;
@@ -551,15 +533,30 @@ impl EnumMemberIndex {
     /// identical members (same declaration, same case) share one
     /// `VariantId`, so recording either is equivalent; with keys taken as
     /// given, the index is keyed by whatever key the caller admitted.
+    /// # Errors
+    /// The kernel stop of a cancelled operation or a denied growth; the index is unchanged.
     #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
-    pub fn record(&mut self, member: EnumValue) {
-        Arc::make_mut(&mut self.0).insert(member.variant(), member);
+    pub fn record(
+        &mut self,
+        member: EnumValue,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<(), Stop> {
+        self.record_in(member, &Scratch::new(bounds, storage))
     }
 
-    /// The full checked member `variant` names, or `None` when it was never
-    /// recorded -- never re-derived by any other means (R-05).
-    pub fn resolve(&self, variant: VariantId) -> Option<&EnumValue> {
-        self.0.get(&variant)
+    #[implements("FR-136-AC-2", "FR-137-AC-4", "FR-137-AC-6")]
+    pub(crate) fn record_in(
+        &mut self,
+        member: EnumValue,
+        scratch: &Scratch<'_>,
+    ) -> Result<(), Stop> {
+        self.record_candidate(
+            (member.variant.clone(), member),
+            scratch,
+            &mut |left, right| scratch.compare(left, &right.0),
+            Ok,
+        )
     }
 
     /// The sub-index holding only the entries named by `variants`, silently
@@ -568,14 +565,24 @@ impl EnumMemberIndex {
     /// `Enum`-scheduled equality node, only the compared operands' own enum
     /// declaration -- an `EnumShape::variants()` iterator -- rather than a
     /// clone of the whole package's enum-member index.
-    pub fn filtered(&self, variants: impl IntoIterator<Item = VariantId>) -> Self {
-        let mut filtered = Self::default();
+    /// # Errors
+    /// The kernel stop of a cancelled operation or a denied growth.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn filtered(
+        &self,
+        variants: impl IntoIterator<Item = VariantId>,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Self, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        let mut filtered = Self::empty(&scratch)?;
         for variant in variants {
-            if let Some(member) = self.resolve(variant) {
-                filtered.record(member.clone());
+            scratch.poll()?;
+            if let Some(member) = self.resolve_in(&variant, &scratch)? {
+                filtered.record_in(member.copy(&scratch)?, &scratch)?;
             }
         }
-        filtered
+        Ok(filtered)
     }
 }
 
@@ -693,7 +700,10 @@ mod tests {
             (&model, "Gold Plus", 5),
             (&ordered, "A", 4),
         ] {
-            index.record(declaration.test_member(case, key(member)).unwrap());
+            record(
+                &mut index,
+                declaration.test_member(case, key(member)).unwrap(),
+            );
         }
         index
     }
@@ -763,7 +773,7 @@ mod tests {
             .unwrap();
         let mut modified = original.clone();
         let variant = variant_of(key(1), "A").unwrap();
-        let old = pin.resolve(variant.clone()).unwrap();
+        let old = member_of(&pin, &variant).unwrap();
         let members = old
             .pin_declaration_members_with_admission(&mut || Ok::<_, ()>(()))
             .unwrap();
@@ -771,15 +781,17 @@ mod tests {
             .unwrap()
             .test_member("A", key(9))
             .unwrap();
-        modified.record(replacement);
+        record(&mut modified, replacement);
         assert!(!modified.shares_storage_with(&pin));
         assert!(original.shares_storage_with(&pin));
-        assert_eq!(pin.resolve(variant.clone()).unwrap().member_ref(), &key(4));
-        assert_eq!(modified.resolve(variant).unwrap().member_ref(), &key(9));
+        assert_eq!(member_of(&pin, &variant).unwrap().member_ref(), &key(4));
+        assert_eq!(
+            member_of(&modified, &variant).unwrap().member_ref(),
+            &key(9)
+        );
         let unchanged = variant_of(key(1), "Z").unwrap();
         assert!(Arc::ptr_eq(
-            modified
-                .resolve(unchanged)
+            member_of(&modified, &unchanged)
                 .unwrap()
                 .declaration_members_owner(),
             &members
@@ -799,7 +811,13 @@ mod tests {
         drop(original);
         drop(pin);
         assert_eq!(&*members, cases(&["Z", "A"]).as_slice());
-        let filtered = modified.filtered([variant_of(key(1), "A").unwrap()]);
+        let filtered = modified
+            .filtered(
+                [variant_of(key(1), "A").unwrap()],
+                &bounds(),
+                &storage(1 << 20),
+            )
+            .unwrap();
         assert_eq!(filtered.entries().count(), 1);
         assert_eq!(filtered.entries().next().unwrap().1.member_ref(), &key(9));
     }
@@ -852,6 +870,18 @@ mod tests {
         VariantId::construct(owner, case.into(), &bounds(), &storage(1 << 20))
     }
 
+    fn member_of<'i>(index: &'i EnumMemberIndex, variant: &VariantId) -> Option<&'i EnumValue> {
+        index
+            .resolve(variant, &bounds(), &storage(1 << 20))
+            .expect("generous bounds")
+    }
+
+    fn record(index: &mut EnumMemberIndex, member: EnumValue) {
+        index
+            .record(member, &bounds(), &storage(1 << 20))
+            .expect("generous bounds");
+    }
+
     fn storage(bound: u64) -> StorageBudget {
         StorageBudget::new(StorageClass::Workspace, bound)
     }
@@ -872,15 +902,14 @@ mod tests {
         for bytes in 0..4096_u64 {
             let budget = storage(bytes);
             let mut changed = original.clone();
-            let (variant, value) = replacement();
-            let result = changed.insert(variant, value, &Scratch::new(&bounds, &budget));
+            let (_, value) = replacement();
+            let result = changed.record_in(value, &Scratch::new(&bounds, &budget));
             assert_eq!(budget.live(), 0, "every lease is released");
             if result.is_ok() {
                 passed_at = Some(bytes);
                 assert!(!changed.shares_storage_with(&original));
                 assert_eq!(
-                    changed
-                        .resolve(variant_of(key(1), "A").unwrap())
+                    member_of(&changed, &variant_of(key(1), "A").unwrap())
                         .unwrap()
                         .member_ref(),
                     &key(9)
@@ -913,7 +942,7 @@ mod tests {
             .test_member("A", key(9))
             .unwrap();
         assert_eq!(
-            changed.insert(value.variant(), value, &Scratch::new(&bounds, &budget)),
+            changed.record_in(value, &Scratch::new(&bounds, &budget)),
             Err(Stop::Cancelled {
                 cause: CancelCause::Requested
             })
@@ -944,7 +973,7 @@ mod tests {
             .collect();
         let resolved: Vec<_> = variants
             .iter()
-            .map(|variant| index.resolve(variant.clone()).unwrap())
+            .map(|variant| member_of(&index, variant).unwrap())
             .collect();
         let measured = allocation_counter::measure(|| {
             assert_eq!(index.entries().len(), expected.len());
@@ -1213,10 +1242,13 @@ mod tests {
         let other = first.test_member("Silver", key(6)).unwrap();
         assert_ne!(left, other);
         let mut index = EnumMemberIndex::default();
-        index.record(left.clone());
-        index.record(other.clone());
-        assert_eq!(index.resolve(left.variant()), Some(&left));
-        assert_eq!(index.resolve(other.variant()).unwrap().case(), "Silver");
+        record(&mut index, left.clone());
+        record(&mut index, other.clone());
+        assert_eq!(member_of(&index, &left.variant()), Some(&left));
+        assert_eq!(
+            member_of(&index, &other.variant()).unwrap().case(),
+            "Silver"
+        );
         let (bounds, budget) = (bounds(), storage(1 << 20));
         assert_eq!(
             compare_enum(ComparisonOperator::Equal, &left, &right, &bounds, &budget),

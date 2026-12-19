@@ -16,8 +16,7 @@ use core::cmp::Ordering;
 use ix_trace_rs::implements;
 
 use filament_exact::{
-    CollectionKind, Needed, NumericMembershipFailure, QuantityCarrier,
-    Stop, Value, ValueType,
+    CollectionKind, Needed, NumericMembershipFailure, QuantityCarrier, Stop, Value, ValueType,
 };
 
 use super::{CompositeShape, SlotRefusal, TypeEnvironment};

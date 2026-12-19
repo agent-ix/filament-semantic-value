@@ -483,7 +483,7 @@ fn five_thousand_members_and_thousand_options_admit_and_a_small_storage_bound_st
 #[test]
 fn thousand_supplied_union_links_are_admitted_on_small_stack() {
     std::thread::Builder::new()
-        .stack_size(512 * 1024)
+        .stack_size(256 * 1024)
         .spawn(|| {
             let ty = || ValueType::Composite(key(1));
             let env = env([CompositeDeclaration::new(

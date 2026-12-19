@@ -328,3 +328,79 @@ impl<'a> Scratch<'a> {
 /// comparison never needs the caller's storage.
 pub(crate) trait NativeKey: Ord {}
 impl<K: Ord + ?Sized> NativeKey for K {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filament_exact::{Cancel, StorageClass, ValueLimits};
+    use ix_trace_rs::trace;
+
+    fn bounds() -> Bounds {
+        Bounds::new(
+            ValueLimits {
+                integer_bits: u64::MAX,
+                decimal_digits: u64::MAX,
+                scale_expansion: u64::MAX,
+                text_input_bytes: u64::MAX,
+                text_scalars: u64::MAX,
+                normalized_scalars: u64::MAX,
+                unit_edges: u64::MAX,
+                value_occurrences: u64::MAX,
+            },
+            Cancel::new(),
+        )
+    }
+
+    fn workspace_limit(stop: &Stop) -> (u64, Needed) {
+        match stop {
+            Stop::Physical(PhysicalStop::WorkspaceLimit {
+                bound, requested, ..
+            }) => (*bound, *requested),
+            other => panic!("expected a workspace limit stop, got {other:?}"),
+        }
+    }
+
+    /// Growths of one operation add up: two that each fit alone but together
+    /// exceed the bound stop at the second, and the bytes come back when the
+    /// scratch ends.
+    #[trace("FR-137-AC-4")]
+    #[test]
+    fn live_growths_of_one_scratch_add_up_and_are_released_with_it() {
+        let (bounds, storage) = (bounds(), StorageBudget::new(StorageClass::Workspace, 100));
+        {
+            let scratch = Scratch::new(&bounds, &storage);
+            scratch.allocation(60).expect("the first growth fits alone");
+            assert_eq!(storage.live(), 60);
+            let stop = scratch.allocation(41).expect_err("60 + 41 is over 100");
+            assert_eq!(workspace_limit(&stop), (100, Needed::Exact(101)));
+            assert_eq!(storage.live(), 60, "a denied growth reserves nothing");
+            scratch.allocation(40).expect("60 + 40 is the exact fit");
+            assert_eq!(storage.live(), 100);
+            let stop = scratch
+                .allocation(1)
+                .expect_err("one byte over the exact fit");
+            assert_eq!(workspace_limit(&stop), (100, Needed::Exact(101)));
+        }
+        assert_eq!(storage.live(), 0, "dropping the scratch releases its bytes");
+    }
+
+    /// A vector's regrowth is charged as the difference, so the live bytes are
+    /// its capacity and a second vector adds its own.
+    #[trace("FR-137-AC-4")]
+    #[test]
+    fn vector_regrowth_charges_the_capacity_difference() {
+        let (bounds, storage) = (
+            bounds(),
+            StorageBudget::new(StorageClass::Workspace, 1 << 20),
+        );
+        let scratch = Scratch::new(&bounds, &storage);
+        let mut first: Vec<u64> = Vec::new();
+        for value in 0..40_u64 {
+            scratch.push(&mut first, value).expect("room");
+        }
+        let mut second: Vec<u64> = Vec::new();
+        scratch.push(&mut second, 1).expect("room");
+        let live = (first.capacity() + second.capacity()) * core::mem::size_of::<u64>();
+        assert_eq!(storage.live(), live as u64);
+    }
+}

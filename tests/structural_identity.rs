@@ -61,18 +61,27 @@ fn node_components_separate_dimension_unit_composite_and_enum_lookups() {
     .unwrap()
     .unwrap();
     let mut enum_index = EnumMemberIndex::default();
-    enum_index.record(
-        enum_type
-            .member("Case", unit.clone(), &bounds, &storage)
-            .unwrap()
-            .unwrap(),
-    );
+    enum_index
+        .record(
+            enum_type
+                .member("Case", unit.clone(), &bounds, &storage)
+                .unwrap()
+                .unwrap(),
+            &bounds,
+            &storage,
+        )
+        .unwrap();
 
     assert!(graph.dimension(admitted.clone()).is_some());
     assert!(graph.unit(unit.clone()).is_some());
     assert!(types.composite(admitted.clone()).is_some());
     assert!(enum_index
-        .resolve(VariantId::construct(admitted.clone(), "Case".into(), &bounds, &storage).unwrap())
+        .resolve(
+            &VariantId::construct(admitted.clone(), "Case".into(), &bounds, &storage).unwrap(),
+            &bounds,
+            &storage
+        )
+        .unwrap()
         .is_some());
 
     for foreign in [
@@ -84,8 +93,11 @@ fn node_components_separate_dimension_unit_composite_and_enum_lookups() {
         assert!(types.composite(foreign.clone()).is_none());
         assert!(enum_index
             .resolve(
-                VariantId::construct(foreign.clone(), "Case".into(), &bounds, &storage).unwrap()
+                &VariantId::construct(foreign.clone(), "Case".into(), &bounds, &storage).unwrap(),
+                &bounds,
+                &storage
             )
+            .unwrap()
             .is_none());
         assert_eq!(
             graph.declared_unit_id(foreign.clone()).unwrap_err().key,

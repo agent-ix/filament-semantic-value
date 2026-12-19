@@ -89,12 +89,18 @@ fn member(declaration: &EnumDeclaration, case: &str, key: filament_exact::NodeKe
         .unwrap()
 }
 
+fn record(index: &mut EnumMemberIndex, member: EnumValue) {
+    index
+        .record(member, &common::bounds(), &common::storage())
+        .expect("generous bounds");
+}
+
 fn index() -> EnumMemberIndex {
     let declaration =
         EnumDeclaration::model_owned(common::node(1), vec!["A".into(), "é".into()]).unwrap();
     let mut index = EnumMemberIndex::default();
-    index.record(member(&declaration, "A", common::node(2)));
-    index.record(member(&declaration, "é", common::node(3)));
+    record(&mut index, member(&declaration, "A", common::node(2)));
+    record(&mut index, member(&declaration, "é", common::node(3)));
     index
 }
 
@@ -106,7 +112,7 @@ fn caller_ledger_retains_each_native_payload_once_and_each_outgoing_reference_se
     let independent = index();
     let mut changed = original.clone();
     let extra = EnumDeclaration::model_owned(common::node(4), vec!["new case".into()]).unwrap();
-    changed.record(member(&extra, "new case", common::node(5)));
+    record(&mut changed, member(&extra, "new case", common::node(5)));
     let mut ledger = Retention {
         consumed: Cell::new(17),
         ceiling: 100,

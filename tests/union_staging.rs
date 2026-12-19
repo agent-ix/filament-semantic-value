@@ -724,7 +724,7 @@ fn recursive_handle_final_key_joins_admit_payloads_and_checked_equality() {
 #[test]
 fn thousand_supplied_links_follow_sealed_keys_with_internal_position_types() {
     std::thread::Builder::new()
-        .stack_size(512 * 1024)
+        .stack_size(256 * 1024)
         .spawn(|| {
             let (env, handle_type, supplied) = sealed_tree_1k_supplied_fixture();
             let final_type = ValueType::Composite(key(40));
@@ -814,7 +814,7 @@ fn sealed_tree_1k_supplied_fixture() -> (TypeEnvironment, ValueType, impl Fn() -
 #[test]
 fn sealed_tree_1k_budgeted_admission_spends_exact_n_on_small_stack() {
     std::thread::Builder::new()
-        .stack_size(512 * 1024)
+        .stack_size(256 * 1024)
         .spawn(|| {
             let (env, expected, supplied) = sealed_tree_1k_supplied_fixture();
             let value = supplied();
@@ -846,7 +846,7 @@ fn sealed_tree_1k_budgeted_admission_spends_exact_n_on_small_stack() {
 #[test]
 fn sealed_tree_1k_budgeted_admission_denies_last_event_on_small_stack() {
     std::thread::Builder::new()
-        .stack_size(512 * 1024)
+        .stack_size(256 * 1024)
         .spawn(|| {
             let (env, expected, supplied) = sealed_tree_1k_supplied_fixture();
             let value = supplied();

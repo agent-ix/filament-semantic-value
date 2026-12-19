@@ -5,8 +5,8 @@ mod common;
 
 use filament_exact::{
     form, Bounds, Cancel, CancelCause, CollectionKind, CollectionType, Decimal, DecimalType,
-    Integer, IntegerInterval, LimitKind, Needed, OptionValue, Outcome,
-    PhysicalStop, RoundingMode, Stop, Value, ValueType,
+    Integer, IntegerInterval, LimitKind, Needed, OptionValue, Outcome, PhysicalStop, RoundingMode,
+    Stop, Value, ValueType,
 };
 use filament_semantic_value::declaration::{TypeEnvironment, TypeEnvironmentLimits};
 use filament_semantic_value::supplied_membership::{
@@ -215,10 +215,7 @@ fn retained_numeric_type_link_over_the_integer_bit_bound_stops_with_integer_bits
         panic!("expected the IntegerBits stop naming 101 bits");
     };
     limits.integer_bits = 101;
-    assert_eq!(
-        walk_wide_link(&Bounds::new(limits, Cancel::new())),
-        Ok(())
-    );
+    assert_eq!(walk_wide_link(&Bounds::new(limits, Cancel::new())), Ok(()));
 }
 
 /// A cancelled handle stops the retained numeric type link with its recorded

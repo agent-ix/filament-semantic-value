@@ -16,8 +16,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use filament_exact::{
-    Bounds, CancelCause, Needed, NumericMembershipOperand, PhysicalStop, Stop,
-    StorageBudget, Value, ValueType,
+    Bounds, CancelCause, Needed, NumericMembershipOperand, PhysicalStop, Stop, StorageBudget,
+    Value, ValueType,
 };
 
 use crate::call::InputRefusal;

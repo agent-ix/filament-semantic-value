@@ -1113,7 +1113,7 @@ fn check(
             EqualityOperator::Equal,
             left,
             right,
-            &|_| EnumMemberIndex::default(),
+            &|_, _, _| Ok(EnumMemberIndex::default()),
             &common::bounds(),
             &common::storage(),
         )

@@ -219,9 +219,9 @@ fn an_edge_count_over_the_unit_edge_limit_stops_before_any_rational_event() {
     assert_eq!(storage.live(), 0);
 }
 
-#[trace("FR-142-AC-42")]
+#[trace("FR-137-AC-6")]
 #[test]
-fn an_edge_whose_product_exceeds_the_integer_bit_limit_stops_after_earlier_edges() {
+fn an_edge_whose_product_exceeds_the_integer_bit_limit_stops_at_that_edge() {
     let table = support::table_of(&graph());
     let start = quantity(&table, 1, 1, 21);
     let target = table.get(UnitId::Declared(key(11))).unwrap();
@@ -236,15 +236,23 @@ fn an_edge_whose_product_exceeds_the_integer_bit_limit_stops_after_earlier_edges
             &support::storage(),
         )
     };
-    // 2^40, 2^80 and 2^120: the first two edges fit 100 bits, the third does not.
-    assert!(matches!(convert(128), Ok(Outcome::Completed(_))));
-    assert!(matches!(
-        stopped(convert(100)),
+    let needed = |integer_bits: u64| match stopped(convert(integer_bits)) {
         Stop::ValueLimit {
             limit: LimitKind::IntegerBits,
-            ..
+            bound,
+            needed: Needed::Exact(needed),
+        } => {
+            assert_eq!(bound, integer_bits);
+            needed
         }
-    ));
+        other => panic!("expected an IntegerBits stop: {other:?}"),
+    };
+    // The three edges produce 2^40, 2^80 and 2^120, which need 41, 81 and 121 bits.
+    assert!(matches!(convert(121), Ok(Outcome::Completed(_))));
+    assert_eq!(needed(120), 121, "the third edge stops after two completed");
+    assert_eq!(needed(81), 121, "81 bits complete the second edge");
+    assert_eq!(needed(80), 81, "80 bits stop the second edge");
+    assert_eq!(needed(40), 41, "40 bits stop the first edge");
 }
 
 #[trace("FR-142-AC-42")]
