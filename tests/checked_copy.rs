@@ -14,7 +14,8 @@ use filament_semantic_value::declaration::{
     FieldDeclaration, FieldRef, ObjectTypeDeclaration, TypeEnvironment, TypeEnvironmentLimits,
     UnionMemberDeclaration,
 };
-use filament_semantic_value::quantity::UnitTable;
+use filament_semantic_value::quantity::{IdentifiedUnit, UnitTable};
+use filament_semantic_value::semantic_node::IDENTITY_LIMITS;
 use filament_semantic_value::unit::{DimensionNode, NominalDeclaration, UnitGraph, UnitNode};
 use ix_trace_rs::trace;
 
@@ -393,5 +394,180 @@ fn extended_keeps_an_equal_unit_and_refuses_a_differing_one() {
             if matches!(refusal.cause, DeclarationCause::DuplicateKey)
                 && refusal.declaration == "unit table"
     ));
+    assert_eq!(storage.live(), 0);
+}
+
+fn identified_units() -> Vec<IdentifiedUnit> {
+    let (bounds, storage) = (common::bounds(), common::storage());
+    let units = table(true);
+    units
+        .ids()
+        .map(|id| {
+            let unit = units
+                .get(id)
+                .unwrap()
+                .checked_copy(&bounds, &storage)
+                .unwrap();
+            IdentifiedUnit::new(unit, IDENTITY_LIMITS, &bounds, &storage)
+                .unwrap()
+                .expect("fixture unit identifies")
+        })
+        .collect()
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn an_identified_unit_copy_equals_its_source() {
+    let (bounds, storage) = (common::bounds(), common::storage());
+    for unit in identified_units() {
+        let copy = unit.checked_copy(&bounds, &storage).unwrap();
+        assert_eq!(copy, unit);
+        assert_eq!(copy.id(), unit.id());
+    }
+    assert_eq!(storage.live(), 0);
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn an_identified_unit_copy_denied_retains_no_bytes() {
+    let bounds = common::bounds();
+    for unit in identified_units() {
+        denied_until_it_fits(|s| unit.checked_copy(&bounds, s), &unit);
+    }
+}
+
+#[trace("FR-137-AC-5")]
+#[test]
+fn a_cancelled_identified_unit_copy_is_the_observed_cause() {
+    let cancel = filament_exact::Cancel::new();
+    cancel.cancel(CancelCause::Requested);
+    let bounds = common::bounds_with(&cancel);
+    let storage = common::storage();
+    for unit in identified_units() {
+        assert_eq!(
+            unit.checked_copy(&bounds, &storage).unwrap_err(),
+            Stop::Cancelled {
+                cause: CancelCause::Requested
+            }
+        );
+    }
+    assert_eq!(storage.live(), 0);
+}
+
+fn rich_environment() -> TypeEnvironment {
+    TypeEnvironment::bounded(
+        [record(1), union(2), tuple(3, vec![common::node(1)])],
+        [object(100, None), object(101, Some(100))],
+        TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
+    )
+    .expect("fixture environment")
+    .with_units(table(true))
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn an_environment_copy_equals_its_source_and_answers_alike() {
+    let (bounds, storage) = (common::bounds(), common::storage());
+    let source = rich_environment();
+    let copy = source.checked_copy(&bounds, &storage).unwrap();
+    assert_eq!(copy, source);
+    assert!(copy
+        .conforms(
+            &common::effective(101),
+            &common::effective(100),
+            &bounds,
+            &storage
+        )
+        .unwrap());
+    assert_eq!(storage.live(), 0);
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn an_environment_copy_denied_retains_no_bytes() {
+    let bounds = common::bounds();
+    let source = rich_environment();
+    denied_until_it_fits(|s| source.checked_copy(&bounds, s), &source);
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn an_environment_copy_holds_every_declaration_at_once() {
+    const COUNT: u64 = 32;
+    let bounds = common::bounds();
+    let source = TypeEnvironment::bounded(
+        (1..=COUNT).map(heavy_record),
+        [],
+        TypeEnvironmentLimits::default(),
+        &bounds,
+        &common::storage(),
+    )
+    .unwrap();
+    let all = admitting_bound(|s| source.checked_copy(&bounds, s));
+    assert!(
+        all >= COUNT * 2000,
+        "the bound {all} covers the {COUNT} copied names held together"
+    );
+}
+
+#[trace("FR-137-AC-5")]
+#[test]
+fn a_cancelled_environment_copy_is_the_observed_cause() {
+    for cause in [CancelCause::Requested, CancelCause::Deadline] {
+        let cancel = filament_exact::Cancel::new();
+        cancel.cancel(cause);
+        let bounds = common::bounds_with(&cancel);
+        let storage = common::storage();
+        assert_eq!(
+            rich_environment()
+                .checked_copy(&bounds, &storage)
+                .unwrap_err(),
+            Stop::Cancelled { cause }
+        );
+        assert_eq!(storage.live(), 0);
+    }
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn copying_all_units_holds_every_copy_at_once() {
+    const COUNT: usize = 16;
+    let bounds = common::bounds();
+    let unit = identified_units().remove(0);
+    let one = admitting_bound(|s| {
+        IdentifiedUnit::checked_copy_all(std::slice::from_ref(&unit), &bounds, s)
+    });
+    let units: Vec<IdentifiedUnit> = (0..COUNT)
+        .map(|_| unit.checked_copy(&bounds, &common::storage()).unwrap())
+        .collect();
+    let all = admitting_bound(|s| IdentifiedUnit::checked_copy_all(&units, &bounds, s));
+    assert!(
+        all >= COUNT as u64 * one,
+        "the bound {all} for {COUNT} units covers {COUNT} single-unit bounds of {one}"
+    );
+    let storage = common::storage();
+    assert_eq!(
+        IdentifiedUnit::checked_copy_all(&units, &bounds, &storage).unwrap(),
+        units
+    );
+    assert_eq!(storage.live(), 0);
+}
+
+#[trace("FR-137-AC-5")]
+#[test]
+fn a_cancelled_copy_of_all_units_is_the_observed_cause() {
+    let cancel = filament_exact::Cancel::new();
+    cancel.cancel(CancelCause::Deadline);
+    let bounds = common::bounds_with(&cancel);
+    let storage = common::storage();
+    let units = identified_units();
+    assert_eq!(
+        IdentifiedUnit::checked_copy_all(&units, &bounds, &storage).unwrap_err(),
+        Stop::Cancelled {
+            cause: CancelCause::Deadline
+        }
+    );
     assert_eq!(storage.live(), 0);
 }
