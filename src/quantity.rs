@@ -297,15 +297,48 @@ impl UnitTable {
     /// The kernel stop of the caller's bounds; no copied byte stays reserved.
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
-        let scratch = Scratch::new(bounds, storage);
+        self.copy_in(&Scratch::new(bounds, storage))
+    }
+
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub(crate) fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         let mut table = Self::default();
         for (id, unit) in self.units.iter() {
-            table.insert_held(scratch.unit_id(id)?, unit.copy(&scratch)?, &scratch)?;
+            table.insert_held(scratch.unit_id(id)?, unit.copy(scratch)?, scratch)?;
         }
         for (key, node) in self.nominal.iter() {
-            scratch.insert(&mut table.nominal, scratch.node(key)?, node.copy(&scratch)?)?;
+            scratch.insert(&mut table.nominal, scratch.node(key)?, node.copy(scratch)?)?;
         }
         Ok(table)
+    }
+
+    /// Move every unit and nominal node of `other` into this table under
+    /// the scratch's reservation and cancellation. An entry both tables
+    /// hold stays once when equal; the inner `Err` is a pair that differs,
+    /// and the table is then partly merged.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub(crate) fn merge_in(
+        &mut self,
+        other: Self,
+        scratch: &Scratch<'_>,
+    ) -> Result<Result<(), ()>, Stop> {
+        for (id, unit) in other.units {
+            match scratch.get(&self.units, &id)? {
+                Some(held) if *held == unit => {}
+                Some(_) => return Ok(Err(())),
+                None => self.insert_held(id, unit, scratch)?,
+            }
+        }
+        for (key, node) in other.nominal {
+            match scratch.get(&self.nominal, &key)? {
+                Some(held) if *held == node => {}
+                Some(_) => return Ok(Err(())),
+                None => {
+                    scratch.insert(&mut self.nominal, key, node)?;
+                }
+            }
+        }
+        Ok(Ok(()))
     }
 
     /// Record `unit` under its id and return the id, identified under

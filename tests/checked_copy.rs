@@ -40,13 +40,17 @@ fn unit_node(target: Option<u64>, scale: i64) -> UnitNode {
 }
 
 fn table(second: bool) -> UnitTable {
+    scaled_table(second, 1000)
+}
+
+fn scaled_table(second: bool, scale: i64) -> UnitTable {
     let dimensions = BTreeMap::from([(
         common::node(1),
         DimensionNode::checked(vec![], NominalDeclaration::default()).expect("fixture dimension"),
     )]);
     let mut units = BTreeMap::from([(common::node(11), unit_node(None, 1))]);
     if second {
-        units.insert(common::node(12), unit_node(Some(11), 1000));
+        units.insert(common::node(12), unit_node(Some(11), scale));
     }
     let graph =
         UnitGraph::from_checked_nodes(&dimensions, &units, &common::bounds(), &common::storage())
@@ -280,33 +284,114 @@ fn extended_refuses_what_bounded_refuses_and_leaves_the_base_unchanged() {
     assert_eq!(environment, base());
 }
 
-#[trace("FR-137-AC-4")]
-#[test]
-fn extended_storage_denial_retains_no_bytes() {
-    let bounds = common::bounds();
-    let environment = base();
-    let mut denied = 0;
-    for bound in (0..1 << 16).step_by(8) {
+/// The smallest storage bound under which `run` completes; every smaller
+/// bound probed on the way is a workspace-limit stop that retains nothing.
+fn admitting_bound<T>(run: impl Fn(&StorageBudget) -> Result<T, Stop>) -> u64 {
+    let denied = |bound: u64| {
         let storage = common::storage_of(bound);
-        let result = environment.extended(
-            [tuple(3, vec![])],
-            [object(101, Some(100))],
-            table(true),
-            TypeEnvironmentLimits::default(),
-            &bounds,
-            &storage,
-        );
-        assert_eq!(storage.live(), 0);
+        let result = run(&storage);
+        assert_eq!(storage.live(), 0, "bound {bound} retains no bytes");
         match result {
-            Ok(_) => {
-                assert!(denied > 0);
-                return;
-            }
-            Err(EnvironmentError::Stopped(Stop::Physical(PhysicalStop::WorkspaceLimit {
-                ..
-            }))) => denied += 1,
+            Ok(_) => false,
+            Err(Stop::Physical(PhysicalStop::WorkspaceLimit { .. })) => true,
             Err(other) => panic!("expected a workspace limit, got {other:?}"),
         }
+    };
+    let (mut low, mut high) = (0, 1_u64 << 24);
+    assert!(!denied(high), "the operation fits 16 MiB");
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if denied(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
     }
-    panic!("no bound up to 64 KiB admitted the extension");
+    low
+}
+
+/// The kernel stop of a stopped admission; any other failure is a test failure.
+fn stopped<T>(admission: Result<T, EnvironmentError>) -> Result<T, Stop> {
+    admission.map_err(|error| match error {
+        EnvironmentError::Stopped(stop) => stop,
+        other => panic!("expected a stop, got {other:?}"),
+    })
+}
+
+fn heavy_record(n: u64) -> CompositeDeclaration {
+    CompositeDeclaration::new(
+        common::node(n),
+        "n".repeat(2000),
+        CompositeShape::Record(vec![FieldDeclaration::new(
+            "f",
+            ValueType::Integer,
+            Presence::Required,
+        )]),
+    )
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn extended_holds_every_copied_declaration_at_once() {
+    const COUNT: u64 = 32;
+    let (bounds, limits) = (common::bounds(), TypeEnvironmentLimits::default());
+    let base = TypeEnvironment::bounded(
+        (1..=COUNT).map(heavy_record),
+        [],
+        limits,
+        &bounds,
+        &common::storage(),
+    )
+    .unwrap();
+    let single = heavy_record(1);
+    let one = admitting_bound(|s| single.checked_copy(&bounds, s));
+    let all = admitting_bound(|s| {
+        stopped(base.extended([], [], UnitTable::default(), limits, &bounds, s))
+    });
+    assert!(
+        all >= COUNT * 2000,
+        "the bound {all} covers the {COUNT} copied names held together, not one copy's {one}"
+    );
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn extended_reserves_the_units_it_merges() {
+    let (bounds, limits) = (common::bounds(), TypeEnvironmentLimits::default());
+    let base = base();
+    let without = admitting_bound(|s| {
+        stopped(base.extended([], [], UnitTable::default(), limits, &bounds, s))
+    });
+    let with = admitting_bound(|s| {
+        stopped(base.extended([], [], scaled_table(true, 1000), limits, &bounds, s))
+    });
+    assert!(
+        with > without,
+        "merging a new unit left the bound at {without} instead of raising it ({with})"
+    );
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn extended_keeps_an_equal_unit_and_refuses_a_differing_one() {
+    let (bounds, storage, limits) = (
+        common::bounds(),
+        common::storage(),
+        TypeEnvironmentLimits::default(),
+    );
+    let base = base().with_units(table(true));
+    let same = base
+        .extended([], [], table(true), limits, &bounds, &storage)
+        .unwrap();
+    assert_eq!(same, base);
+    let error = base
+        .extended([], [], scaled_table(true, 2000), limits, &bounds, &storage)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        EnvironmentError::Failure(EnvironmentFailure::Refused(refusal))
+            if matches!(refusal.cause, DeclarationCause::DuplicateKey)
+                && refusal.declaration == "unit table"
+    ));
+    assert_eq!(storage.live(), 0);
 }

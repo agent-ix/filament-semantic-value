@@ -631,23 +631,26 @@ impl CompositeDeclaration {
     /// The kernel stop of the caller's bounds; no copied byte stays reserved.
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
-        let scratch = Scratch::new(bounds, storage);
+        self.copy_in(&Scratch::new(bounds, storage))
+    }
+
+    fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         let shape = match &self.shape {
             CompositeShape::Record(fields) => {
                 let mut copied = scratch.vector(fields.len())?;
                 for field in fields {
-                    let field = field.copy_in(&scratch)?;
+                    let field = field.copy_in(scratch)?;
                     scratch.push(&mut copied, field)?;
                 }
                 CompositeShape::Record(copied)
             }
             CompositeShape::Tuple(positions) => {
-                CompositeShape::Tuple(copy_types(positions, &scratch)?)
+                CompositeShape::Tuple(copy_types(positions, scratch)?)
             }
             CompositeShape::Union(members) => {
                 let mut copied = scratch.vector(members.len())?;
                 for member in members {
-                    let member = member.copy_in(&scratch)?;
+                    let member = member.copy_in(scratch)?;
                     scratch.push(&mut copied, member)?;
                 }
                 CompositeShape::Union(copied)
@@ -744,10 +747,13 @@ impl ObjectTypeDeclaration {
     /// The kernel stop of the caller's bounds; no copied byte stays reserved.
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
-        let scratch = Scratch::new(bounds, storage);
+        self.copy_in(&Scratch::new(bounds, storage))
+    }
+
+    fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         let mut attributes = scratch.vector(self.attributes.len())?;
         for field in &self.attributes {
-            let field = field.copy_in(&scratch)?;
+            let field = field.copy_in(scratch)?;
             scratch.push(&mut attributes, field)?;
         }
         let mut supertypes = scratch.vector(self.supertypes.len())?;
@@ -2149,8 +2155,9 @@ impl TypeEnvironment {
     /// unchanged; its declarations are copied under the same bounds.
     ///
     /// A key both this environment and the additions declare is a
-    /// duplicate declaration. On a unit id both tables hold, this
-    /// environment's unit stays.
+    /// duplicate declaration. A unit id both tables hold keeps one entry
+    /// when the two units are equal and is refused as a duplicate
+    /// declaration of the `unit table` when they differ.
     ///
     /// # Errors
     ///
@@ -2169,18 +2176,22 @@ impl TypeEnvironment {
         let scratch = Scratch::new(bounds, storage);
         let mut all_composites = scratch.vector(self.composites.len())?;
         for declaration in self.composites.values() {
-            scratch.poll()?;
-            let copied = declaration.checked_copy(bounds, storage)?;
+            let copied = declaration.copy_in(&scratch)?;
             scratch.push(&mut all_composites, copied)?;
         }
         let mut all_objects = scratch.vector(self.object_types.len())?;
         for declaration in self.object_types.values() {
-            scratch.poll()?;
-            let copied = declaration.checked_copy(bounds, storage)?;
+            let copied = declaration.copy_in(&scratch)?;
             scratch.push(&mut all_objects, copied)?;
         }
-        let mut table = self.units.checked_copy(bounds, storage)?;
-        table.append(units);
+        let mut table = self.units.copy_in(&scratch)?;
+        if table.merge_in(units, &scratch)?.is_err() {
+            return Err(EnvironmentFailure::Refused(InvalidDeclaration {
+                declaration: scratch.text("unit table")?,
+                cause: DeclarationCause::DuplicateKey,
+            })
+            .into());
+        }
         for declaration in composites {
             scratch.push(&mut all_composites, declaration)?;
         }
