@@ -4,7 +4,8 @@
 mod common;
 
 use filament_exact::{
-    form, CollectionKind, CollectionType, Decimal, DecimalType, Integer, Needed, Outcome,
+    form, Bounds, Cancel, CancelCause, CollectionKind, CollectionType, Decimal, DecimalType,
+    Integer, IntegerInterval, LimitKind, Needed, OptionValue, Outcome,
     PhysicalStop, RoundingMode, Stop, Value, ValueType,
 };
 use filament_semantic_value::declaration::{TypeEnvironment, TypeEnvironmentLimits};
@@ -134,4 +135,106 @@ fn bounded_decimal_worklist_denial_reports_bytes_and_retry_succeeds() {
             Err(other) => panic!("unexpected stop {other:?}"),
         }
     }
+}
+
+fn wide_interval_option() -> ValueType {
+    common::option(ValueType::Int(
+        IntegerInterval::construct(
+            Integer::from(0_i64),
+            Integer::from(1_i128 << 100),
+            &common::bounds(),
+            &common::storage(),
+        )
+        .expect("wide interval"),
+    ))
+}
+
+fn walk_wide_link(
+    bounds: &Bounds,
+) -> Result<(), BoundedSuppliedAdmissionError<InvalidMembershipCause>> {
+    let environment = TypeEnvironment::bounded(
+        [],
+        [],
+        TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
+    )
+    .expect("empty environment admits");
+    let Outcome::Completed(value) = OptionValue::construct(
+        ValueType::Int(
+            IntegerInterval::construct(
+                Integer::from(0_i64),
+                Integer::from(1_i128 << 100),
+                &common::bounds(),
+                &common::storage(),
+            )
+            .expect("wide interval"),
+        ),
+        None,
+        &common::bounds(),
+        &common::storage(),
+    ) else {
+        panic!("an empty option forms");
+    };
+    let mut arena = MembershipPathArena::new().expect("arena");
+    let at = MembershipLocus {
+        path: arena.root(4),
+        part: MembershipPart::Value,
+    };
+    let mut budget = SuppliedMembershipBudget::new(64);
+    environment.admit_supplied_bounded_numeric::<InvalidMembershipCause>(
+        &wide_interval_option(),
+        &value,
+        &mut arena,
+        at,
+        &mut budget,
+        bounds,
+        &common::storage(),
+        4,
+    )
+}
+
+/// A retained Int link endpoint wider than the bounds' integer limit stops
+/// as the kernel `IntegerBits` stop; at the limit the same link completes.
+#[trace("FR-117-AC-2")]
+#[test]
+fn retained_numeric_type_link_over_the_integer_bit_bound_stops_with_integer_bits() {
+    let mut limits = common::limits();
+    limits.integer_bits = 100;
+    let bounds = Bounds::new(limits, Cancel::new());
+    let Err(BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Stopped {
+        stop:
+            Stop::ValueLimit {
+                limit: LimitKind::IntegerBits,
+                bound: 100,
+                needed: Needed::Exact(101),
+            },
+        ..
+    })) = walk_wide_link(&bounds)
+    else {
+        panic!("expected the IntegerBits stop naming 101 bits");
+    };
+    limits.integer_bits = 101;
+    assert_eq!(
+        walk_wide_link(&Bounds::new(limits, Cancel::new())),
+        Ok(())
+    );
+}
+
+/// A cancelled handle stops the retained numeric type link with its recorded
+/// cause and never as a value limit.
+#[trace("FR-117-AC-3")]
+#[test]
+fn retained_numeric_type_link_comparison_reports_cancellation_through_stop() {
+    let cancel = Cancel::new();
+    cancel.cancel(CancelCause::Deadline);
+    let result = walk_wide_link(&common::bounds_with(&cancel));
+    let Err(BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Stopped {
+        stop: Stop::Cancelled { cause },
+        ..
+    })) = result
+    else {
+        panic!("expected the recorded cancellation: {result:?}");
+    };
+    assert_eq!(cause, CancelCause::Deadline);
 }

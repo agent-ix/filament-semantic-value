@@ -10,7 +10,7 @@ use ix_trace_rs::implements;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use filament_exact::{Bounds, NumericMembershipOperand, NumericTypeEndpoint, Stop};
+use filament_exact::{Bounds, NumericMembershipOperand, Stop};
 
 /// A bound of a retained `BoundedQuantity` type link checked against the
 /// caller's admitted magnitude ceiling, in the stable measuring order.
@@ -439,17 +439,6 @@ pub enum BoundedSuppliedAdmissionError<Cause = InvalidMembershipCause> {
         /// The caller's authenticated ceiling.
         limit_bits: u64,
         /// The rooted value occurrence containing this operand.
-        locus: MembershipLocus,
-    },
-    /// A retained numeric type endpoint exceeds the caller's magnitude ceiling.
-    NumericTypeSize {
-        /// The endpoint checked by the exact kernel, including its side.
-        position: NumericTypeEndpoint,
-        /// Its measured magnitude bits; zero counts as one.
-        measured_bits: u64,
-        /// The caller's authenticated ceiling.
-        limit_bits: u64,
-        /// The rooted type link containing this endpoint.
         locus: MembershipLocus,
     },
     /// A retained `BoundedQuantity` bound exceeds the caller's magnitude

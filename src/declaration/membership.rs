@@ -16,7 +16,7 @@ use core::cmp::Ordering;
 use ix_trace_rs::implements;
 
 use filament_exact::{
-    CollectionKind, Needed, NumericMembershipFailure, NumericTypeEqualityFailure, QuantityCarrier,
+    CollectionKind, Needed, NumericMembershipFailure, QuantityCarrier,
     Stop, Value, ValueType,
 };
 
@@ -132,7 +132,7 @@ pub(super) enum SequenceOccurrences {
 struct Frontier<'w, 'a> {
     arena: &'w mut MembershipPathArena,
     pending: Vec<Pending<'a>>,
-    scratch: Scratch<'w>,
+    scratch: &'w Scratch<'w>,
     occurrences: SequenceOccurrences,
 }
 
@@ -676,13 +676,13 @@ impl TypeEnvironment {
                 type_link: &mut |expected, actual, locus| {
                     let equal = match (expected, actual) {
                         (ValueType::Int(expected), ValueType::Int(actual)) => {
-                            expected.try_eq_bounded(actual, magnitude_bits, cancel)
+                            expected.try_eq_bounded(actual, scratch.bounds())
                         }
                         (ValueType::Rational(expected), ValueType::Rational(actual)) => {
-                            expected.try_eq_bounded(actual, magnitude_bits, cancel)
+                            expected.try_eq_bounded(actual, scratch.bounds())
                         }
                         (ValueType::Decimal(expected), ValueType::Decimal(actual)) => {
-                            expected.try_eq_bounded(actual, magnitude_bits, cancel)
+                            expected.try_eq_bounded(actual, scratch.bounds())
                         }
                         (ValueType::BoundedQuantity(_), ValueType::BoundedQuantity(_))
                             if quantity_bounds_remain(expected, actual) =>
@@ -740,21 +740,9 @@ impl TypeEnvironment {
                         }
                         _ => return Ok(None),
                     };
-                    equal.map(Some).map_err(|failure| match failure {
-                        NumericTypeEqualityFailure::UnsupportedSize {
-                            position,
-                            measured_bits,
-                            limit_bits,
-                        } => BoundedSuppliedAdmissionError::NumericTypeSize {
-                            position,
-                            measured_bits,
-                            limit_bits,
-                            locus,
-                        },
-                        NumericTypeEqualityFailure::Cancelled(cause) => {
-                            stopped::<Cause, Failure<Cause>>(Stop::Cancelled { cause }, locus)
-                        }
-                    })
+                    equal
+                        .map(Some)
+                        .map_err(|stop| stopped::<Cause, Failure<Cause>>(stop, locus))
                 },
             },
             &scratch,
@@ -887,7 +875,7 @@ impl TypeEnvironment {
         let mut frontier = Frontier {
             arena,
             pending: Vec::new(),
-            scratch: *scratch,
+            scratch: scratch,
             occurrences,
         };
         let mut next = Some((expected, value, at.path));

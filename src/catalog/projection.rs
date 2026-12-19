@@ -115,7 +115,7 @@ type Grant<'a> = &'a mut dyn FnMut(usize) -> Result<(), ReservationDenied>;
 /// A failed child never publishes its parent field; the first failure latches.
 pub struct FieldFormatter<'a> {
     before: Grant<'a>,
-    scratch: Scratch<'a>,
+    scratch: &'a Scratch<'a>,
     fields: ProjectedFields,
     stop: Option<ProjectionFailure>,
 }
@@ -189,7 +189,7 @@ impl FieldFormatter<'_> {
 /// treat an arbitrary opaque Display implementation as funded scalar work.
 pub struct NativeFormatter<'a> {
     before: Grant<'a>,
-    scratch: Scratch<'a>,
+    scratch: &'a Scratch<'a>,
     text: String,
     stop: &'a mut Option<ProjectionFailure>,
 }
@@ -376,7 +376,7 @@ fn settle<E, T>(
 
 #[implements("FR-138-AC-3", "FR-138-AC-4")]
 fn run<E, T>(
-    scratch: Scratch<'_>,
+    scratch: &Scratch<'_>,
     before: &mut impl FnMut(usize) -> Result<(), E>,
     operation: impl FnOnce(&mut FieldFormatter<'_>) -> Result<T, ProjectionFailure>,
 ) -> Result<Result<(T, ProjectedFields), ProjectionUnavailable>, ProjectionError<E>> {
@@ -420,7 +420,7 @@ pub fn catalog_fields<E>(
     storage: &StorageBudget,
     before: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Result<Option<ProjectedFields>, ProjectionUnavailable>, ProjectionError<E>> {
-    run(Scratch::new(bounds, storage), before, |out| {
+    run(&Scratch::new(bounds, storage), before, |out| {
         cause.project_catalog_fields(out)
     })
     .map(|result| result.map(|(present, fields)| present.map(|()| fields)))
@@ -438,7 +438,7 @@ pub fn incomplete_fields<E>(
     storage: &StorageBudget,
     before: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Result<Option<ProjectedFields>, ProjectionUnavailable>, ProjectionError<E>> {
-    run(Scratch::new(bounds, storage), before, |out| {
+    run(&Scratch::new(bounds, storage), before, |out| {
         cause.project_incomplete_fields(out)
     })
     .map(|result| result.map(|(present, fields)| present.map(|()| fields)))
@@ -455,7 +455,7 @@ pub fn undefined_record<E>(
     storage: &StorageBudget,
     before: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Result<ProjectedUndefinedRecord, ProjectionUnavailable>, ProjectionError<E>> {
-    run(Scratch::new(bounds, storage), before, |out| {
+    run(&Scratch::new(bounds, storage), before, |out| {
         cause.project_undefined_record(out)
     })
     .map(|result| result.map(|(reason, fields)| ProjectedUndefinedRecord { reason, fields }))
@@ -477,6 +477,7 @@ pub fn undefined_catalog_code<E>(
         Ok(record) => record.reason,
         Err(error) => return Ok(Err(error)),
     };
+    let scratch = Scratch::new(bounds, storage);
     let mut stop = None;
     let mut original = None;
     let result = {
@@ -488,7 +489,7 @@ pub fn undefined_catalog_code<E>(
         };
         let mut output = NativeFormatter {
             before: &mut erased,
-            scratch: Scratch::new(bounds, storage),
+            scratch: &scratch,
             text: String::new(),
             stop: &mut stop,
         };

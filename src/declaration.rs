@@ -847,7 +847,7 @@ impl PendingTypeEnvironment<'_> {
         if !direct_parent {
             return Err(PendingFieldFailure::NotImmediateParent { child, parent });
         }
-        let scratch = self.scratch;
+        let scratch = &self.scratch;
         let unknown = || {
             try_clone_field_ref(target, &scratch)
                 .map(PendingFieldFailure::UnknownTarget)

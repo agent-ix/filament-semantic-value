@@ -16,7 +16,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use filament_exact::{
-    Bounds, CancelCause, Needed, NumericMembershipOperand, NumericTypeEndpoint, PhysicalStop, Stop,
+    Bounds, CancelCause, Needed, NumericMembershipOperand, PhysicalStop, Stop,
     StorageBudget, Value, ValueType,
 };
 
@@ -196,8 +196,6 @@ pub struct SuppliedLimit {
 pub enum SuppliedNumericOperand {
     /// An operand of one value-in-domain comparison.
     Value(NumericMembershipOperand),
-    /// An endpoint of one type-link comparison.
-    TypeLink(NumericTypeEndpoint),
     /// An operand of one Decimal value-in-domain comparison.
     Decimal(DecimalMembershipOperand),
     /// A bound of one retained `BoundedQuantity` type-link comparison.
@@ -230,40 +228,6 @@ impl SuppliedNumericOperand {
                 DecimalMembershipOperand::Coefficient => "coefficient",
                 DecimalMembershipOperand::Lower => "lower",
                 DecimalMembershipOperand::Upper => "upper",
-            },
-            Self::TypeLink(endpoint) => match endpoint {
-                NumericTypeEndpoint::IntegerExpectedLower => "type-link-expected-lower",
-                NumericTypeEndpoint::IntegerExpectedUpper => "type-link-expected-upper",
-                NumericTypeEndpoint::IntegerActualLower => "type-link-actual-lower",
-                NumericTypeEndpoint::IntegerActualUpper => "type-link-actual-upper",
-                NumericTypeEndpoint::RationalExpectedNumeratorLower => {
-                    "type-link-expected-lower-numerator"
-                }
-                NumericTypeEndpoint::RationalExpectedNumeratorUpper => {
-                    "type-link-expected-upper-numerator"
-                }
-                NumericTypeEndpoint::RationalExpectedDenominatorLower => {
-                    "type-link-expected-lower-denominator"
-                }
-                NumericTypeEndpoint::RationalExpectedDenominatorUpper => {
-                    "type-link-expected-upper-denominator"
-                }
-                NumericTypeEndpoint::RationalActualNumeratorLower => {
-                    "type-link-actual-lower-numerator"
-                }
-                NumericTypeEndpoint::RationalActualNumeratorUpper => {
-                    "type-link-actual-upper-numerator"
-                }
-                NumericTypeEndpoint::RationalActualDenominatorLower => {
-                    "type-link-actual-lower-denominator"
-                }
-                NumericTypeEndpoint::RationalActualDenominatorUpper => {
-                    "type-link-actual-upper-denominator"
-                }
-                NumericTypeEndpoint::DecimalExpectedLower => "type-link-expected-lower-coefficient",
-                NumericTypeEndpoint::DecimalExpectedUpper => "type-link-expected-upper-coefficient",
-                NumericTypeEndpoint::DecimalActualLower => "type-link-actual-lower-coefficient",
-                NumericTypeEndpoint::DecimalActualUpper => "type-link-actual-upper-coefficient",
             },
         }
     }
@@ -780,19 +744,6 @@ impl SuppliedRun {
                 parameter,
                 SuppliedEvent::TypeComparison,
                 SuppliedNumericOperand::QuantityBound(endpoint),
-                measured_bits,
-                locus,
-            ),
-            BoundedSuppliedAdmissionError::NumericTypeSize {
-                position,
-                measured_bits,
-                locus,
-                ..
-            } => self.magnitude_stop(
-                phase,
-                parameter,
-                SuppliedEvent::TypeComparison,
-                SuppliedNumericOperand::TypeLink(position),
                 measured_bits,
                 locus,
             ),

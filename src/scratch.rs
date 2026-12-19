@@ -14,10 +14,11 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::alloc::Layout;
+use core::cell::RefCell;
 use core::sync::atomic::AtomicUsize;
 use filament_exact::{
     Bounds, EffectiveId, Integer, Needed, NodeKey, PhysicalStop, Rational, Stop, StorageBudget,
-    UnitId, Value, VariantId,
+    StorageLease, UnitId, Value, VariantId,
 };
 use ix_trace_rs::implements;
 use triomphe::Arc;
@@ -35,17 +36,23 @@ impl From<StorageFailure> for Stop {
     }
 }
 
-/// The caller's `Bounds` and `StorageBudget` for one operation.
-#[derive(Clone, Copy)]
+/// The caller's `Bounds` and `StorageBudget` for one operation. The scratch
+/// owns one lease that covers every byte it has admitted; dropping the scratch
+/// at the end of the operation releases them.
 pub(crate) struct Scratch<'a> {
     bounds: &'a Bounds,
     storage: &'a StorageBudget,
+    lease: RefCell<Option<StorageLease>>,
 }
 
 impl<'a> Scratch<'a> {
     #[implements("FR-137-AC-4")]
     pub(crate) fn new(bounds: &'a Bounds, storage: &'a StorageBudget) -> Self {
-        Self { bounds, storage }
+        Self {
+            bounds,
+            storage,
+            lease: RefCell::new(None),
+        }
     }
 
     pub(crate) fn bounds(&self) -> &'a Bounds {
@@ -63,14 +70,25 @@ impl<'a> Scratch<'a> {
     }
 
     /// Admit a growth of `bytes` against the live storage bound before it is
-    /// made. The lease is released at once: the bytes of a retained result
-    /// belong to the owner that keeps it.
+    /// made. The bytes stay reserved until this scratch is dropped.
     #[implements("FR-137-AC-4")]
     pub(crate) fn allocation(&self, bytes: usize) -> Result<(), Stop> {
         self.poll()?;
         let bytes = u64::try_from(bytes).map_err(|_| StorageFailure::Capacity)?;
-        drop(self.storage.reserve(bytes)?);
-        Ok(())
+        let mut slot = self.lease.borrow_mut();
+        match slot.as_mut() {
+            Some(lease) => {
+                let total = lease
+                    .bytes()
+                    .checked_add(bytes)
+                    .ok_or(StorageFailure::Capacity)?;
+                lease.resize(total)
+            }
+            None => {
+                *slot = Some(self.storage.reserve(bytes)?);
+                Ok(())
+            }
+        }
     }
 
     #[implements("FR-137-AC-4")]
@@ -80,7 +98,8 @@ impl<'a> Scratch<'a> {
         else {
             return Ok(());
         };
-        self.allocation(bytes)?;
+        // The old buffer is released by the growth, so only the difference is new.
+        self.allocation(bytes - values.capacity() * core::mem::size_of::<T>())?;
         values
             .try_reserve_exact(additional)
             .map_err(|_| StorageFailure::Allocation(bytes))?;
