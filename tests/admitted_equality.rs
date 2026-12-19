@@ -1683,15 +1683,20 @@ fn a_checked_equality_copy_holds_every_enum_row_at_once() {
 fn a_checked_equality_copy_holds_units_and_enum_rows_at_once() {
     const COUNT: u64 = 32;
     let bounds = bounds();
+    let enum_only = minted(heavy_enum_descriptor(COUNT));
     let mut original = heavy_enum_descriptor(COUNT);
     original.units = affine_descriptor().units;
     let decision = minted(original);
-    let source = CheckedEquality::from_admitted_decision(&decision);
+    let rows = admitting_bound(|s| {
+        CheckedEquality::from_admitted_decision(&enum_only).checked_copy(&bounds, s)
+    });
     let units = admitting_bound(|s| decision.resolved_units().checked_copy(&bounds, s));
-    let all = admitting_bound(|s| source.checked_copy(&bounds, s));
+    let all = admitting_bound(|s| {
+        CheckedEquality::from_admitted_decision(&decision).checked_copy(&bounds, s)
+    });
     assert!(
-        all >= units + COUNT * 2000,
-        "the bound {all} covers the unit table's {units} and the {COUNT} case names together"
+        all >= rows + units,
+        "the bound {all} covers the rows' {rows} and the unit table's {units} together"
     );
 }
 
@@ -1703,7 +1708,9 @@ fn a_cancelled_checked_equality_copy_is_the_observed_cause() {
         let source = CheckedEquality::from_admitted_decision(&decision);
         let storage = storage();
         assert_eq!(
-            source.checked_copy(&cancelled(cause), &storage).unwrap_err(),
+            source
+                .checked_copy(&cancelled(cause), &storage)
+                .unwrap_err(),
             Stop::Cancelled { cause }
         );
         assert_eq!(storage.live(), 0);
