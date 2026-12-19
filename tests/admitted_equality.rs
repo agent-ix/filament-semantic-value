@@ -1668,13 +1668,21 @@ fn a_checked_equality_copy_equals_its_source() {
 #[test]
 fn a_checked_equality_copy_holds_every_enum_row_at_once() {
     const COUNT: u64 = 32;
+    const CASE_BYTES: u64 = 2004;
     let bounds = bounds();
-    let decision = minted(heavy_enum_descriptor(COUNT));
-    let source = CheckedEquality::from_admitted_decision(&decision);
-    let all = admitting_bound(|s| source.checked_copy(&bounds, s));
+    let bound_at = |count: u64| {
+        let decision = minted(heavy_enum_descriptor(count));
+        let source = CheckedEquality::from_admitted_decision(&decision);
+        admitting_bound(|s| source.checked_copy(&bounds, s))
+    };
+    let (fewer, more) = (bound_at(COUNT), bound_at(COUNT + 1));
+    let slot =
+        std::mem::size_of::<(VariantId, filament_semantic_value::enumeration::EnumValue)>() as u64;
     assert!(
-        all >= COUNT * 2000,
-        "the bound {all} covers the {COUNT} case names held together"
+        more - fewer >= CASE_BYTES + slot,
+        "one more row raised the bound by {}, less than its case name and row slot ({})",
+        more - fewer,
+        CASE_BYTES + slot
     );
 }
 
