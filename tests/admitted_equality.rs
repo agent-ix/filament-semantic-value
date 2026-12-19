@@ -1612,7 +1612,7 @@ fn heavy_enum_descriptor(count: u64) -> EqualityDecisionDescriptor {
             member: common::node(1000 + u64::try_from(position).unwrap()),
             ordered: false,
             position,
-            case,
+            case: case.into(),
         })
         .collect();
     original
@@ -1624,7 +1624,6 @@ fn admitting_bound<T>(run: impl Fn(&StorageBudget) -> Result<T, Stop>) -> u64 {
     let denied = |bound: u64| {
         let storage = StorageBudget::new(StorageClass::Workspace, bound);
         let result = run(&storage);
-        drop(result.as_ref().ok());
         let denied = match result {
             Ok(_) => false,
             Err(Stop::Physical(PhysicalStop::WorkspaceLimit { .. })) => true,
@@ -1681,15 +1680,18 @@ fn a_checked_equality_copy_holds_every_enum_row_at_once() {
 
 #[trace("FR-137-AC-4")]
 #[test]
-fn a_checked_equality_copy_reserves_its_unit_table() {
+fn a_checked_equality_copy_holds_units_and_enum_rows_at_once() {
+    const COUNT: u64 = 32;
     let bounds = bounds();
-    let decision = minted(affine_descriptor());
+    let mut original = heavy_enum_descriptor(COUNT);
+    original.units = affine_descriptor().units;
+    let decision = minted(original);
     let source = CheckedEquality::from_admitted_decision(&decision);
     let units = admitting_bound(|s| decision.resolved_units().checked_copy(&bounds, s));
     let all = admitting_bound(|s| source.checked_copy(&bounds, s));
     assert!(
-        all >= units,
-        "the bound {all} covers the unit table's {units}"
+        all >= units + COUNT * 2000,
+        "the bound {all} covers the unit table's {units} and the {COUNT} case names together"
     );
 }
 
