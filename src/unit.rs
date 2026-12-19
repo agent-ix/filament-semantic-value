@@ -556,6 +556,16 @@ pub enum NominalUnitForm {
 }
 
 impl NominalUnitNode {
+    /// Copy this node under the caller's bounds and storage budget.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds; no copied byte stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        self.copy(&Scratch::new(bounds, storage))
+    }
+
     /// Copy this node under the caller's bounds.
     pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         Ok(Self {

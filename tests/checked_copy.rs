@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Bounded copies of declarations and unit tables, and the environment
+//! extension built on them.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use filament_exact::{
+    CancelCause, Integer, NodeKey, PhysicalStop, Presence, Rational, Stop, StorageBudget, ValueType,
+};
+use filament_semantic_value::declaration::{
+    CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentError, EnvironmentFailure,
+    FieldDeclaration, FieldRef, ObjectTypeDeclaration, TypeEnvironment, TypeEnvironmentLimits,
+    UnionMemberDeclaration,
+};
+use filament_semantic_value::quantity::UnitTable;
+use filament_semantic_value::unit::{DimensionNode, NominalDeclaration, UnitGraph, UnitNode};
+use ix_trace_rs::trace;
+
+fn rat(numerator: i64, denominator: i64) -> Rational {
+    Rational::from_parts(
+        &Integer::from(numerator),
+        &Integer::from(denominator),
+        &common::bounds(),
+        &common::storage(),
+    )
+    .expect("fixture rational")
+}
+
+fn unit_node(target: Option<u64>, scale: i64) -> UnitNode {
+    UnitNode::checked(
+        common::node(1),
+        target.map(common::node),
+        rat(scale, 1),
+        rat(0, 1),
+        NominalDeclaration::default(),
+    )
+    .expect("fixture unit node")
+}
+
+fn table(second: bool) -> UnitTable {
+    let dimensions = BTreeMap::from([(
+        common::node(1),
+        DimensionNode::checked(vec![], NominalDeclaration::default()).expect("fixture dimension"),
+    )]);
+    let mut units = BTreeMap::from([(common::node(11), unit_node(None, 1))]);
+    if second {
+        units.insert(common::node(12), unit_node(Some(11), 1000));
+    }
+    let graph =
+        UnitGraph::from_checked_nodes(&dimensions, &units, &common::bounds(), &common::storage())
+            .expect("fixture graph");
+    UnitTable::declared(&graph, &common::bounds(), &common::storage()).expect("fixture table")
+}
+
+fn record(n: u64) -> CompositeDeclaration {
+    CompositeDeclaration::new(
+        common::node(n),
+        format!("Record{n}"),
+        CompositeShape::Record(vec![
+            FieldDeclaration::new("left", ValueType::Integer, Presence::Required),
+            FieldDeclaration::new(
+                "right",
+                common::option(ValueType::String),
+                Presence::Optional,
+            ),
+        ]),
+    )
+}
+
+fn union(n: u64) -> CompositeDeclaration {
+    CompositeDeclaration::new(
+        common::node(n),
+        format!("Union{n}"),
+        CompositeShape::Union(vec![
+            UnionMemberDeclaration::resolved(common::identifier("Empty"), vec![]),
+            UnionMemberDeclaration::resolved(
+                common::identifier("Pair"),
+                vec![ValueType::Integer, ValueType::String],
+            ),
+        ]),
+    )
+}
+
+fn tuple(n: u64, supertypes: Vec<NodeKey>) -> CompositeDeclaration {
+    CompositeDeclaration::new(
+        common::node(n),
+        format!("Tuple{n}"),
+        CompositeShape::Tuple(vec![
+            ValueType::Boolean,
+            ValueType::Composite(common::node(1)),
+        ]),
+    )
+    .with_supertypes(supertypes)
+}
+
+fn object(n: u64, supertype: Option<u64>) -> ObjectTypeDeclaration {
+    let mut field = FieldDeclaration::new("name", ValueType::String, Presence::Required);
+    if let Some(parent) = supertype {
+        field = field.with_redefines(FieldRef::new(common::effective(parent), "name"));
+    }
+    ObjectTypeDeclaration::new(common::effective(n), format!("Object{n}"), vec![field])
+        .with_supertypes(supertype.map(common::effective).into_iter().collect())
+}
+
+fn base() -> TypeEnvironment {
+    TypeEnvironment::bounded(
+        [record(1), union(2)],
+        [object(100, None)],
+        TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
+    )
+    .expect("fixture environment")
+    .with_units(table(false))
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn a_checked_copy_equals_its_source() {
+    let (bounds, storage) = (common::bounds(), common::storage());
+    for declaration in [record(1), union(2), tuple(3, vec![common::node(1)])] {
+        let copy = declaration.checked_copy(&bounds, &storage).unwrap();
+        assert_eq!(copy, declaration);
+        assert_eq!(copy.key(), declaration.key());
+    }
+    let object = object(101, Some(100));
+    assert_eq!(object.checked_copy(&bounds, &storage).unwrap(), object);
+    let field = FieldDeclaration::new("f", ValueType::Integer, Presence::Optional)
+        .with_redefines(FieldRef::new(common::effective(100), "f"));
+    assert_eq!(field.checked_copy(&bounds, &storage).unwrap(), field);
+    let member = UnionMemberDeclaration::resolved(common::identifier("M"), vec![ValueType::Bytes]);
+    assert_eq!(member.checked_copy(&bounds, &storage).unwrap(), member);
+    let units = table(true);
+    assert_eq!(units.checked_copy(&bounds, &storage).unwrap(), units);
+    for id in units.ids() {
+        let unit = units.get(id).unwrap();
+        assert_eq!(&unit.checked_copy(&bounds, &storage).unwrap(), unit);
+    }
+    let key = common::node(1);
+    let node = units.nominal_node(&key).unwrap();
+    assert_eq!(&node.checked_copy(&bounds, &storage).unwrap(), node);
+    assert_eq!(storage.live(), 0);
+}
+
+/// Sweep the storage bound upward: every refusal is a workspace limit
+/// that leaves nothing leased, and the bound that finally admits the copy
+/// reproduces its source.
+fn denied_until_it_fits<T: PartialEq + std::fmt::Debug>(
+    copy: impl Fn(&StorageBudget) -> Result<T, Stop>,
+    source: &T,
+) {
+    let mut denied = 0;
+    for bound in 0..1 << 14 {
+        let storage = common::storage_of(bound);
+        match copy(&storage) {
+            Ok(copied) => {
+                assert!(denied > 0, "some bound below the need denied the copy");
+                assert_eq!(&copied, source);
+                assert_eq!(storage.live(), 0);
+                return;
+            }
+            Err(Stop::Physical(PhysicalStop::WorkspaceLimit { .. })) => denied += 1,
+            Err(other) => panic!("expected a workspace limit, got {other:?}"),
+        }
+        assert_eq!(storage.live(), 0, "a denial retains no bytes");
+    }
+    panic!("no bound up to 16 KiB admitted the copy");
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn storage_denial_retains_no_bytes() {
+    let bounds = common::bounds();
+    let declaration = record(1);
+    denied_until_it_fits(|s| declaration.checked_copy(&bounds, s), &declaration);
+    let declaration = union(2);
+    denied_until_it_fits(|s| declaration.checked_copy(&bounds, s), &declaration);
+    let declaration = object(101, Some(100));
+    denied_until_it_fits(|s| declaration.checked_copy(&bounds, s), &declaration);
+    let units = table(true);
+    denied_until_it_fits(|s| units.checked_copy(&bounds, s), &units);
+}
+
+#[trace("FR-137-AC-5")]
+#[test]
+fn a_cancelled_handle_is_the_observed_cause() {
+    for cause in [CancelCause::Requested, CancelCause::Deadline] {
+        let cancel = filament_exact::Cancel::new();
+        cancel.cancel(cause);
+        let bounds = common::bounds_with(&cancel);
+        let storage = common::storage();
+        let stopped = Stop::Cancelled { cause };
+        assert_eq!(
+            record(1).checked_copy(&bounds, &storage).unwrap_err(),
+            stopped
+        );
+        assert_eq!(
+            object(100, None)
+                .checked_copy(&bounds, &storage)
+                .unwrap_err(),
+            stopped
+        );
+        assert_eq!(
+            table(true).checked_copy(&bounds, &storage).unwrap_err(),
+            stopped
+        );
+        let environment = base();
+        let error = environment
+            .extended(
+                [],
+                [],
+                UnitTable::default(),
+                TypeEnvironmentLimits::default(),
+                &bounds,
+                &storage,
+            )
+            .unwrap_err();
+        assert!(matches!(error, EnvironmentError::Stopped(stop) if stop == stopped));
+        assert_eq!(storage.live(), 0);
+    }
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn extended_admits_what_bounded_admits_on_the_union() {
+    let (bounds, storage) = (common::bounds(), common::storage());
+    let extended = base()
+        .extended(
+            [tuple(3, vec![])],
+            [object(101, Some(100))],
+            table(true),
+            TypeEnvironmentLimits::default(),
+            &bounds,
+            &storage,
+        )
+        .unwrap();
+    let whole = TypeEnvironment::bounded(
+        [record(1), union(2), tuple(3, vec![])],
+        [object(100, None), object(101, Some(100))],
+        TypeEnvironmentLimits::default(),
+        &bounds,
+        &storage,
+    )
+    .unwrap()
+    .with_units(table(true));
+    assert_eq!(extended, whole);
+    assert!(extended
+        .conforms(
+            &common::effective(101),
+            &common::effective(100),
+            &bounds,
+            &storage
+        )
+        .unwrap());
+    assert_eq!(storage.live(), 0);
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn extended_refuses_what_bounded_refuses_and_leaves_the_base_unchanged() {
+    let (bounds, storage) = (common::bounds(), common::storage());
+    let environment = base();
+    let error = environment
+        .extended(
+            [record(1)],
+            [],
+            UnitTable::default(),
+            TypeEnvironmentLimits::default(),
+            &bounds,
+            &storage,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        EnvironmentError::Failure(EnvironmentFailure::Refused(refusal))
+            if matches!(refusal.cause, DeclarationCause::DuplicateKey)
+    ));
+    assert_eq!(environment, base());
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn extended_storage_denial_retains_no_bytes() {
+    let bounds = common::bounds();
+    let environment = base();
+    let mut denied = 0;
+    for bound in (0..1 << 16).step_by(8) {
+        let storage = common::storage_of(bound);
+        let result = environment.extended(
+            [tuple(3, vec![])],
+            [object(101, Some(100))],
+            table(true),
+            TypeEnvironmentLimits::default(),
+            &bounds,
+            &storage,
+        );
+        assert_eq!(storage.live(), 0);
+        match result {
+            Ok(_) => {
+                assert!(denied > 0);
+                return;
+            }
+            Err(EnvironmentError::Stopped(Stop::Physical(PhysicalStop::WorkspaceLimit {
+                ..
+            }))) => denied += 1,
+            Err(other) => panic!("expected a workspace limit, got {other:?}"),
+        }
+    }
+    panic!("no bound up to 64 KiB admitted the extension");
+}

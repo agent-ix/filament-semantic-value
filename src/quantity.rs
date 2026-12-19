@@ -42,6 +42,16 @@ pub enum QuantityUnit {
 }
 
 impl QuantityUnit {
+    /// Copy this unit under the caller's bounds and storage budget.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds; no copied byte stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        self.copy(&Scratch::new(bounds, storage))
+    }
+
     /// Copy this unit under the caller's bounds.
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
     pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
@@ -275,6 +285,25 @@ impl UnitTable {
                 scratch.node(&node.key)?,
                 node.copy(&scratch)?,
             )?;
+        }
+        Ok(table)
+    }
+
+    /// Copy this table, every unit and nominal node, under the caller's
+    /// bounds and storage budget.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds; no copied byte stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        let mut table = Self::default();
+        for (id, unit) in self.units.iter() {
+            table.insert_held(scratch.unit_id(id)?, unit.copy(&scratch)?, &scratch)?;
+        }
+        for (key, node) in self.nominal.iter() {
+            scratch.insert(&mut table.nominal, scratch.node(key)?, node.copy(&scratch)?)?;
         }
         Ok(table)
     }
