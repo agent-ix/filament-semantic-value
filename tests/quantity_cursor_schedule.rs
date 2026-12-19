@@ -16,8 +16,8 @@ use filament_exact::{
     Quantity, Rational, RationalArithmetic, RoundingMode, ScalarLimits, UnitId,
 };
 use filament_semantic_value::quantity::{
-    compare_quantity, convert_quantity, evaluate_quantity_unit, QuantityOperation, QuantityTarget,
-    UnitTable,
+    compare_quantity, convert_quantity, evaluate_quantity_unit, QuantityFactor, QuantityOperation,
+    QuantityTarget, UnitTable,
 };
 use filament_semantic_value::unit::{DimensionNode, NominalDeclaration, UnitGraph, UnitNode};
 use filament_semantic_value::{accounting::GrantStop, declaration::CheckedValueError};
@@ -596,4 +596,116 @@ fn power_grants_one_identity_read_the_coherence_product_the_power_and_one_retent
     assert_eq!(cursor.pending().stream_ordinal, 1);
     assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(0));
     assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
+}
+
+#[trace("FR-137-AC-7")]
+#[test]
+fn scale_and_scale_div_grant_one_identity_read_the_arithmetic_and_one_retention_in_the_same_unit() {
+    let table = table();
+    let source = quantity(3, 12);
+    let integer = Integer::from(4_i64);
+    let ratio = rat(1, 2);
+    let cases: [(bool, QuantityFactor<'_>, Rational, Rational); 4] = [
+        (
+            true,
+            QuantityFactor::Integer(&integer),
+            rat(4, 1),
+            rat(12, 1),
+        ),
+        (true, QuantityFactor::Rational(&ratio), rat(1, 2), rat(3, 2)),
+        (
+            false,
+            QuantityFactor::Integer(&integer),
+            rat(4, 1),
+            rat(3, 4),
+        ),
+        (
+            false,
+            QuantityFactor::Rational(&ratio),
+            rat(1, 2),
+            rat(6, 1),
+        ),
+    ];
+    for (multiply, factor, as_rational, expected) in cases {
+        let arithmetic = if multiply {
+            RationalArithmetic::Multiply(&rat(3, 1), &as_rational)
+        } else {
+            RationalArithmetic::Divide(&rat(3, 1), &as_rational)
+        };
+        let work = grants(arithmetic);
+        // Events: 1 identity read, the arithmetic's blocks, the retention.
+        let events = 1 + work + 1;
+        let operand = table.resolve(&source).unwrap();
+        let operation = if multiply {
+            QuantityOperation::Scale(operand, factor)
+        } else {
+            QuantityOperation::ScaleDiv(operand, factor)
+        };
+        let mut exact = account(work, 1);
+        let mut cursor = exact.cursor();
+        let (outcome, _) =
+            evaluate_quantity_unit(operation, &mut cursor, &common::construction_event)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Completed(Quantity::new(expected, UnitId::declared(key(12))))
+        );
+        assert_eq!(cursor.pending().stream_ordinal, events);
+        let paid = cursor.snapshot();
+        assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(work));
+        assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(1));
+        assert_eq!(paid.consumed(LimitKind::UnitEdges), Some(0));
+
+        // One block short stops inside the arithmetic: the identity read and
+        // the earlier grants stay paid and nothing is retained.
+        assert!(work > 0, "the arithmetic carries work to fall short of");
+        {
+            let operand = table.resolve(&source).unwrap();
+            let operation = if multiply {
+                QuantityOperation::Scale(operand, factor)
+            } else {
+                QuantityOperation::ScaleDiv(operand, factor)
+            };
+            let mut short = account(work - 1, 1);
+            let mut cursor = short.cursor();
+            let result =
+                evaluate_quantity_unit(operation, &mut cursor, &common::construction_event);
+            assert!(
+                !matches!(result, Ok(Ok((Outcome::Completed(_), _)))),
+                "{result:?}"
+            );
+            assert_eq!(
+                cursor.snapshot().consumed(LimitKind::WorkUnits),
+                Some(work - 1)
+            );
+            assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
+        }
+    }
+}
+
+#[trace("FR-137-AC-7")]
+#[test]
+fn scale_div_by_zero_is_undefined_after_only_the_identity_read() {
+    let table = table();
+    let source = quantity(3, 11);
+    let (integer, rational) = (Integer::zero(), rat(0, 1));
+    for factor in [
+        QuantityFactor::Integer(&integer),
+        QuantityFactor::Rational(&rational),
+    ] {
+        let mut exact = account(u64::MAX, 1);
+        let mut cursor = exact.cursor();
+        let (outcome, _) = evaluate_quantity_unit(
+            QuantityOperation::ScaleDiv(table.resolve(&source).unwrap(), factor),
+            &mut cursor,
+            &common::construction_event,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Undefined(_)), "{outcome:?}");
+        assert_eq!(cursor.pending().stream_ordinal, 1);
+        assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(0));
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
+    }
 }

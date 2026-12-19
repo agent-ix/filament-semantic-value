@@ -663,6 +663,36 @@ pub enum QuantityOperation<'a> {
     Divide(UnitQuantity<'a>, UnitQuantity<'a>),
     /// `a ^ n` for a mathematical integer `n`.
     Power(UnitQuantity<'a>, &'a Integer),
+    /// `a * k` for an exact factor `k`, in the operand's own unit.
+    Scale(UnitQuantity<'a>, QuantityFactor<'a>),
+    /// `a / k` for an exact factor `k`, in the operand's own unit; a zero
+    /// `k` is `Undefined(DivisionByZero)`.
+    ScaleDiv(UnitQuantity<'a>, QuantityFactor<'a>),
+}
+
+/// The exact factor of a scale operation.
+#[derive(Clone, Copy, Debug)]
+pub enum QuantityFactor<'a> {
+    /// An integer factor.
+    Integer(&'a Integer),
+    /// A rational factor.
+    Rational(&'a Rational),
+}
+
+impl QuantityFactor<'_> {
+    fn is_zero(self) -> bool {
+        match self {
+            Self::Integer(value) => *value == Integer::zero(),
+            Self::Rational(value) => value.is_zero(),
+        }
+    }
+
+    fn to_rational(self) -> Cow<'static, Rational> {
+        match self {
+            Self::Integer(value) => Cow::Owned(Rational::from_integer(value.clone())),
+            Self::Rational(value) => Cow::Owned(value.clone()),
+        }
+    }
 }
 
 /// The value representation of an explicit conversion target.
@@ -1094,7 +1124,10 @@ fn evaluate_quantity_value_accounted<E>(
     accounting: &CheckedAccounting<'_, '_, E>,
 ) -> Result<Quantity, CheckedValueError<E>> {
     let (first, second) = match operation {
-        QuantityOperation::Negate(a) | QuantityOperation::Power(a, _) => (a, None),
+        QuantityOperation::Negate(a)
+        | QuantityOperation::Power(a, _)
+        | QuantityOperation::Scale(a, _)
+        | QuantityOperation::ScaleDiv(a, _) => (a, None),
         QuantityOperation::Add(a, b)
         | QuantityOperation::Subtract(a, b)
         | QuantityOperation::Multiply(a, b)
@@ -1125,6 +1158,15 @@ fn evaluate_quantity_value_accounted<E>(
                 RationalArithmetic::Multiply(&left, &right)
             } else {
                 RationalArithmetic::Divide(&left, &right)
+            };
+            rational_event_accounted(operation, accounting)?
+        }
+        QuantityOperation::Scale(a, factor) | QuantityOperation::ScaleDiv(a, factor) => {
+            let factor = factor.to_rational();
+            let operation = if matches!(operation, QuantityOperation::Scale(..)) {
+                RationalArithmetic::Multiply(a.value(), factor.as_ref())
+            } else {
+                RationalArithmetic::Divide(a.value(), factor.as_ref())
             };
             rational_event_accounted(operation, accounting)?
         }
@@ -1339,6 +1381,10 @@ fn type_check_native<E>(
     funding: &crate::native_funding::NativeFunding<'_, E>,
 ) -> Result<Result<QuantityUnit, IllTyped>, crate::native_funding::FundingFailure<E>> {
     let (unit_operation, a, b) = match operation {
+        QuantityOperation::Scale(operand, _) | QuantityOperation::ScaleDiv(operand, _) => {
+            funding.work(1)?;
+            return operand.unit.copy_native(funding).map(Ok);
+        }
         QuantityOperation::Negate(operand) => {
             funding.work(1)?;
             if operand.unit.is_affine() {
@@ -1493,10 +1539,12 @@ fn check_undefined(operation: QuantityOperation<'_>) -> Result<(), Stop> {
     let undefined = match operation {
         QuantityOperation::Negate(_) => false,
         QuantityOperation::Divide(_, divisor) => divisor.value().is_zero(),
+        QuantityOperation::ScaleDiv(_, factor) => factor.is_zero(),
         QuantityOperation::Power(base, exponent) => {
             base.value().is_zero() && exponent.is_negative()
         }
-        QuantityOperation::Add(..)
+        QuantityOperation::Scale(..)
+        | QuantityOperation::Add(..)
         | QuantityOperation::Subtract(..)
         | QuantityOperation::Multiply(..) => false,
     };
