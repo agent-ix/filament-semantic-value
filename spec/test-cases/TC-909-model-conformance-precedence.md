@@ -62,7 +62,7 @@ through FSV's strict entry points and its FSL-owned model-assembly boundary.
    `no-proof-form` despite any authored clause, before FSV finalization.
    Separately narrow a numeric interval or raise presence with an exposed
    writer; assert FSL requires the corresponding actual checked FR-146 fact.
-6. Call `new`, `bounded`, and `bounded_with_cancel` directly with invalid
+6. Call `bounded` directly with invalid
    target, undominated conflict, widening and duplicate effective-name
    fixtures. Compare each refusal with its established FSV cause. Inspect
    the FSL-owned interface for a public path from pending state to checking

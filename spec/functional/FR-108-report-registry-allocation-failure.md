@@ -49,7 +49,7 @@ a configured environment limit, and canonical identity-preimage allocation.
    attempt with the same declarations after removing the denial SHALL produce
    the same complete environment as an attempt with no prior denial.
 5. A storage failure SHALL NOT be converted into `InvalidDeclaration`,
-   `EnvironmentLimitKind::WorkUnits`, `EnvironmentLimitKind::AncestorSteps`,
+   `EnvironmentLimitKind::AncestorSteps`,
    `IdentityRefusal::Allocation`, cancellation, or a checked-invariant cause.
    Existing ceiling and input failures SHALL retain their original typed
    fields. Any public helper that projects

@@ -221,7 +221,7 @@ FR-119-AC-1 through FR-119-AC-26. This is a planned FSV counterpart of
    existing state view. Also run the existing row-limit, enumeration-error and
    partial-outcome cases to confirm the original `from_enumerator` behavior
    remains unchanged. Consume another normally exhausted outcome with
-   `into_owned_catalog`, then drop the source environment and outcome. Resolve
+   `into_catalog`, then drop the source environment and outcome. Resolve
    through a state view using the catalog's exposed environment: results must
    match a fresh manifest built with that environment, while a distinct
    environment reference remains `Undecidable`. Confirm a partial outcome

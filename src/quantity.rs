@@ -888,11 +888,12 @@ fn check_edges(count: usize, scratch: &Scratch<'_>) -> Result<(), Stop> {
     Ok(())
 }
 
-/// The sum of two edge counts, or the unrepresentable-size stop.
-fn edge_total(left: usize, right: usize) -> Result<usize, Stop> {
+/// The sum of two edge counts, or the unrepresentable-size stop at the
+/// caller's configured edge bound.
+fn edge_total(left: usize, right: usize, scratch: &Scratch<'_>) -> Result<usize, Stop> {
     left.checked_add(right).ok_or(Stop::ValueLimit {
         limit: LimitKind::UnitEdges,
-        bound: 0,
+        bound: scratch.bounds().limits().unit_edges,
         needed: Needed::Unrepresentable,
     })
 }
@@ -1104,7 +1105,10 @@ fn evaluate(
         }
         QuantityOperation::Multiply(a, b) | QuantityOperation::Divide(a, b) => {
             let (left_edges, right_edges) = (to_root(a.unit), to_root(b.unit));
-            check_edges(edge_total(left_edges.len(), right_edges.len())?, scratch)?;
+            check_edges(
+                edge_total(left_edges.len(), right_edges.len(), scratch)?,
+                scratch,
+            )?;
             let left = events(a.value(), left_edges, scratch)?;
             let right = events(b.value(), right_edges, scratch)?;
             let left = a.unit.in_compound(left, scratch)?;
@@ -1192,7 +1196,10 @@ fn convert(
         .iter()
         .rev()
         .map(|edge| (edge, Direction::Reverse));
-    check_edges(edge_total(source_edges.len(), target_edges.len())?, scratch)?;
+    check_edges(
+        edge_total(source_edges.len(), target_edges.len(), scratch)?,
+        scratch,
+    )?;
     let canonical = events(source.value(), source_edges, scratch)?;
     let canonical = match (source.unit, unit) {
         (QuantityUnit::Declared(_), QuantityUnit::Compound(_)) => {
@@ -1252,7 +1259,10 @@ fn compare(
 ) -> Result<core::cmp::Ordering, Stop> {
     scratch.poll()?;
     let (left_edges, right_edges) = (to_root(left.unit), to_root(right.unit));
-    check_edges(edge_total(left_edges.len(), right_edges.len())?, scratch)?;
+    check_edges(
+        edge_total(left_edges.len(), right_edges.len(), scratch)?,
+        scratch,
+    )?;
     let left = events(left.value(), left_edges, scratch)?;
     let right = events(right.value(), right_edges, scratch)?;
     compare_rationals(&left, &right, scratch)

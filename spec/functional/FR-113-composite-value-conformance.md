@@ -118,11 +118,11 @@ conformance.
     including a union value that carries that record's or tuple's key, at any
     depth. FSV declares no union shape in this requirement, so no declaration
     admits one.
-16. `TypeEnvironment::composite` and `conforms` SHALL poll the caller's cancellation handle before each key comparison in their native lookup and SHALL return the recorded `Stop::Cancelled` on cancellation, with the lookup stopped before that comparison.
+16. `TypeEnvironment::composite`, `conforms` and `composite_conforms` SHALL take the caller's `Bounds` and `StorageBudget`, poll the cancellation handle before each key comparison in their native lookup and SHALL return the recorded `Stop::Cancelled` on cancellation, with the lookup stopped before that comparison.
 17. A successful query SHALL preserve the result and comparison order of its native lookup, including union final-key resolution, reflexivity, and unknown-key behavior. The queries SHALL NOT estimate comparison counts or reproduce the lookup for the caller.
 18. `TypeEnvironment::bounded` SHALL take `Bounds` and `StorageBudget` and return `Result<_, EnvironmentError>`; native limits and declaration refusals retain their existing failures and cancellation is `Stop::Cancelled`.
 19. Environment admission SHALL NOT take a work ceiling or expose spent work.
-20. `ObjectTypeDeclaration::key_ref`, `TypeEnvironment::object_type_ref` and `TypeEnvironment::conforms_ref` SHALL let callers locate the original declaration and test conformance using borrowed identities, without cloning either key.
+20. `ObjectTypeDeclaration::key_ref`, `TypeEnvironment::object_type_ref` and `TypeEnvironment::conforms` SHALL let callers locate the original declaration and test conformance using borrowed identities, without cloning either key.
 21. `TypeEnvironment::runtime_type_is_representable` SHALL determine whether `runtime_type` can resolve a type without constructing a replacement type, wrapper, descriptor or declaration key, walking option, collection and map wrappers by reference with the same resolution policy as `runtime_type`. For every admitted input it SHALL equal `runtime_type(type).is_some()`. It polls cancellation per key comparison and reserves scratch from the storage budget; cancellation and allocation failure are the kernel `Stop`.
 
 ## Acceptance Criteria
@@ -137,7 +137,7 @@ conformance.
 | FR-113-AC-6 | A `Set<P>` or `Bag<P>` holding a `C` and a `P` of equal shared fields has two elements and is admitted. This vector rests on the filament-exact collection and equality behavior of FR-376 to FR-378. | Test (TC-913) |
 | FR-113-AC-7 | A `Reference<T>` inside an `Option` payload or collection element is admitted only when the reference's object type is `T` or conforms to `T`: an `Option<Reference<T>>` or `Sequence<Reference<T>>` holding a reference to a subtype object is admitted, and one holding a reference to an unrelated object type, or a supertype object at a subtype `T`, is refused although the recorded payload or element type matches. | Test (TC-913) |
 | FR-113-AC-8 | A union value whose declaration key is a record's or tuple's key is refused by `admits` at that composite type, at a record field typed by it, at a tuple position typed by it, and inside an `Option` payload. Record and tuple construction refuse a member holding it with `TypeMismatch`. | Test (TC-913) |
-| FR-113-AC-9 | A composite query polls cancellation before every key comparison in the native composite lookup, including union final-key resolution. | Test (TC-912) |
+| FR-113-AC-9 | A composite query, taking `Bounds` and `StorageBudget`, polls cancellation before every key comparison in the native composite lookup, including union final-key resolution. | Test (TC-912) |
 | FR-113-AC-10 | An object-conformance query polls cancellation before every key comparison in the native conformance lookup, including reflexive and proper-ancestor queries. | Test (TC-912) |
 | FR-113-AC-11 | A cancellation observed by a query is returned as the recorded `Stop::Cancelled` and prevents the refused comparison and all later comparisons. | Test (TC-912) |
 | FR-113-AC-12 | Composite and object-conformance queries preserve their native results and comparison order, including unknown-key behavior. | Test (TC-912) |
@@ -145,7 +145,7 @@ conformance.
 | FR-113-AC-14 | The `composite` and `conforms` methods share one lookup path. | Test (TC-912) |
 | FR-113-AC-15 | Environment admission takes no work ceiling and exposes no spent work. | Test (TC-912) |
 | FR-113-AC-16 | `bounded` returns the kernel `Stop::Cancelled` with the recorded cause for a cancelled handle, and preserves the typed environment limit and declaration refusals. | Test (TC-912) |
-| FR-113-AC-17 | A caller obtains the original declaration identity by reference, finds that declaration through `object_type_ref`, and calls `conforms_ref` without cloning either key. | Test (TC-912) |
+| FR-113-AC-17 | A caller obtains the original declaration identity by reference, finds that declaration through `object_type_ref`, and calls `conforms` with those borrowed identities without cloning either key. | Test (TC-912) |
 
 | FR-113-AC-18 | For primitive, nested Option/collection/map, record, tuple, sealed-union, unsealed-union and missing-declaration types, the representability query returns exactly whether `runtime_type` returns `Some`, without materializing resolved output. A cancellation or storage denial returns the kernel `Stop`, prevents subsequent comparisons or allocations, and an allocator failure stays distinguishable. | Test (TC-912) |
 

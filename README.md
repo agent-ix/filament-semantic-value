@@ -26,7 +26,7 @@ values, including the result of an operation that produces no value.
 | A raw number lacks | This crate adds | Module |
 | --- | --- | --- |
 | a unit | an exact magnitude plus a unit id, resolved through a unit table to a dimension and an exact conversion path to a canonical root; mismatched dimensions are refused before anything is computed | `quantity`, `unit` |
-| a stated way to end | every computation stops as completed, undefined, refused or stopped by a limit or cancellation (the kernel's outcome) | `stop` |
+| a stated way to end | every computation stops as completed, undefined, refused or stopped by a limit or cancellation (the kernel's `Outcome` and `Stop`) | `filament-exact` |
 | a record of what was dropped | a loss record for each rounding or IEEE conversion step, tied to the expression that produced it | `loss`, `location` |
 | a place | an origin (which declaration) and a child-index path inside it | `location` |
 | a declared shape | records, tuples, unions and model object types checked against a registry, with checked equality | `declaration`, `enumeration` |
@@ -78,7 +78,7 @@ bytes. A refusal of the declarations is `EnvironmentError::Failure`.
 | `containment`, `object_closure` | value graphs and object references |
 | `relationship_extent`, `supplied_membership` | model-supplied navigation extents and the accounting for membership checks |
 | `fairness`, `model_transition` | checked property and fairness values, and the applied operation a transition system steps by, in canonical RFC 8785 form |
-| `stop`, `loss`, `location` | how a computation ends, what it dropped, and where |
+| `loss`, `location` | what a computation dropped, and where |
 | `call`, `checking`, `definition`, `semantic_node` | refusal vocabularies and admission limits that callers and backends share |
 | `node_table` | shared `Debug` text that writes each structural node once; the `std` feature, on by default, turns sharing on |
 
