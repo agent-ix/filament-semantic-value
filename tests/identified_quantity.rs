@@ -249,8 +249,8 @@ fn carried_quantity_targets_map_exact_refusals_and_preserve_rounding() {
     assert!(matches!(
         &refusal,
         Refusal::InexactConversion {
-            target: InexactTarget::Decimal(_)
-        }
+            target: InexactTarget::Integer(t),
+        } if **t == support::interval(int(1), int(2))
     ));
     assert_eq!(refusal.code(), Some("inexact_conversion"));
     assert_eq!(refusal.cause(), Some("inexact-conversion"));
@@ -331,8 +331,8 @@ fn carried_refusals_precede_membership_without_changing_legacy_targets() {
     assert!(matches!(
         &refusal,
         Refusal::InexactDecimal {
-            target: InexactTarget::Decimal(_)
-        }
+            target: InexactTarget::Integer(t),
+        } if **t == support::interval(int(1), int(2))
     ));
     assert_eq!(refusal.code(), Some("inexact_decimal"));
 
