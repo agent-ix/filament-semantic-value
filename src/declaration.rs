@@ -6205,6 +6205,153 @@ mod tests {
         )
     }
 
+    fn node(n: u64) -> NodeKey {
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        NodeKey::construct(
+            "fsv-test".into(),
+            vec![filament_exact::PathSegment::Text(format!("{n:020}"))],
+            0,
+            &bounds(&cancel),
+            &storage,
+        )
+        .expect("fixture node")
+    }
+
+    fn sealed_shape() -> TypeEnvironment {
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        let bounds = bounds(&cancel);
+        let identifier = |name: &str| {
+            Identifier::construct(name.into(), &bounds, &storage).expect("fixture identifier")
+        };
+        let member = |name: &str| {
+            UnionMember::construct(node(40), name.into(), &bounds, &storage)
+                .expect("fixture binding")
+        };
+        let shape = CompositeDeclaration::new(
+            node(1),
+            "Shape",
+            CompositeShape::Union(vec![
+                UnionMemberDeclaration::resolved(identifier("Empty"), vec![]),
+                UnionMemberDeclaration::resolved(identifier("Rect"), vec![ValueType::Integer]),
+            ]),
+        );
+        let mut types = TypeEnvironment::bounded(
+            [shape],
+            [],
+            TypeEnvironmentLimits::default(),
+            &bounds,
+            &storage,
+        )
+        .expect("fixture environment");
+        types
+            .seal_union_verified(
+                node(1),
+                node(40),
+                vec![member("Empty"), member("Rect")],
+                &bounds,
+                &storage,
+            )
+            .expect("fixture seal");
+        types
+    }
+
+    /// Run `walk` with a poll callback that counts its calls and trips the
+    /// handle on call `trip`. Returns the walk's result and the call count.
+    fn tripped_at<T>(
+        trip: Option<usize>,
+        walk: impl FnOnce(&mut dyn FnMut() -> Result<(), Stop>) -> Result<T, Stop>,
+    ) -> (Result<T, Stop>, usize) {
+        let cancel = Cancel::new();
+        let bounds = bounds(&cancel);
+        let calls = core::cell::Cell::new(0_usize);
+        let result = walk(&mut || {
+            let seen = calls.get();
+            calls.set(seen + 1);
+            if trip == Some(seen) {
+                cancel.cancel(CancelCause::Requested);
+            }
+            bounds.poll()
+        });
+        (result, calls.get())
+    }
+
+    /// A handle tripped inside the poll callback at link `k` of a deep
+    /// comparison stops it at that link: the callback ran exactly `k + 1`
+    /// times and the stop is the recorded cause, not a verdict.
+    #[trace("FR-137-AC-5")]
+    #[test]
+    fn a_handle_tripped_at_any_link_stops_the_type_walk_there() {
+        let types = sealed_shape();
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        let bounds = bounds(&cancel);
+        let nested = |depth| {
+            (0..depth).fold(ValueType::Boolean, |inner, _| {
+                ValueType::option(inner, &bounds, &storage).expect("fixture option")
+            })
+        };
+        let (left, right) = (nested(6), nested(6));
+        let walk = |before: &mut dyn FnMut() -> Result<(), Stop>| {
+            types.same_type_with_comparison(
+                &left,
+                &right,
+                &mut || before(),
+                &mut |a, b| Ok(a.cmp(b)),
+                &mut |a, b| Ok(a == b),
+            )
+        };
+        let (done, total) = tripped_at(None, walk);
+        assert_eq!(done, Ok(true));
+        assert!(total >= 7, "one poll per link, the leaf included");
+        for k in 0..total {
+            let (result, calls) = tripped_at(Some(k), walk);
+            assert_eq!(
+                result,
+                Err(Stop::Cancelled {
+                    cause: CancelCause::Requested
+                }),
+                "trip at {k}"
+            );
+            assert_eq!(calls, k + 1, "no probe after the trip at {k}");
+        }
+    }
+
+    /// The same for each ordered-index probe of a union-member lookup.
+    #[trace("FR-137-AC-5")]
+    #[test]
+    fn a_handle_tripped_at_any_probe_stops_the_union_lookup_there() {
+        let types = sealed_shape();
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        let bounds = bounds(&cancel);
+        let variant =
+            VariantId::construct(node(40), "Rect".into(), &bounds, &storage).expect("variant");
+        let handle = node(40);
+        let walk = |before: &mut dyn FnMut() -> Result<(), Stop>| {
+            types
+                .union_member_ref_with_comparison(
+                    &handle,
+                    &variant,
+                    &mut || before(),
+                    &mut |a, b| Ok(a.cmp(b)),
+                    &mut |a, b| Ok(a.cmp(b)),
+                )
+                .map(|found| found.map(|(position, _)| position))
+        };
+        let (done, total) = tripped_at(None, walk);
+        assert_eq!(done, Ok(Some(1)));
+        assert!(total >= 3, "handle, key and member probes poll");
+        for k in 0..total {
+            let (result, calls) = tripped_at(Some(k), walk);
+            assert_eq!(
+                result,
+                Err(Stop::Cancelled {
+                    cause: CancelCause::Requested
+                }),
+                "trip at {k}"
+            );
+            assert_eq!(calls, k + 1, "no probe after the trip at {k}");
+        }
+    }
+
     fn chain() -> Vec<ObjectTypeDeclaration> {
         vec![
             object(1, &[]),
