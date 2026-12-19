@@ -90,7 +90,14 @@ fn assert_public_results(name: &str, parents: &[&[usize]], environment: &TypeEnv
         for (parent, reachable) in row.iter().copied().enumerate() {
             // Each query rebuilds equal identities independently of registry input.
             assert_eq!(
-                environment.conforms(key(child), key(parent)),
+                environment
+                    .conforms(
+                        &key(child),
+                        &key(parent),
+                        &common::bounds(),
+                        &common::storage()
+                    )
+                    .unwrap(),
                 reachable,
                 "{name}: {child} conforms to {parent}"
             );
@@ -299,6 +306,8 @@ fn duplicate_parent_edges_admit_and_conform() {
             &common::storage(),
         )
         .expect("duplicate parent admits");
-        assert!(environment.conforms(key(1), key(0)));
+        assert!(environment
+            .conforms(&key(1), &key(0), &common::bounds(), &common::storage())
+            .unwrap());
     }
 }

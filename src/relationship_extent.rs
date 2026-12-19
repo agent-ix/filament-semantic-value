@@ -83,7 +83,7 @@ fn conforms(
     sup: &EffectiveId,
 ) -> Result<bool, Stop> {
     scratch.poll()?;
-    Ok(types.conforms(sub.clone(), sup.clone()))
+    types.conforms_in(sub, sup, scratch)
 }
 
 /// Heap sort with one cancellation poll per step, so a stop is observed

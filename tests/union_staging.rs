@@ -146,7 +146,12 @@ fn union(
 fn assert_unsealed(env: &TypeEnvironment) {
     assert_eq!(env.union_key(key(1)), None);
     assert_eq!(env.union_handle(key(40)), None);
-    let CompositeShape::Union(members) = env.composite(key(1)).unwrap().shape() else {
+    let CompositeShape::Union(members) = env
+        .composite(&key(1), &common::bounds(), &common::storage())
+        .unwrap()
+        .unwrap()
+        .shape()
+    else {
         panic!("union registry required");
     };
     assert!(members.iter().all(|member| member.member().is_none()));
@@ -157,7 +162,10 @@ fn assert_unsealed(env: &TypeEnvironment) {
 #[test]
 fn resolved_topology_is_visible_and_unsealed_union_grants_nothing() {
     let env = env([shape()]);
-    let (position, rect) = env.union_member_named(key(1), "Rect").unwrap();
+    let (position, rect) = env
+        .union_member_named(&key(1), "Rect", &common::bounds(), &common::storage())
+        .unwrap()
+        .unwrap();
     assert_eq!(position, 1);
     assert_eq!(rect.identifier(), "Rect");
     assert_eq!(rect.positions(), &[ValueType::Integer, ValueType::Integer]);
@@ -237,7 +245,9 @@ fn sealed_union_final_key_never_admits_a_record_or_tuple_carrier() {
             }
         }
     }
-    assert!(!env.composite_conforms(key(40), key(40)));
+    assert!(!env
+        .composite_conforms(&key(40), &key(40), &common::bounds(), &common::storage())
+        .unwrap());
 }
 
 /// Trace: FR-321-AC-1, FR-115-AC-2
@@ -249,7 +259,13 @@ fn sealed_union_carrier_is_admitted_by_handle_and_final_key() {
     seal(&mut env, key(1), key(40), bindings(key(40))).unwrap();
     assert_eq!(env.union_key(key(1)), Some(key(40)));
     assert_eq!(env.union_handle(key(40)), Some(key(1)));
-    assert_eq!(env.composite(key(40)).unwrap().key(), key(1));
+    assert_eq!(
+        env.composite(&key(40), &common::bounds(), &common::storage())
+            .unwrap()
+            .unwrap()
+            .key(),
+        key(1)
+    );
     let (position, rect) = env.union_member(key(40), variant(key(40), "Rect")).unwrap();
     assert_eq!(position, 1);
     assert_eq!(rect.member().unwrap().declaration(), &key(40));
@@ -1009,13 +1025,19 @@ fn full_size_resolved_registry_can_be_sealed_without_replacing_topology() {
                 "Wide",
                 CompositeShape::Union(members),
             )]);
-            let CompositeShape::Union(members) = env.composite(key(1)).unwrap().shape() else {
+            let CompositeShape::Union(members) = env
+                .composite(&key(1), &common::bounds(), &common::storage())
+                .unwrap()
+                .unwrap()
+                .shape()
+            else {
                 panic!("resolved union required");
             };
             assert_eq!(members.len(), 5_000);
             assert!(members.iter().all(|member| member.member().is_none()));
             assert_eq!(
-                env.union_member_named(key(1), "Deep")
+                env.union_member_named(&key(1), "Deep", &common::bounds(), &common::storage())
+                    .unwrap()
                     .unwrap()
                     .1
                     .positions(),
@@ -1044,7 +1066,8 @@ fn full_size_resolved_registry_can_be_sealed_without_replacing_topology() {
                 4_999
             );
             assert_eq!(
-                env.union_member_named(key(1), "Deep")
+                env.union_member_named(&key(1), "Deep", &common::bounds(), &common::storage())
+                    .unwrap()
                     .unwrap()
                     .1
                     .positions(),
@@ -1055,7 +1078,13 @@ fn full_size_resolved_registry_can_be_sealed_without_replacing_topology() {
                 expected = common::option(expected);
             }
             assert_eq!(runtime(&env, &deep()), Some(expected));
-            assert_eq!(env.composite(key(40)).unwrap().key(), key(1));
+            assert_eq!(
+                env.composite(&key(40), &common::bounds(), &common::storage())
+                    .unwrap()
+                    .unwrap()
+                    .key(),
+                key(1)
+            );
         })
         .unwrap()
         .join()

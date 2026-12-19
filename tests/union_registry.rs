@@ -148,7 +148,10 @@ fn native_union_positions_preserve_released_leaf_kinds_and_equality() {
 #[test]
 fn ordered_resolution_and_real_construction_validate_positions() {
     let env = env([shape()]);
-    let (position, rect) = env.union_member_named(key(1), "Rect").unwrap();
+    let (position, rect) = env
+        .union_member_named(&key(1), "Rect", &common::bounds(), &common::storage())
+        .unwrap()
+        .unwrap();
     assert_eq!(position, 0);
     assert_eq!(rect.positions(), &[ValueType::Integer, ValueType::Integer]);
     assert_eq!(rect.member().unwrap().variant(), &variant(key(1), "Rect"));
@@ -158,7 +161,10 @@ fn ordered_resolution_and_real_construction_validate_positions() {
             .0,
         1
     );
-    assert!(env.union_member_named(key(1), "rect").is_none());
+    assert!(env
+        .union_member_named(&key(1), "rect", &common::bounds(), &common::storage())
+        .unwrap()
+        .is_none());
     let empty = union(&env, key(1), "Empty", vec![]);
     assert_eq!(environment::occurrences(&empty), Integer::one());
     let value = union(&env, key(1), "Rect", vec![integer(2), integer(3)]);
@@ -252,7 +258,9 @@ fn record_and_tuple_carriers_are_not_admitted_at_a_union_type() {
             &optional
         ));
     }
-    assert!(!env.composite_conforms(key(1), key(1)));
+    assert!(!env
+        .composite_conforms(&key(1), &key(1), &common::bounds(), &common::storage())
+        .unwrap());
 }
 
 /// Trace: FR-321-AC-1
@@ -450,11 +458,22 @@ fn five_thousand_members_and_thousand_options_admit_and_a_small_storage_bound_st
                 )]
             };
             let env = env(declarations());
-            let CompositeShape::Union(members) = env.composite(key(1)).unwrap().shape() else {
+            let CompositeShape::Union(members) = env
+                .composite(&key(1), &common::bounds(), &common::storage())
+                .unwrap()
+                .unwrap()
+                .shape()
+            else {
                 panic!("union registry required");
             };
             assert_eq!(members.len(), 5_000);
-            assert_eq!(env.union_member_named(key(1), "Deep").unwrap().0, 4_999);
+            assert_eq!(
+                env.union_member_named(&key(1), "Deep", &common::bounds(), &common::storage())
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                4_999
+            );
 
             let small = StorageBudget::new(StorageClass::Workspace, 1024);
             let Err(EnvironmentError::Stopped(Stop::Physical(PhysicalStop::WorkspaceLimit {

@@ -74,7 +74,10 @@ fn node_components_separate_dimension_unit_composite_and_enum_lookups() {
 
     assert!(graph.dimension(admitted.clone()).is_some());
     assert!(graph.unit(unit.clone()).is_some());
-    assert!(types.composite(admitted.clone()).is_some());
+    assert!(types
+        .composite(&admitted, &bounds, &storage)
+        .unwrap()
+        .is_some());
     assert!(enum_index
         .resolve(
             &VariantId::construct(admitted.clone(), "Case".into(), &bounds, &storage).unwrap(),
@@ -90,7 +93,10 @@ fn node_components_separate_dimension_unit_composite_and_enum_lookups() {
         common::node_parts("P", "same", 2),
     ] {
         assert!(graph.dimension(foreign.clone()).is_none());
-        assert!(types.composite(foreign.clone()).is_none());
+        assert!(types
+            .composite(&foreign, &bounds, &storage)
+            .unwrap()
+            .is_none());
         assert!(enum_index
             .resolve(
                 &VariantId::construct(foreign.clone(), "Case".into(), &bounds, &storage).unwrap(),
@@ -134,8 +140,12 @@ fn effective_components_separate_object_and_reference_checks() {
     assert!(types.object_type(admitted.clone()).is_some());
     for key in foreign {
         assert!(types.object_type(key.clone()).is_none());
-        assert!(!types.conforms(key.clone(), admitted.clone()));
-        assert!(!types.conforms(admitted.clone(), key.clone()));
+        assert!(!types
+            .conforms(&key, &admitted, &common::bounds(), &common::storage())
+            .unwrap());
+        assert!(!types
+            .conforms(&admitted, &key, &common::bounds(), &common::storage())
+            .unwrap());
         let refusal = environment::try_environment(
             [CompositeDeclaration::new(
                 common::node_parts("P", "record", 1),

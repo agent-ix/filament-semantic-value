@@ -122,7 +122,10 @@ fn clock_union_data_shape_round_trips_without_a_payload_placeholder() {
     let key = common::node(4);
     let mut values = Vec::new();
     for (expected_position, name) in ["Armed", "Idle"].into_iter().enumerate() {
-        let (position, member) = environment.union_member_named(key.clone(), name).unwrap();
+        let (position, member) = environment
+            .union_member_named(&key, name, &common::bounds(), &common::storage())
+            .unwrap()
+            .unwrap();
         assert_eq!(position, expected_position);
         assert!(member.positions().is_empty());
         let binding = member.member().unwrap();
@@ -307,7 +310,11 @@ fn clock_record_data_shape_round_trips_only_its_named_data_field() {
         panic!("Timer retains only its data field n");
     };
     assert_eq!(n, &Integer::from(3_i64));
-    let CompositeShape::Record(declared) = environment.composite(key.clone()).unwrap().shape()
+    let CompositeShape::Record(declared) = environment
+        .composite(&key, &common::bounds(), &common::storage())
+        .unwrap()
+        .unwrap()
+        .shape()
     else {
         panic!("Timer remains a record");
     };

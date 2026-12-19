@@ -784,7 +784,7 @@ impl PendingTypeEnvironment<'_> {
         sup: EffectiveId,
     ) -> Result<bool, PendingFieldFailure> {
         self.scratch.poll()?;
-        Ok(self.environment.conforms(sub, sup))
+        Ok(self.environment.conforms_in(&sub, &sup, &self.scratch)?)
     }
 
     /// Read only a field declared directly by `owner`. Inherited and
@@ -2331,25 +2331,29 @@ impl TypeEnvironment {
     pub fn units(&self) -> &UnitTable {
         &self.units
     }
-
-    /// The admitted record or tuple declaration with this key.
-    #[implements("FR-113-AC-14")]
-    pub fn composite(&self, key: NodeKey) -> Option<&CompositeDeclaration> {
-        match self.composite_with_work_ref(&key, &mut || Ok::<(), core::convert::Infallible>(())) {
-            Ok(declaration) => declaration,
-            Err(never) => match never {},
-        }
-    }
-
-    /// Look up a composite by borrowed identity while charging the caller
-    /// immediately before each native ordered-index comparison.
-    #[implements("FR-113-AC-18")]
-    fn composite_with_work_ref<Error>(
+    /// The admitted record or tuple declaration with this key, polling the
+    /// caller's cancellation handle before each key comparison.
+    /// # Errors
+    /// The kernel stop of a cancelled operation.
+    #[implements("FR-113-AC-9", "FR-113-AC-14")]
+    pub fn composite(
         &self,
         key: &NodeKey,
-        before_comparison: &mut impl FnMut() -> Result<(), Error>,
-    ) -> Result<Option<&CompositeDeclaration>, Error> {
-        self.composite_with_comparison(key, before_comparison, &mut |a, b| Ok(a.cmp(b)))
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Option<&CompositeDeclaration>, Stop> {
+        self.composite_in(key, &Scratch::new(bounds, storage))
+    }
+
+    #[implements("FR-113-AC-9", "FR-113-AC-14")]
+    pub(crate) fn composite_in(
+        &self,
+        key: &NodeKey,
+        scratch: &Scratch<'_>,
+    ) -> Result<Option<&CompositeDeclaration>, Stop> {
+        self.composite_with_comparison(key, &mut || scratch.poll(), &mut |a, b| {
+            scratch.compare(a, b)
+        })
     }
 
     #[implements("FR-137-AC-1", "FR-137-AC-5")]
@@ -2398,33 +2402,34 @@ impl TypeEnvironment {
     /// (`sub == sup` always conforms), or `sup` is a proper ancestor of
     /// `sub` in the admitted supertypes graph. `false` for either key
     /// outside this environment's own admitted object types, never a panic.
-    #[implements("FR-113-AC-14")]
-    pub fn conforms(&self, sub: EffectiveId, sup: EffectiveId) -> bool {
-        self.conforms_ref(&sub, &sup)
-    }
-
-    fn conforms_ref(&self, sub: &EffectiveId, sup: &EffectiveId) -> bool {
-        let mut no_work = || Ok::<(), core::convert::Infallible>(());
-        match self.conforms_ref_with_work(sub, sup, &mut no_work) {
-            Ok(conforms) => conforms,
-            Err(never) => match never {},
-        }
-    }
-
-    #[implements("FR-106-AC-16", "FR-106-AC-17")]
-    fn conforms_ref_with_work<Error>(
+    /// The caller's cancellation handle is polled before each key comparison.
+    /// # Errors
+    /// The kernel stop of a cancelled operation.
+    #[implements("FR-113-AC-10", "FR-113-AC-14", "FR-113-AC-17")]
+    pub fn conforms(
         &self,
         sub: &EffectiveId,
         sup: &EffectiveId,
-        before_comparison: &mut impl FnMut() -> Result<(), Error>,
-    ) -> Result<bool, Error> {
-        self.conforms_ref_with_comparison(sub, sup, before_comparison, &mut |left, right| {
-            Ok(left.cmp(right))
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<bool, Stop> {
+        self.conforms_in(sub, sup, &Scratch::new(bounds, storage))
+    }
+
+    #[implements("FR-113-AC-10")]
+    pub(crate) fn conforms_in(
+        &self,
+        sub: &EffectiveId,
+        sup: &EffectiveId,
+        scratch: &Scratch<'_>,
+    ) -> Result<bool, Stop> {
+        self.conforms_ref_with_comparison(sub, sup, &mut || scratch.poll(), &mut |left, right| {
+            scratch.compare(left, right)
         })
     }
 
-    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
-    fn conforms_ref_with_comparison<E>(
+    #[implements("FR-106-AC-17", "FR-113-AC-10", "FR-137-AC-1", "FR-137-AC-5")]
+    pub(crate) fn conforms_ref_with_comparison<E>(
         &self,
         sub: &EffectiveId,
         sup: &EffectiveId,
@@ -2442,31 +2447,25 @@ impl TypeEnvironment {
     /// Whether composite declaration `sub` conforms to `sup`: reflexive, or
     /// `sup` is in `sub`'s admitted transitive composite-supertype closure.
     /// Unknown unequal keys never conform, and a union declaration never conforms
-    /// to or from anything.
-    pub fn composite_conforms(&self, sub: NodeKey, sup: NodeKey) -> bool {
-        self.composite_conforms_ref(&sub, &sup)
-    }
-
-    #[implements("FR-106-AC-16", "FR-106-AC-17")]
-    fn composite_conforms_ref(&self, sub: &NodeKey, sup: &NodeKey) -> bool {
-        match self.composite_conforms_ref_with_work(sub, sup, &mut || {
-            Ok::<_, core::convert::Infallible>(())
-        }) {
-            Ok(conforms) => conforms,
-            Err(never) => match never {},
-        }
-    }
-
+    /// to or from anything. The caller's cancellation handle is polled before
+    /// each key comparison.
+    /// # Errors
+    /// The kernel stop of a cancelled operation.
     #[implements("FR-106-AC-17")]
-    fn composite_conforms_ref_with_work<E>(
+    pub fn composite_conforms(
         &self,
         sub: &NodeKey,
         sup: &NodeKey,
-        before: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<bool, E> {
-        self.composite_conforms_ref_with_comparison(sub, sup, before, &mut |left, right| {
-            Ok(left.cmp(right))
-        })
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<bool, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        self.composite_conforms_ref_with_comparison(
+            sub,
+            sup,
+            &mut || scratch.poll(),
+            &mut |left, right| scratch.compare(left, right),
+        )
     }
 
     #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
@@ -2921,7 +2920,9 @@ impl TypeEnvironment {
         key: &NodeKey,
         before_comparison: &mut impl FnMut() -> Result<(), Error>,
     ) -> Result<Option<&NodeKey>, Error> {
-        let Some(declaration) = self.composite_with_work_ref(key, before_comparison)? else {
+        let Some(declaration) =
+            self.composite_with_comparison(key, before_comparison, &mut |a, b| Ok(a.cmp(b)))?
+        else {
             return Ok(None);
         };
         match declaration.shape() {
@@ -3021,16 +3022,22 @@ impl TypeEnvironment {
     /// Resolve an authored member name to its topology, before or after sealing.
     pub fn union_member_named(
         &self,
-        declaration: NodeKey,
+        declaration: &NodeKey,
         name: &str,
-    ) -> Option<(usize, &UnionMemberDeclaration)> {
-        let Some(CompositeShape::Union(members)) = self.shape(declaration) else {
-            return None;
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Option<(usize, &UnionMemberDeclaration)>, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        let Some(CompositeShape::Union(members)) = self.shape(declaration, &scratch)? else {
+            return Ok(None);
         };
-        members
-            .iter()
-            .enumerate()
-            .find(|(_, member)| member.identifier() == name)
+        for (position, member) in members.iter().enumerate() {
+            scratch.poll()?;
+            if member.identifier() == name {
+                return Ok(Some((position, member)));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether `value_type` admits `value` under this environment's
@@ -4159,12 +4166,18 @@ impl TypeEnvironment {
         let Some(field) = table.field(attribute.identity) else {
             return Ok(None);
         };
-        let found = attribute.members.iter().find(|member| {
-            table.field(**member).is_some_and(|redefined| {
-                (field.presence == Presence::Optional && redefined.presence == Presence::Required)
-                    || !self.narrows(&field.value_type, &redefined.value_type)
-            })
-        });
+        let mut found = None;
+        for member in &attribute.members {
+            let Some(redefined) = table.field(*member) else {
+                continue;
+            };
+            if (field.presence == Presence::Optional && redefined.presence == Presence::Required)
+                || !self.narrows(&field.value_type, &redefined.value_type, scratch)?
+            {
+                found = Some(member);
+                break;
+            }
+        }
         match found {
             Some(member) => table.reference(*member, scratch),
             None => Ok(None),
@@ -4176,16 +4189,23 @@ impl TypeEnvironment {
     /// `wider` is declared: the same type, an `Int` interval within
     /// `Integer` or a wider interval, or a reference to a subtype of the
     /// parent reference's object type. Other pairs are refused.
-    fn narrows(&self, narrower: &ValueType, wider: &ValueType) -> bool {
-        match (narrower, wider) {
+    fn narrows(
+        &self,
+        narrower: &ValueType,
+        wider: &ValueType,
+        scratch: &Scratch<'_>,
+    ) -> Result<bool, Stop> {
+        Ok(match (narrower, wider) {
             (narrower, wider) if narrower == wider => true,
             (ValueType::Int(_), ValueType::Integer) => true,
             (ValueType::Int(inner), ValueType::Int(outer)) => {
                 outer.lower() <= inner.lower() && inner.upper() <= outer.upper()
             }
-            (ValueType::Reference(sub), ValueType::Reference(sup)) => self.conforms_ref(sub, sup),
+            (ValueType::Reference(sub), ValueType::Reference(sup)) => {
+                self.conforms_in(sub, sup, scratch)?
+            }
             _ => false,
-        }
+        })
     }
 
     /// Every object type's effective attribute set, flattened once.
@@ -4357,19 +4377,27 @@ impl TypeEnvironment {
                     .and_then(|slot| slots.get(*slot))
                     .map(|slot| &slot.owner)
             };
-            let properly = |sub: usize, sup: usize| match (owner(sub), owner(sup)) {
-                (Some(sub), Some(sup)) => sub != sup && self.conforms_ref(sub, sup),
-                _ => false,
+            let properly = |sub: usize, sup: usize| -> Result<bool, Stop> {
+                match (owner(sub), owner(sup)) {
+                    (Some(sub), Some(sup)) => {
+                        Ok(sub != sup && self.conforms_in(sub, sup, scratch)?)
+                    }
+                    _ => Ok(false),
+                }
             };
             let mut best = members.first().copied().unwrap_or(*root);
             for &member in members {
-                if properly(member, best) {
+                if properly(member, best)? {
                     best = member;
                 }
             }
-            let conflict = members
-                .iter()
-                .any(|&member| member != best && !properly(best, member));
+            let mut conflict = false;
+            for &member in members {
+                if member != best && !properly(best, member)? {
+                    conflict = true;
+                    break;
+                }
+            }
             let Some(&winner) = candidates.get(best) else {
                 continue;
             };
@@ -4460,7 +4488,8 @@ impl TypeEnvironment {
         bounds: &filament_exact::Bounds,
         storage: &filament_exact::StorageBudget,
     ) -> Result<Value, ConstructionError> {
-        let Some(CompositeShape::Record(declared)) = self.shape(declaration.clone()) else {
+        let scratch = Scratch::new(bounds, storage);
+        let Some(CompositeShape::Record(declared)) = self.shape(&declaration, &scratch)? else {
             return refused(Component::Value, ConstructionCause::UnknownDeclaration);
         };
         let slots = fill_slots(self, declared, fields, bounds, storage)?;
@@ -4480,7 +4509,7 @@ impl TypeEnvironment {
         storage: &filament_exact::StorageBudget,
     ) -> Result<Value, ConstructionError> {
         let scratch = Scratch::new(bounds, storage);
-        let declared = self.tuple_positions(declaration.clone(), positions.len())?;
+        let declared = self.tuple_positions(&declaration, positions.len(), &scratch)?;
         for (position, (value_type, value)) in declared.iter().zip(&positions).enumerate() {
             if !self.admits_checked(value_type, value, &scratch)? {
                 return refused(
@@ -4587,7 +4616,11 @@ impl TypeEnvironment {
         storage: &filament_exact::StorageBudget,
     ) -> Result<Outcome<Value>, ConstructionRefusal> {
         let scratch = Scratch::new(bounds, storage);
-        let Some(CompositeShape::Record(declared)) = self.shape(declaration.clone()) else {
+        let shape = match self.shape(&declaration, &scratch) {
+            Ok(shape) => shape,
+            Err(stop) => return Ok(Outcome::Stopped(stop)),
+        };
+        let Some(CompositeShape::Record(declared)) = shape else {
             return refuse(Component::Value, ConstructionCause::UnknownDeclaration);
         };
         let mut supplied = match match_names(declared, fields, &scratch) {
@@ -4637,7 +4670,10 @@ impl TypeEnvironment {
         storage: &filament_exact::StorageBudget,
     ) -> Result<Outcome<Value>, ConstructionRefusal> {
         let scratch = Scratch::new(bounds, storage);
-        let declared = self.tuple_positions(declaration.clone(), positions.len())?;
+        let declared = match self.tuple_positions(&declaration, positions.len(), &scratch) {
+            Ok(declared) => declared,
+            Err(error) => return into_outcome(Err(error)),
+        };
         into_outcome((|| -> Result<Value, ConstructionError> {
             let mut slots = scratch.vector(declared.len())?;
             for (value_type, expression) in declared.iter().zip(positions) {
@@ -4650,14 +4686,15 @@ impl TypeEnvironment {
 
     fn tuple_positions(
         &self,
-        declaration: NodeKey,
+        declaration: &NodeKey,
         supplied: usize,
-    ) -> Result<&[ValueType], ConstructionRefusal> {
-        let Some(CompositeShape::Tuple(declared)) = self.shape(declaration) else {
-            return refuse(Component::Value, ConstructionCause::UnknownDeclaration);
+        scratch: &Scratch<'_>,
+    ) -> Result<&[ValueType], ConstructionError> {
+        let Some(CompositeShape::Tuple(declared)) = self.shape(declaration, scratch)? else {
+            return refused(Component::Value, ConstructionCause::UnknownDeclaration);
         };
         if declared.len() != supplied {
-            return refuse(
+            return refused(
                 Component::Value,
                 ConstructionCause::WrongArity {
                     declared: declared.len(),
@@ -4668,8 +4705,12 @@ impl TypeEnvironment {
         Ok(declared)
     }
 
-    fn shape(&self, declaration: NodeKey) -> Option<&CompositeShape> {
-        self.composite(declaration).map(|d| &d.shape)
+    fn shape(
+        &self,
+        declaration: &NodeKey,
+        scratch: &Scratch<'_>,
+    ) -> Result<Option<&CompositeShape>, Stop> {
+        Ok(self.composite_in(declaration, scratch)?.map(|d| &d.shape))
     }
 }
 
@@ -5398,6 +5439,12 @@ impl TypeEnvironment {
         let (left_read, right_read) = (bounded_read(left_type), bounded_read(right_type));
         let left_type = left_read.as_ref().unwrap_or(left_type);
         let right_type = right_read.as_ref().unwrap_or(right_type);
+        let reference_conforms = match (left_type, right_type) {
+            (ValueType::Reference(l), ValueType::Reference(r)) => {
+                self.conforms_in(l, r, &scratch)? || self.conforms_in(r, l, &scratch)?
+            }
+            _ => false,
+        };
         let schedule = match (left_type, right_type) {
             (ValueType::Float(left), ValueType::Float(right)) if left == right => {
                 EqualitySchedule::Float
@@ -5447,9 +5494,7 @@ impl TypeEnvironment {
             // plan compares the two references' full identity whatever
             // their static types, so this admits more pairs and decides
             // none differently.
-            (ValueType::Reference(l), ValueType::Reference(r))
-                if self.conforms(l.clone(), r.clone()) || self.conforms(r.clone(), l.clone()) =>
-            {
+            (ValueType::Reference(l), ValueType::Reference(r)) if reference_conforms => {
                 EqualitySchedule::Plan
             }
             (l, r) if self.same_type(l, r) => EqualitySchedule::Plan,

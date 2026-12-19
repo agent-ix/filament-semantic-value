@@ -241,3 +241,14 @@ pub fn decimal_value(coefficient: i64, scale: u32) -> Value {
         .expect("the fixture fits its bounds"),
     )
 }
+
+/// An option whose payload the caller has already admitted, including a value
+/// more specific than the declared payload type.
+pub fn trusted_option_of(payload_type: ValueType, payload: Option<Value>) -> Value {
+    completed(OptionValue::construct_admitted(
+        payload_type,
+        payload,
+        &bounds(),
+        &storage(),
+    ))
+}
