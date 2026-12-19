@@ -120,7 +120,7 @@ impl Fixture {
     fn value(&self, key: &NodeKey, label: &str) -> Value {
         environment::trusted_slots(
             key.clone(),
-            vec![FieldValue::Present(Value::String(label.into()))],
+            vec![FieldValue::Present(common::string(label))],
         )
     }
 

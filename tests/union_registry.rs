@@ -156,7 +156,8 @@ fn ordered_resolution_and_real_construction_validate_positions() {
     assert_eq!(rect.positions(), &[ValueType::Integer, ValueType::Integer]);
     assert_eq!(rect.member().unwrap().variant(), &variant(key(1), "Rect"));
     assert_eq!(
-        env.union_member(key(1), variant(key(1), "Empty"))
+        env.union_member(&key(1), &variant(key(1), "Empty"), &common::bounds())
+            .unwrap()
             .unwrap()
             .0,
         1
@@ -847,4 +848,25 @@ fn registry_evaluation_orders_payloads_and_propagates_first_stop() {
         panic!("an empty member completes");
     };
     assert_eq!(environment::occurrences(&empty), Integer::one());
+}
+
+/// A sealed union-member lookup returns the recorded cancellation cause, never
+/// an absent member.
+#[trace("FR-137-AC-5")]
+#[test]
+fn a_cancelled_union_member_lookup_returns_its_stop() {
+    let env = env([shape()]);
+    let (owner, variant) = (key(1), variant(key(1), "Empty"));
+    assert!(env
+        .union_member(&owner, &variant, &common::bounds())
+        .unwrap()
+        .is_some());
+    for cause in [CancelCause::Requested, CancelCause::Deadline] {
+        let cancel = filament_exact::Cancel::new();
+        cancel.cancel(cause);
+        assert!(matches!(
+            env.union_member(&owner, &variant, &common::bounds_with(&cancel)),
+            Err(filament_exact::Stop::Cancelled { cause: actual }) if actual == cause
+        ));
+    }
 }

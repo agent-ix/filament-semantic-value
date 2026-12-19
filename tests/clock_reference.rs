@@ -230,14 +230,14 @@ fn membership_admits_clock_references_only_at_the_clock_reference_type() {
 
     assert!(clock_type().admits(&reference));
     assert!(!clock_type().admits(&object));
-    assert!(!clock_type().admits(&Value::String(place_text("c/d").as_str().into())));
+    assert!(!clock_type().admits(&common::string(place_text("c/d").as_str())));
     assert!(!clock_type().admits(&Value::Integer(Integer::from(1_i64))));
     assert!(!object_type.admits(&reference));
 
     assert_eq!(admit(&environment, &clock_type(), &reference).0, Ok(()));
     for refused in [
         object,
-        Value::String(place_text("c/d").as_str().into()),
+        common::string(place_text("c/d").as_str()),
         Value::Integer(Integer::from(1_i64)),
     ] {
         let (result, at) = admit(&environment, &clock_type(), &refused);
@@ -410,7 +410,7 @@ fn clock_references_add_no_object_closure_edge() {
     let map = |value: &Value| {
         from_admitted_map(
             MapType::new(ValueType::String, clock_type(), None).expect("leaf key admits"),
-            vec![(Value::String("k".into()), value.clone())],
+            vec![(common::string("k"), value.clone())],
         )
         .expect("map entries admit")
     };

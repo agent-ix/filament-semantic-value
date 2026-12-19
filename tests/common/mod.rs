@@ -105,6 +105,11 @@ pub fn storage() -> filament_exact::StorageBudget {
     storage_of(u64::MAX)
 }
 
+/// A native String value under unlimited bounds.
+pub fn string(text: &str) -> filament_exact::Value {
+    filament_exact::Value::string(text, &bounds(), &storage()).expect("fixture string admits")
+}
+
 /// `Option<payload>` type descriptor under unlimited bounds.
 pub fn option(payload: filament_exact::ValueType) -> filament_exact::ValueType {
     filament_exact::ValueType::option(payload, &bounds(), &storage()).expect("fixture option type")

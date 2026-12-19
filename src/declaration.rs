@@ -2629,28 +2629,30 @@ impl TypeEnvironment {
     /// Compare resolved types using the explicit sealed union handle/key join.
     /// Option, collection and map nesting is iterative; Record/Tuple identity
     /// is unchanged.
-    #[implements("FR-106-AC-17")]
-    pub fn same_type(&self, left: &ValueType, right: &ValueType) -> bool {
-        match self.same_type_with_work(left, right, &mut || Ok::<_, core::convert::Infallible>(()))
-        {
-            Ok(equal) => equal,
-            Err(never) => match never {},
-        }
-    }
-
-    #[implements("FR-106-AC-17")]
-    fn same_type_with_work<E>(
+    ///
+    /// The walk allocates nothing, so it takes the invocation's [`Bounds`] and
+    /// no storage budget; `Bounds` carries the cancellation handle, which is
+    /// polled before every link and every ordered-index probe. A cancelled
+    /// handle returns its own [`Stop`], never `false`.
+    #[implements("FR-106-AC-17", "FR-137-AC-5")]
+    pub fn same_type(
         &self,
         left: &ValueType,
         right: &ValueType,
-        before: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<bool, E> {
+        bounds: &Bounds,
+    ) -> Result<bool, Stop> {
         self.same_type_with_comparison(
             left,
             right,
-            before,
-            &mut |a, b| Ok(a.cmp(b)),
-            &mut |a, b| Ok(a == b),
+            &mut || bounds.poll(),
+            &mut |a, b| {
+                bounds.poll()?;
+                Ok(a.cmp(b))
+            },
+            &mut |a, b| {
+                bounds.poll()?;
+                Ok(a == b)
+            },
         )
     }
 
@@ -2934,42 +2936,28 @@ impl TypeEnvironment {
     }
 
     /// Resolve a member only after sealing, by internal handle or final key.
-    /// Returns declaration position and the same retained descriptor and binding.
+    /// Returns declaration position and the same retained descriptor and
+    /// binding. The lookup allocates nothing, so it takes the invocation's
+    /// [`Bounds`] and polls its cancellation handle before every probe.
+    #[implements("FR-106-AC-16", "FR-106-AC-17", "FR-137-AC-5")]
     pub fn union_member(
         &self,
-        declaration: NodeKey,
-        variant: VariantId,
-    ) -> Option<(usize, &UnionMemberDeclaration)> {
-        self.union_member_ref(&declaration, &variant)
-    }
-
-    #[implements("FR-106-AC-16", "FR-106-AC-17")]
-    fn union_member_ref(
-        &self,
         declaration: &NodeKey,
         variant: &VariantId,
-    ) -> Option<(usize, &UnionMemberDeclaration)> {
-        match self.union_member_ref_with_work(declaration, variant, &mut || {
-            Ok::<_, core::convert::Infallible>(())
-        }) {
-            Ok(member) => member,
-            Err(never) => match never {},
-        }
-    }
-
-    #[implements("FR-106-AC-17")]
-    fn union_member_ref_with_work<E>(
-        &self,
-        declaration: &NodeKey,
-        variant: &VariantId,
-        before: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<(usize, &UnionMemberDeclaration)>, E> {
+        bounds: &Bounds,
+    ) -> Result<Option<(usize, &UnionMemberDeclaration)>, Stop> {
         self.union_member_ref_with_comparison(
             declaration,
             variant,
-            before,
-            &mut |left, right| Ok(left.cmp(right)),
-            &mut |left, right| Ok(left.cmp(right)),
+            &mut || bounds.poll(),
+            &mut |left, right| {
+                bounds.poll()?;
+                Ok(left.cmp(right))
+            },
+            &mut |left, right| {
+                bounds.poll()?;
+                Ok(left.cmp(right))
+            },
         )
     }
 
@@ -4537,7 +4525,7 @@ impl TypeEnvironment {
         storage: &filament_exact::StorageBudget,
     ) -> Result<Value, ConstructionError> {
         let scratch = Scratch::new(bounds, storage);
-        let member = self.union_positions(declaration, variant, payload.len())?;
+        let member = self.union_positions(&declaration, &variant, payload.len(), bounds)?;
         for (position, (value_type, value)) in member.positions.iter().zip(&payload).enumerate() {
             if !self.admits_checked(value_type, value, &scratch)? {
                 return refused(
@@ -4566,7 +4554,11 @@ impl TypeEnvironment {
         storage: &filament_exact::StorageBudget,
     ) -> Result<Outcome<Value>, ConstructionRefusal> {
         let scratch = Scratch::new(bounds, storage);
-        let member = self.union_positions(declaration, variant, payload.len())?;
+        let member = match self.union_positions(&declaration, &variant, payload.len(), bounds) {
+            Ok(member) => member,
+            Err(ConstructionError::Refused(refusal)) => return Err(refusal),
+            Err(ConstructionError::Stopped(stop)) => return Ok(Outcome::Stopped(stop)),
+        };
         let Some(binding) = member.member() else {
             return refuse(Component::Value, ConstructionCause::TypeMismatch);
         };
@@ -4585,15 +4577,16 @@ impl TypeEnvironment {
 
     fn union_positions(
         &self,
-        declaration: NodeKey,
-        variant: VariantId,
+        declaration: &NodeKey,
+        variant: &VariantId,
         supplied: usize,
-    ) -> Result<&UnionMemberDeclaration, ConstructionRefusal> {
-        let Some((_, member)) = self.union_member(declaration, variant) else {
-            return refuse(Component::Value, ConstructionCause::TypeMismatch);
+        bounds: &filament_exact::Bounds,
+    ) -> Result<&UnionMemberDeclaration, ConstructionError> {
+        let Some((_, member)) = self.union_member(declaration, variant, bounds)? else {
+            return refused(Component::Value, ConstructionCause::TypeMismatch);
         };
         if member.positions.len() != supplied {
-            return refuse(
+            return refused(
                 Component::Value,
                 ConstructionCause::WrongArity {
                     declared: member.positions.len(),
@@ -5497,7 +5490,7 @@ impl TypeEnvironment {
             (ValueType::Reference(l), ValueType::Reference(r)) if reference_conforms => {
                 EqualitySchedule::Plan
             }
-            (l, r) if self.same_type(l, r) => EqualitySchedule::Plan,
+            (l, r) if self.same_type(l, r, bounds)? => EqualitySchedule::Plan,
             _ => return ill_typed(IllTypedCause::TypeMismatch),
         };
         // Retain only the compared enum declaration's own
@@ -6210,6 +6203,153 @@ mod tests {
             &bounds(&cancel),
             &storage,
         )
+    }
+
+    fn node(n: u64) -> NodeKey {
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        NodeKey::construct(
+            "fsv-test".into(),
+            vec![filament_exact::PathSegment::Text(format!("{n:020}"))],
+            0,
+            &bounds(&cancel),
+            &storage,
+        )
+        .expect("fixture node")
+    }
+
+    fn sealed_shape() -> TypeEnvironment {
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        let bounds = bounds(&cancel);
+        let identifier = |name: &str| {
+            Identifier::construct(name.into(), &bounds, &storage).expect("fixture identifier")
+        };
+        let member = |name: &str| {
+            UnionMember::construct(node(40), name.into(), &bounds, &storage)
+                .expect("fixture binding")
+        };
+        let shape = CompositeDeclaration::new(
+            node(1),
+            "Shape",
+            CompositeShape::Union(vec![
+                UnionMemberDeclaration::resolved(identifier("Empty"), vec![]),
+                UnionMemberDeclaration::resolved(identifier("Rect"), vec![ValueType::Integer]),
+            ]),
+        );
+        let mut types = TypeEnvironment::bounded(
+            [shape],
+            [],
+            TypeEnvironmentLimits::default(),
+            &bounds,
+            &storage,
+        )
+        .expect("fixture environment");
+        types
+            .seal_union_verified(
+                node(1),
+                node(40),
+                vec![member("Empty"), member("Rect")],
+                &bounds,
+                &storage,
+            )
+            .expect("fixture seal");
+        types
+    }
+
+    /// Run `walk` with a poll callback that counts its calls and trips the
+    /// handle on call `trip`. Returns the walk's result and the call count.
+    fn tripped_at<T>(
+        trip: Option<usize>,
+        walk: impl FnOnce(&mut dyn FnMut() -> Result<(), Stop>) -> Result<T, Stop>,
+    ) -> (Result<T, Stop>, usize) {
+        let cancel = Cancel::new();
+        let bounds = bounds(&cancel);
+        let calls = core::cell::Cell::new(0_usize);
+        let result = walk(&mut || {
+            let seen = calls.get();
+            calls.set(seen + 1);
+            if trip == Some(seen) {
+                cancel.cancel(CancelCause::Requested);
+            }
+            bounds.poll()
+        });
+        (result, calls.get())
+    }
+
+    /// A handle tripped inside the poll callback at link `k` of a deep
+    /// comparison stops it at that link: the callback ran exactly `k + 1`
+    /// times and the stop is the recorded cause, not a verdict.
+    #[trace("FR-137-AC-5")]
+    #[test]
+    fn a_handle_tripped_at_any_link_stops_the_type_walk_there() {
+        let types = sealed_shape();
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        let bounds = bounds(&cancel);
+        let nested = |depth| {
+            (0..depth).fold(ValueType::Boolean, |inner, _| {
+                ValueType::option(inner, &bounds, &storage).expect("fixture option")
+            })
+        };
+        let (left, right) = (nested(6), nested(6));
+        let walk = |before: &mut dyn FnMut() -> Result<(), Stop>| {
+            types.same_type_with_comparison(
+                &left,
+                &right,
+                &mut || before(),
+                &mut |a, b| Ok(a.cmp(b)),
+                &mut |a, b| Ok(a == b),
+            )
+        };
+        let (done, total) = tripped_at(None, walk);
+        assert_eq!(done, Ok(true));
+        assert!(total >= 7, "one poll per link, the leaf included");
+        for k in 0..total {
+            let (result, calls) = tripped_at(Some(k), walk);
+            assert_eq!(
+                result,
+                Err(Stop::Cancelled {
+                    cause: CancelCause::Requested
+                }),
+                "trip at {k}"
+            );
+            assert_eq!(calls, k + 1, "no probe after the trip at {k}");
+        }
+    }
+
+    /// The same for each ordered-index probe of a union-member lookup.
+    #[trace("FR-137-AC-5")]
+    #[test]
+    fn a_handle_tripped_at_any_probe_stops_the_union_lookup_there() {
+        let types = sealed_shape();
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        let bounds = bounds(&cancel);
+        let variant =
+            VariantId::construct(node(40), "Rect".into(), &bounds, &storage).expect("variant");
+        let handle = node(40);
+        let walk = |before: &mut dyn FnMut() -> Result<(), Stop>| {
+            types
+                .union_member_ref_with_comparison(
+                    &handle,
+                    &variant,
+                    &mut || before(),
+                    &mut |a, b| Ok(a.cmp(b)),
+                    &mut |a, b| Ok(a.cmp(b)),
+                )
+                .map(|found| found.map(|(position, _)| position))
+        };
+        let (done, total) = tripped_at(None, walk);
+        assert_eq!(done, Ok(Some(1)));
+        assert!(total >= 3, "handle, key and member probes poll");
+        for k in 0..total {
+            let (result, calls) = tripped_at(Some(k), walk);
+            assert_eq!(
+                result,
+                Err(Stop::Cancelled {
+                    cause: CancelCause::Requested
+                }),
+                "trip at {k}"
+            );
+            assert_eq!(calls, k + 1, "no probe after the trip at {k}");
+        }
     }
 
     fn chain() -> Vec<ObjectTypeDeclaration> {
