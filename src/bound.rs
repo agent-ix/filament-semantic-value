@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Shared bound and validated interval values.
 
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
-use filament_exact::{Integer, NodeKey, Rational};
+use filament_exact::{
+    order_numbers, Bounds, NodeKey, OrderedOperands, OrderingOperator, Outcome, Rational, Stop,
+    StorageBudget,
+};
 use ix_trace_rs::implements;
 
 /// One unbounded domain of a requested item.
@@ -25,17 +28,27 @@ pub enum DomainKey {
     },
 }
 
-impl fmt::Display for DomainKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl DomainKey {
+    /// The domain spelled as its node identity text, then `/index` per path step,
+    /// or `population N of NODE`.
+    pub fn render(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<String, Stop> {
         match self {
             Self::Node { node, path } => {
-                write!(f, "{node}")?;
-                path.iter().try_for_each(|index| write!(f, "/{index}"))
+                let mut text = String::from(node.to_identity_text(bounds, storage)?.as_str());
+                for index in path {
+                    bounds.poll()?;
+                    text.push('/');
+                    text.push_str(&index.to_string());
+                }
+                Ok(text)
             }
             Self::Population {
                 member_type,
                 ordinal,
-            } => write!(f, "population {ordinal} of {member_type}"),
+            } => Ok(alloc::format!(
+                "population {ordinal} of {}",
+                member_type.to_identity_text(bounds, storage)?.as_str()
+            )),
         }
     }
 }
@@ -203,13 +216,53 @@ pub enum InvalidTimedInterval {
     EmptyOpenEnd,
 }
 
+/// Why a timed interval was not constructed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TimedIntervalError {
+    /// The bounds are not a valid timed interval.
+    Invalid(InvalidTimedInterval),
+    /// The check stopped: cancellation, a bound or an allocator denial.
+    Stopped(Stop),
+}
+
+impl From<InvalidTimedInterval> for TimedIntervalError {
+    fn from(invalid: InvalidTimedInterval) -> Self {
+        Self::Invalid(invalid)
+    }
+}
+
+impl From<Stop> for TimedIntervalError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
 /// Validated exact-rational timed interval.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Debug, Eq, Hash, PartialEq)]
 pub struct TimedInterval {
     lower: Rational,
     lower_closed: bool,
     upper: Option<Rational>,
     upper_closed: bool,
+}
+
+/// Whether `left` `operator` `right`, under the caller's bounds.
+fn ordered(
+    operator: OrderingOperator,
+    left: &Rational,
+    right: &Rational,
+    bounds: &Bounds,
+    storage: &StorageBudget,
+) -> Result<bool, Stop> {
+    match order_numbers(
+        operator,
+        OrderedOperands::Rationals(left, right),
+        bounds,
+        storage,
+    ) {
+        Outcome::Completed(verdict) => Ok(verdict),
+        Outcome::Stopped(stop) => Err(stop),
+    }
 }
 
 impl TimedInterval {
@@ -220,16 +273,26 @@ impl TimedInterval {
         lower_closed: bool,
         upper: Rational,
         upper_closed: bool,
-    ) -> Result<Self, InvalidTimedInterval> {
-        if lower < Rational::from_integer(Integer::zero()) {
-            return Err(InvalidTimedInterval::NegativeLower);
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Self, TimedIntervalError> {
+        bounds.poll()?;
+        if lower.numerator().is_negative() {
+            return Err(InvalidTimedInterval::NegativeLower.into());
         }
-        match lower.cmp(&upper) {
-            core::cmp::Ordering::Greater => return Err(InvalidTimedInterval::Inverted),
-            core::cmp::Ordering::Equal if !(lower_closed && upper_closed) => {
-                return Err(InvalidTimedInterval::EmptyOpenEnd)
-            }
-            _ => {}
+        if ordered(OrderingOperator::Greater, &lower, &upper, bounds, storage)? {
+            return Err(InvalidTimedInterval::Inverted.into());
+        }
+        if !(lower_closed && upper_closed)
+            && ordered(
+                OrderingOperator::GreaterOrEqual,
+                &lower,
+                &upper,
+                bounds,
+                storage,
+            )?
+        {
+            return Err(InvalidTimedInterval::EmptyOpenEnd.into());
         }
         Ok(Self {
             lower,
@@ -239,9 +302,14 @@ impl TimedInterval {
         })
     }
     /// Construct `[lower, *)` or `(lower, *)`.
-    pub fn unbounded(lower: Rational, lower_closed: bool) -> Result<Self, InvalidTimedInterval> {
-        if lower < Rational::from_integer(Integer::zero()) {
-            return Err(InvalidTimedInterval::NegativeLower);
+    pub fn unbounded(
+        lower: Rational,
+        lower_closed: bool,
+        bounds: &Bounds,
+    ) -> Result<Self, TimedIntervalError> {
+        bounds.poll()?;
+        if lower.numerator().is_negative() {
+            return Err(InvalidTimedInterval::NegativeLower.into());
         }
         Ok(Self {
             lower,
@@ -272,40 +340,68 @@ impl TimedInterval {
     }
     /// Whether this is `[0, *)`.
     pub fn is_whole(&self) -> bool {
-        self.upper.is_none()
-            && self.lower_closed
-            && self.lower == Rational::from_integer(Integer::zero())
+        self.upper.is_none() && self.lower_closed && self.lower.is_zero()
     }
     /// Whether this interval is punctual.
     pub fn is_punctual(&self) -> bool {
         self.upper.as_ref() == Some(&self.lower)
     }
     /// Whether `offset` lies in this interval.
-    pub fn contains(&self, offset: &Rational) -> bool {
-        let above = match offset.cmp(&self.lower) {
-            core::cmp::Ordering::Greater => true,
-            core::cmp::Ordering::Equal => self.lower_closed,
-            core::cmp::Ordering::Less => false,
+    pub fn contains(
+        &self,
+        offset: &Rational,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<bool, Stop> {
+        let above = if self.lower_closed {
+            ordered(
+                OrderingOperator::GreaterOrEqual,
+                offset,
+                &self.lower,
+                bounds,
+                storage,
+            )?
+        } else {
+            ordered(
+                OrderingOperator::Greater,
+                offset,
+                &self.lower,
+                bounds,
+                storage,
+            )?
         };
-        above
-            && match &self.upper {
-                None => true,
-                Some(upper) => match offset.cmp(upper) {
-                    core::cmp::Ordering::Less => true,
-                    core::cmp::Ordering::Equal => self.upper_closed,
-                    core::cmp::Ordering::Greater => false,
-                },
-            }
+        if !above {
+            return Ok(false);
+        }
+        match &self.upper {
+            None => Ok(true),
+            Some(upper) if self.upper_closed => ordered(
+                OrderingOperator::LessOrEqual,
+                offset,
+                upper,
+                bounds,
+                storage,
+            ),
+            Some(upper) => ordered(OrderingOperator::Less, offset, upper, bounds, storage),
+        }
     }
     /// Whether any interval offset is at least `offset`.
-    pub fn reaches(&self, offset: &Rational) -> bool {
+    pub fn reaches(
+        &self,
+        offset: &Rational,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<bool, Stop> {
         match &self.upper {
-            None => true,
-            Some(upper) => match upper.cmp(offset) {
-                core::cmp::Ordering::Greater => true,
-                core::cmp::Ordering::Equal => self.upper_closed,
-                core::cmp::Ordering::Less => false,
-            },
+            None => Ok(true),
+            Some(upper) if self.upper_closed => ordered(
+                OrderingOperator::GreaterOrEqual,
+                upper,
+                offset,
+                bounds,
+                storage,
+            ),
+            Some(upper) => ordered(OrderingOperator::Greater, upper, offset, bounds, storage),
         }
     }
 }

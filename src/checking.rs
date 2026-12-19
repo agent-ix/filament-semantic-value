@@ -142,13 +142,8 @@ mod tests {
         let base = CheckingLimits::new(3)
             .with_input_bytes(7)
             .with_rational_bits(15);
-        let read = |limits: CheckingLimits| {
-            (
-                limits.nodes(),
-                limits.input_bytes(),
-                limits.rational_bits(),
-            )
-        };
+        let read =
+            |limits: CheckingLimits| (limits.nodes(), limits.input_bytes(), limits.rational_bits());
         assert_eq!(read(base), (3, 7, 15));
         assert_eq!(read(base.with_input_bytes(11)), (3, 11, 15));
         assert_eq!(read(base.with_nodes(5)), (5, 7, 15));

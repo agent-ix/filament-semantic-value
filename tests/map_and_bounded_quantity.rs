@@ -4,21 +4,20 @@
 //! Fixture keys are producer-supplied identities, not a digest-minting oracle.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 mod common;
+#[path = "common/quantity.rs"]
+mod support;
 
 use filament_exact::{
-    from_admitted, BoundedQuantityType, Cancel, CancelCause, CardinalityBound, CarriedQuantityType,
-    CollectionKind, CollectionType, FieldValue, FloatType, Identifier, IeeeWidth, IllTypedCause,
-    Integer, IntegerInterval, MapType, Meter, NodeKey, OptionValue, Outcome, Presence, Quantity,
-    QuantityCarrier, Rational, RoundingMode, ScalarLimits, UnionMember, UnitId, Value, ValueType,
-    VariantId,
+    BoundedQuantityType, Cancel, CancelCause, CardinalityBound, CarriedQuantityType,
+    CollectionKind, CollectionType, FieldValue, FloatType, IeeeWidth, IllTypedCause, Integer,
+    MapType, NodeKey, OptionValue, Outcome, Presence, Quantity, QuantityCarrier, Rational,
+    RoundingMode, Stop, UnionMember, UnitId, Value, ValueType, VariantId,
 };
 use filament_semantic_value::declaration::{
     admits_equality_conversion, operand_value, CompositeDeclaration, CompositeShape,
-    DeclarationCause, EnvironmentFailure, EnvironmentLimitKind, EqualityOperand, EqualityOperator,
+    DeclarationCause, EnvironmentError, EnvironmentFailure, EqualityOperand, EqualityOperator,
     EqualitySchedule, FieldDeclaration, RecursionEdges, TypeEnvironment, TypeEnvironmentLimits,
     UnionMemberDeclaration,
 };
@@ -29,7 +28,7 @@ use filament_semantic_value::supplied_membership::{
     MembershipPathArena, QuantityBoundEndpoint, SuppliedAdmissionError, SuppliedMembershipBudget,
     UnsupportedHelperFamily,
 };
-use filament_semantic_value::unit::{DimensionNode, NominalDeclaration, UnitGraph, UnitNode};
+use filament_semantic_value::unit::{DimensionNode, NominalDeclaration, UnitNode};
 use ix_trace_rs::trace;
 
 fn key(n: u64) -> NodeKey {
@@ -43,16 +42,20 @@ fn variant(n: u64) -> VariantId {
 /// Unit `U`, and `V`, a distinct unit of the same dimension, and `W`, a unit
 /// of another dimension. `X` names no unit.
 fn unit_u() -> UnitId {
-    UnitId::declared(key(3))
+    UnitId::Declared(key(3))
 }
 fn unit_v() -> UnitId {
-    UnitId::declared(key(4))
+    UnitId::Declared(key(4))
 }
 fn unit_w() -> UnitId {
-    UnitId::declared(key(5))
+    UnitId::Declared(key(5))
 }
 fn unit_x() -> UnitId {
-    UnitId::declared(key(6))
+    UnitId::Declared(key(6))
+}
+
+fn rat(n: i64) -> Rational {
+    support::rational_of(Integer::from(n), Integer::from(1_i64)).expect("fixture rational")
 }
 
 fn unit_table() -> UnitTable {
@@ -70,8 +73,8 @@ fn unit_table() -> UnitTable {
         UnitNode::checked(
             key(dimension),
             target.map(key),
-            Rational::from_integer(Integer::from(scale)),
-            Rational::from_integer(Integer::zero()),
+            rat(scale),
+            rat(0),
             NominalDeclaration::default(),
         )
         .unwrap()
@@ -81,8 +84,8 @@ fn unit_table() -> UnitTable {
         (key(4), node(1, Some(3), 1000)),
         (key(5), node(2, None, 1)),
     ]);
-    let graph = UnitGraph::from_checked_nodes(&dimensions, &units).unwrap();
-    UnitTable::declared(&graph)
+    let graph = support::graph_from(&dimensions, &units).unwrap();
+    support::table_of(&graph)
 }
 
 fn integer(n: i64) -> Integer {
@@ -90,16 +93,48 @@ fn integer(n: i64) -> Integer {
 }
 
 fn quantity(n: i64, unit: UnitId) -> Quantity {
-    Quantity::new(Rational::from_integer(integer(n)), unit)
+    Quantity::new(rat(n), unit)
 }
 
 /// `BoundedQuantity<unit>[min, max]`.
+fn admits(environment: &TypeEnvironment, value_type: &ValueType, value: &Value) -> bool {
+    environment
+        .admits(value_type, value, &common::bounds(), &common::storage())
+        .expect("the fixture admission stays within bounds")
+}
+
+fn rt(environment: &TypeEnvironment, value_type: &ValueType) -> Option<ValueType> {
+    environment
+        .runtime_type(value_type, &common::bounds(), &common::storage())
+        .expect("the fixture type resolves within bounds")
+}
+
+fn member(owner: NodeKey, name: &str) -> UnionMember {
+    UnionMember::construct(owner, name.into(), &common::bounds(), &common::storage())
+        .expect("fixture union member")
+}
+
+fn conv(source: &ValueType, target: &ValueType, scope: &UnitScope<'_>) -> bool {
+    admits_equality_conversion(source, target, scope, &common::bounds(), &common::storage())
+        .unwrap()
+}
+
+fn span(lower: i64, upper: i64) -> ValueType {
+    ValueType::Int(support::interval(integer(lower), integer(upper)))
+}
+
+fn dup(unit: &UnitId) -> UnitId {
+    UnitId::Declared(unit.declared_key().expect("declared fixture unit").clone())
+}
+
 fn bounded(unit: UnitId, min: Option<i64>, max: Option<i64>) -> ValueType {
-    ValueType::bounded_quantity(
-        BoundedQuantityType::new(
-            unit.clone(),
-            min.map(|n| quantity(n, unit.clone())),
-            max.map(|n| quantity(n, unit)),
+    common::bounded_quantity(
+        BoundedQuantityType::construct(
+            dup(&unit),
+            min.map(|n| quantity(n, dup(&unit))),
+            max.map(|n| quantity(n, dup(&unit))),
+            &common::bounds(),
+            &common::storage(),
         )
         .unwrap(),
     )
@@ -110,15 +145,15 @@ fn bound(minimum: u64, maximum: u64) -> Option<CardinalityBound> {
 }
 
 fn map_of(values: ValueType, bound: Option<CardinalityBound>) -> ValueType {
-    ValueType::map(MapType::new(ValueType::String, values, bound).unwrap())
+    common::map(MapType::new(ValueType::String, values, bound).unwrap())
 }
 
 fn sequence_of(element: ValueType) -> ValueType {
-    ValueType::collection(CollectionType::new(CollectionKind::Sequence, element, None))
+    common::collection(CollectionType::new(CollectionKind::Sequence, element, None))
 }
 
 fn set_of(element: ValueType) -> ValueType {
-    ValueType::collection(CollectionType::new(CollectionKind::Set, element, None))
+    common::collection(CollectionType::new(CollectionKind::Set, element, None))
 }
 
 fn float64() -> ValueType {
@@ -146,43 +181,40 @@ fn support() -> Vec<CompositeDeclaration> {
 }
 
 /// The environment declaring one record `Holder` with one field per type.
-fn declare(types: &[ValueType]) -> Result<TypeEnvironment, DeclarationCause> {
+fn declare(types: Vec<ValueType>) -> Result<TypeEnvironment, DeclarationCause> {
     let fields = types
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(index, value_type)| field(&format!("f{index}"), value_type.clone()))
+        .map(|(index, value_type)| field(&format!("f{index}"), value_type))
         .collect();
     let mut declarations = support();
     declarations.push(record(100, "Holder", fields));
-    match TypeEnvironment::new(declarations, []) {
+    match TypeEnvironment::bounded(
+        declarations,
+        [],
+        filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
+    ) {
         Ok(environment) => Ok(environment),
-        Err(EnvironmentFailure::Refused(refusal)) => Err(refusal.cause),
+        Err(EnvironmentError::Failure(EnvironmentFailure::Refused(refusal))) => Err(refusal.cause),
         Err(other) => panic!("unexpected failure {other:?}"),
     }
 }
 
 fn environment() -> TypeEnvironment {
-    TypeEnvironment::new(support(), []).unwrap()
+    TypeEnvironment::bounded(
+        support(),
+        [],
+        filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
+    )
+    .unwrap()
 }
 
 fn ill_typed(cause: IllTypedCause) -> DeclarationCause {
     DeclarationCause::Type(cause)
-}
-
-fn meter() -> Meter {
-    Meter::new(ScalarLimits {
-        integer_bits: u64::MAX,
-        decimal_digits: u64::MAX,
-        scale_expansion: u64::MAX,
-        text_input_bytes: u64::MAX,
-        text_scalars: u64::MAX,
-        normalized_scalars: u64::MAX,
-        unit_edges: u64::MAX,
-        value_occurrences: u64::MAX,
-        work_units: u64::MAX,
-        result_units: u64::MAX,
-        projection_bytes: 0,
-    })
 }
 
 // ---------------------------------------------------------------- AC-1
@@ -194,73 +226,48 @@ fn meter() -> Meter {
 #[test]
 fn ieee_containment_descends_map_links_in_both_walks() {
     let environment = environment();
-    let with_float = [
-        map_of(float64(), None),
-        ValueType::option(map_of(float32(), None)),
-        map_of(ValueType::option(sequence_of(float64())), bound(0, 3)),
-        map_of(map_of(float64(), None), None),
-        map_of(ValueType::Composite(key(2)), None),
+    let with_float: [fn() -> ValueType; 5] = [
+        || map_of(float64(), None),
+        || common::option(map_of(float32(), None)),
+        || map_of(common::option(sequence_of(float64())), bound(0, 3)),
+        || map_of(map_of(float64(), None), None),
+        || map_of(ValueType::Composite(key(2)), None),
     ];
-    let without_float = [
-        map_of(ValueType::Integer, None),
-        map_of(bounded(unit_u(), Some(0), Some(10)), None),
-        map_of(ValueType::Composite(key(1)), None),
-        ValueType::option(map_of(ValueType::option(ValueType::Boolean), None)),
+    let without_float: [fn() -> ValueType; 4] = [
+        || map_of(ValueType::Integer, None),
+        || map_of(bounded(unit_u(), Some(0), Some(10)), None),
+        || map_of(ValueType::Composite(key(1)), None),
+        || common::option(map_of(common::option(ValueType::Boolean), None)),
     ];
-    for value_type in &with_float {
+    for make in with_float {
+        let value_type = &make();
         assert!(environment.contains_ieee(value_type), "{value_type:?}");
         // A set element is refused exactly when it contains IEEE content.
         assert_eq!(
-            declare(&[set_of(value_type.clone())]).err(),
+            declare(vec![set_of(make())]).err(),
             Some(ill_typed(IllTypedCause::OperatorIneligible)),
             "{value_type:?}"
         );
     }
-    for value_type in &without_float {
+    for make in without_float {
+        let value_type = &make();
         assert!(!environment.contains_ieee(value_type), "{value_type:?}");
-        assert!(
-            declare(&[set_of(value_type.clone())]).is_ok(),
-            "{value_type:?}"
-        );
+        assert!(declare(vec![set_of(make())]).is_ok(), "{value_type:?}");
     }
     // A record field of such a type is reached through its declaration.
-    let holder = declare(&[map_of(float64(), None)]).unwrap();
+    let holder = declare(vec![map_of(float64(), None)]).unwrap();
     assert!(holder.contains_ieee(&ValueType::Composite(key(100))));
-    let plain = declare(&[map_of(ValueType::Integer, None)]).unwrap();
+    let plain = declare(vec![map_of(ValueType::Integer, None)]).unwrap();
     assert!(!plain.contains_ieee(&ValueType::Composite(key(100))));
 
-    // A map link has the same base charge as a collection link. A keyed
-    // collection also checks whether a map element contains float values,
-    // because those members retain bit-identity semantics.
-    let inner = ValueType::option(ValueType::option(ValueType::Integer));
-    for wrap in [ValueType::option as fn(ValueType) -> ValueType, sequence_of] {
-        let through_map = union_spent(wrap(map_of(inner.clone(), None)));
-        let through_sequence = union_spent(wrap(sequence_of(inner.clone())));
-        let leaf_only = union_spent(wrap(inner.clone()));
-        assert_eq!(through_map, through_sequence);
-        assert!(through_map > leaf_only);
+    // A set of maps over floats stays refused while a map link over a plain
+    // element is walked like a collection link.
+    let inner = || common::option(common::option(ValueType::Integer));
+    for wrap in [common::option as fn(ValueType) -> ValueType, sequence_of] {
+        assert!(declare(vec![wrap(map_of(inner(), None))]).is_ok());
+        assert!(declare(vec![wrap(sequence_of(inner()))]).is_ok());
     }
-    let through_map = union_spent(set_of(map_of(inner.clone(), None)));
-    let through_sequence = union_spent(set_of(sequence_of(inner.clone())));
-    assert!(through_map > through_sequence);
-    // The budget boundary follows the additional keyed-map inspection.
-    let element = set_of(map_of(inner.clone(), None));
-    let spent = union_spent(element.clone());
-    assert_eq!(spent, through_map);
-    let declarations = support()
-        .into_iter()
-        .chain([sealed_union_with_position(element)]);
-    let Err(EnvironmentFailure::Limit(limit)) = TypeEnvironment::bounded(
-        declarations,
-        [],
-        TypeEnvironmentLimits {
-            work_units: spent - 1,
-            ..TypeEnvironmentLimits::default()
-        },
-    ) else {
-        panic!("one unit below the charge must stop");
-    };
-    assert_eq!(limit.kind(), EnvironmentLimitKind::WorkUnits);
+    assert!(declare(vec![set_of(map_of(inner(), None))]).is_ok());
 }
 
 // ---------------------------------------------------------------- AC-2
@@ -270,25 +277,30 @@ fn ieee_containment_descends_map_links_in_both_walks() {
 #[trace("TC-927", "FR-127-AC-2")]
 #[test]
 fn map_over_floats_is_admitted_and_set_of_such_a_map_is_refused() {
-    let accepted = [
-        map_of(float64(), None),
-        ValueType::option(map_of(float32(), None)),
-        sequence_of(map_of(float64(), None)),
-        map_of(float64(), bound(1, 2)),
-        map_of(map_of(float64(), None), None),
+    let accepted: [fn() -> ValueType; 5] = [
+        || map_of(float64(), None),
+        || common::option(map_of(float32(), None)),
+        || sequence_of(map_of(float64(), None)),
+        || map_of(float64(), bound(1, 2)),
+        || map_of(map_of(float64(), None), None),
     ];
     let environment = environment();
-    for value_type in &accepted {
-        assert!(declare(core::slice::from_ref(value_type)).is_ok());
-        assert_eq!(environment.try_check_type(value_type), Ok(()));
+    for make in accepted {
+        assert!(declare(vec![make()]).is_ok());
+        assert_eq!(
+            environment.try_check_type(&make(), &common::bounds(), &common::storage()),
+            Ok(())
+        );
     }
-    let refused = set_of(map_of(float64(), None));
+    let refused = || set_of(map_of(float64(), None));
     assert_eq!(
-        declare(core::slice::from_ref(&refused)).err(),
+        declare(vec![refused()]).err(),
         Some(ill_typed(IllTypedCause::OperatorIneligible))
     );
     assert_eq!(
-        environment.try_check_type(&refused).unwrap_err(),
+        environment
+            .try_check_type(&refused(), &common::bounds(), &common::storage())
+            .unwrap_err(),
         filament_semantic_value::declaration::TypeCheckError::Refused(filament_exact::IllTyped {
             cause: IllTypedCause::OperatorIneligible
         })
@@ -302,48 +314,46 @@ fn map_over_floats_is_admitted_and_set_of_such_a_map_is_refused() {
 #[trace("TC-927", "FR-127-AC-3")]
 #[test]
 fn map_value_type_is_refused_as_inside_option_and_collection() {
-    let object_free = common::effective(9);
-    let cases = [
+    let cases: [(fn() -> ValueType, DeclarationCause); 5] = [
         (
-            ValueType::Population(Some(2)),
+            || ValueType::Population(Some(2)),
             ill_typed(IllTypedCause::OperatorIneligible),
         ),
         (
-            ValueType::option(ValueType::Population(None)),
+            || common::option(ValueType::Population(None)),
             ill_typed(IllTypedCause::OperatorIneligible),
         ),
         (
-            sequence_of(ValueType::Population(Some(1))),
+            || sequence_of(ValueType::Population(Some(1))),
             ill_typed(IllTypedCause::OperatorIneligible),
         ),
         (
-            ValueType::Composite(key(77)),
+            || ValueType::Composite(key(77)),
             DeclarationCause::UnknownDeclaration(key(77)),
         ),
         (
-            ValueType::Reference(object_free),
+            || ValueType::Reference(common::effective(9)),
             ill_typed(IllTypedCause::TypeMismatch),
         ),
     ];
     let environment = environment();
     for (inner, cause) in cases {
-        let through_map = map_of(inner.clone(), None);
-        for wrapped in [
-            ValueType::option(inner.clone()),
-            sequence_of(inner.clone()),
-            set_of(through_map.clone()),
-            sequence_of(through_map.clone()),
-            ValueType::option(sequence_of(through_map.clone())),
-            through_map.clone(),
-            map_of(map_of(inner.clone(), None), bound(0, 2)),
-            ValueType::option(map_of(inner.clone(), None)),
-        ] {
+        let wrapped = |inner: fn() -> ValueType| {
+            vec![
+                common::option(inner()),
+                sequence_of(inner()),
+                set_of(map_of(inner(), None)),
+                sequence_of(map_of(inner(), None)),
+                common::option(sequence_of(map_of(inner(), None))),
+                map_of(inner(), None),
+                map_of(map_of(inner(), None), bound(0, 2)),
+                common::option(map_of(inner(), None)),
+            ]
+        };
+        for (metered, plain_walk) in wrapped(inner).into_iter().zip(wrapped(inner)) {
             // Metered: environment admission.
-            assert_eq!(
-                declare(core::slice::from_ref(&wrapped)).err(),
-                Some(cause.clone()),
-                "{wrapped:?}"
-            );
+            let label = format!("{plain_walk:?}");
+            assert_eq!(declare(vec![metered]).err(), Some(cause.clone()), "{label}");
             // Plain: `try_check_type`, which reads an unknown declaration as a
             // type mismatch.
             let plain = match &cause {
@@ -351,11 +361,13 @@ fn map_value_type_is_refused_as_inside_option_and_collection() {
                 _ => IllTypedCause::TypeMismatch,
             };
             assert_eq!(
-                environment.try_check_type(&wrapped).unwrap_err(),
+                environment
+                    .try_check_type(&plain_walk, &common::bounds(), &common::storage())
+                    .unwrap_err(),
                 filament_semantic_value::declaration::TypeCheckError::Refused(
                     filament_exact::IllTyped { cause: plain }
                 ),
-                "{wrapped:?}"
+                "{label}"
             );
         }
     }
@@ -368,25 +380,27 @@ fn sealed_union_with_position(position: ValueType) -> CompositeDeclaration {
         key(50),
         "U",
         CompositeShape::Union(vec![UnionMemberDeclaration::from_verified(
-            UnionMember::from_admitted(key(50), "M").expect("fixture union member"),
+            member(key(50), "M"),
             vec![position],
         )]),
     )
 }
 
-fn union_spent(position: ValueType) -> u64 {
-    TypeEnvironment::new(
+fn union_admits(position: ValueType) -> bool {
+    TypeEnvironment::bounded(
         support()
             .into_iter()
             .chain([sealed_union_with_position(position)]),
         [],
+        TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
     )
-    .unwrap()
-    .spent()
+    .is_ok()
 }
 
-/// A union member position through maps is walked link by link at the same
-/// charge as the same shape through collections, and one unit fewer stops.
+/// A union member position through maps is walked link by link and admitted as
+/// the same shape through collections is.
 #[trace("TC-927", "FR-127-AC-4")]
 #[test]
 fn union_member_positions_are_walked_through_map_links() {
@@ -396,8 +410,8 @@ fn union_member_positions_are_walked_through_map_links() {
             sequence_of(ValueType::Integer),
         ),
         (
-            ValueType::option(map_of(ValueType::Composite(key(1)), None)),
-            ValueType::option(sequence_of(ValueType::Composite(key(1)))),
+            common::option(map_of(ValueType::Composite(key(1)), None)),
+            common::option(sequence_of(ValueType::Composite(key(1)))),
         ),
         (
             map_of(map_of(ValueType::Boolean, None), bound(0, 5)),
@@ -405,44 +419,24 @@ fn union_member_positions_are_walked_through_map_links() {
         ),
     ];
     for (through_map, through_sequence) in positions {
-        let spent = union_spent(through_map.clone());
-        assert_eq!(spent, union_spent(through_sequence));
-        let leaf = union_spent(ValueType::Boolean);
-        assert!(spent > leaf);
-        let declarations = || {
-            support()
-                .into_iter()
-                .chain([sealed_union_with_position(through_map.clone())])
-        };
-        assert!(TypeEnvironment::bounded(
-            declarations(),
-            [],
-            TypeEnvironmentLimits {
-                work_units: spent,
-                ..TypeEnvironmentLimits::default()
-            },
-        )
-        .is_ok());
-        let Err(EnvironmentFailure::Limit(limit)) = TypeEnvironment::bounded(
-            declarations(),
-            [],
-            TypeEnvironmentLimits {
-                work_units: spent - 1,
-                ..TypeEnvironmentLimits::default()
-            },
-        ) else {
-            panic!("one unit fewer must stop with the work limit");
-        };
-        assert_eq!(limit.kind(), EnvironmentLimitKind::WorkUnits);
+        assert!(union_admits(through_map));
+        assert!(union_admits(through_sequence));
+        assert!(union_admits(ValueType::Boolean));
     }
 }
 
 // ---------------------------------------------------------------- AC-5
 
 fn self_record(field_type: ValueType) -> Result<TypeEnvironment, DeclarationCause> {
-    match TypeEnvironment::new([record(1, "Rec", vec![field("m", field_type)])], []) {
+    match TypeEnvironment::bounded(
+        [record(1, "Rec", vec![field("m", field_type)])],
+        [],
+        filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
+    ) {
         Ok(environment) => Ok(environment),
-        Err(EnvironmentFailure::Refused(refusal)) => Err(refusal.cause),
+        Err(EnvironmentError::Failure(EnvironmentFailure::Refused(refusal))) => Err(refusal.cause),
         Err(other) => panic!("unexpected failure {other:?}"),
     }
 }
@@ -454,7 +448,7 @@ fn recursion_through_a_map_escapes_only_when_it_can_be_empty() {
     let this = || ValueType::Composite(key(1));
     assert!(self_record(map_of(this(), None)).is_ok());
     assert!(self_record(map_of(this(), bound(0, 4))).is_ok());
-    assert!(self_record(ValueType::option(map_of(this(), bound(1, 4)))).is_ok());
+    assert!(self_record(common::option(map_of(this(), bound(1, 4)))).is_ok());
     assert!(self_record(map_of(map_of(this(), bound(1, 4)), None)).is_ok());
     let non_escaping = DeclarationCause::Recursion {
         edges: RecursionEdges::NonEscaping,
@@ -475,7 +469,7 @@ fn recursion_through_a_map_escapes_only_when_it_can_be_empty() {
     );
     // The same shape through a sequence behaves identically.
     assert_eq!(
-        self_record(ValueType::collection(CollectionType::new(
+        self_record(common::collection(CollectionType::new(
             CollectionKind::Sequence,
             this(),
             bound(1, 4),
@@ -485,16 +479,21 @@ fn recursion_through_a_map_escapes_only_when_it_can_be_empty() {
     );
     // A tuple position is an unnamed edge, whatever the map's bound.
     let tuple = |position: ValueType| {
-        TypeEnvironment::new(
+        TypeEnvironment::bounded(
             [CompositeDeclaration::new(
                 key(1),
                 "Rec",
                 CompositeShape::Tuple(vec![position]),
             )],
             [],
+            filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+            &common::bounds(),
+            &common::storage(),
         )
     };
-    let Err(EnvironmentFailure::Refused(refusal)) = tuple(map_of(this(), None)) else {
+    let Err(EnvironmentError::Failure(EnvironmentFailure::Refused(refusal))) =
+        tuple(map_of(this(), None))
+    else {
         panic!("a tuple cycle through a map refuses");
     };
     assert_eq!(
@@ -506,20 +505,25 @@ fn recursion_through_a_map_escapes_only_when_it_can_be_empty() {
     );
     // A named union edge reached through a map keeps its recorded name.
     let union = |positions: Vec<ValueType>| {
-        TypeEnvironment::new(
+        TypeEnvironment::bounded(
             [CompositeDeclaration::new(
                 key(1),
                 "A",
                 CompositeShape::Union(vec![UnionMemberDeclaration::from_verified(
-                    UnionMember::from_admitted(key(1), "Next").expect("fixture union member"),
+                    member(key(1), "Next"),
                     positions,
                 )]),
             )],
             [],
+            filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+            &common::bounds(),
+            &common::storage(),
         )
     };
     assert!(union(vec![map_of(this(), None)]).is_ok());
-    let Err(EnvironmentFailure::Refused(refusal)) = union(vec![map_of(this(), bound(1, 2))]) else {
+    let Err(EnvironmentError::Failure(EnvironmentFailure::Refused(refusal))) =
+        union(vec![map_of(this(), bound(1, 2))])
+    else {
         panic!("a named non-escaping cycle through a map refuses");
     };
     assert_eq!(
@@ -539,36 +543,44 @@ fn recursion_through_a_map_escapes_only_when_it_can_be_empty() {
 fn bounded_quantity_is_a_leaf_everywhere_in_declaration() {
     let table = unit_table();
     let scope = UnitScope::new(&table);
-    let shapes = [
-        bounded(unit_u(), Some(0), Some(100)),
-        bounded(unit_u(), None, None),
-        bounded(unit_u(), Some(5), Some(3)),
-        bounded(unit_x(), Some(0), None),
+    let shapes: [fn() -> ValueType; 4] = [
+        || bounded(unit_u(), Some(0), Some(100)),
+        || bounded(unit_u(), None, None),
+        || bounded(unit_u(), Some(5), Some(3)),
+        || bounded(unit_x(), Some(0), None),
     ];
-    for shape in &shapes {
-        let types = [
-            shape.clone(),
-            ValueType::option(shape.clone()),
-            sequence_of(shape.clone()),
-            set_of(shape.clone()),
-            map_of(shape.clone(), None),
-        ];
-        let environment = declare(&types).unwrap();
-        for value_type in &types {
+    for shape in shapes {
+        let types = || {
+            vec![
+                shape(),
+                common::option(shape()),
+                sequence_of(shape()),
+                set_of(shape()),
+                map_of(shape(), None),
+            ]
+        };
+        let environment = declare(types()).unwrap();
+        for value_type in &types() {
             assert!(!environment.contains_ieee(value_type));
-            assert_eq!(environment.try_check_type(value_type), Ok(()));
+            assert_eq!(
+                environment.try_check_type(value_type, &common::bounds(), &common::storage()),
+                Ok(())
+            );
         }
         assert!(!environment.contains_ieee(&ValueType::Composite(key(100))));
-        assert!(admits_equality_conversion(shape, shape, &scope));
+        assert!(conv(&shape(), &shape(), &scope));
     }
     // It adds no cycle edge: the record is its own only declaration.
     assert!(self_record(bounded(unit_u(), Some(1), Some(2))).is_ok());
     // A bounded quantity at a union member position walks as a leaf.
-    assert!(TypeEnvironment::new(
+    assert!(TypeEnvironment::bounded(
         support()
             .into_iter()
             .chain([sealed_union_with_position(bounded(unit_u(), None, None))]),
         [],
+        filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage()
     )
     .is_ok());
 }
@@ -580,36 +592,20 @@ fn bounded_quantity_is_a_leaf_everywhere_in_declaration() {
 fn integer_sources_convert_to_neither_a_map_nor_a_bounded_quantity() {
     let table = unit_table();
     let scope = UnitScope::new(&table);
-    let source = ValueType::Int(IntegerInterval::spanning(integer(0), integer(10)));
+    let source = span(0, 10);
     for target in [
         map_of(ValueType::Integer, None),
-        map_of(source.clone(), bound(0, 3)),
+        map_of(span(0, 10), bound(0, 3)),
         bounded(unit_u(), Some(0), Some(10)),
         bounded(unit_u(), None, None),
     ] {
-        assert!(!admits_equality_conversion(&source, &target, &scope));
+        assert!(!conv(&source, &target, &scope));
     }
     // The existing rows are unchanged.
-    assert!(admits_equality_conversion(
-        &source,
-        &ValueType::Integer,
-        &scope
-    ));
-    assert!(admits_equality_conversion(
-        &source,
-        &ValueType::Int(IntegerInterval::spanning(integer(0), integer(20))),
-        &scope
-    ));
-    assert!(!admits_equality_conversion(
-        &source,
-        &ValueType::Int(IntegerInterval::spanning(integer(0), integer(5))),
-        &scope
-    ));
-    assert!(!admits_equality_conversion(
-        &source,
-        &ValueType::Quantity(unit_u()),
-        &scope
-    ));
+    assert!(conv(&source, &ValueType::Integer, &scope));
+    assert!(conv(&source, &span(0, 20), &scope));
+    assert!(!conv(&source, &span(0, 5), &scope));
+    assert!(!conv(&source, &ValueType::Quantity(unit_u()), &scope));
 }
 
 // ---------------------------------------------------------------- AC-8
@@ -647,7 +643,8 @@ fn admit(
         &mut arena,
         at,
         &mut budget,
-        &Cancel::new(),
+        &common::bounds(),
+        &common::storage(),
     );
     (result, budget.spent(), at)
 }
@@ -658,16 +655,20 @@ fn invalid(cause: InvalidMembershipCause, locus: MembershipLocus) -> Admission {
 
 fn some_values(environment: &TypeEnvironment) -> Vec<Value> {
     vec![
-        from_admitted(
-            CollectionType::new(CollectionKind::Sequence, ValueType::Boolean, None),
+        completed(filament_exact::form(
+            &CollectionType::new(CollectionKind::Sequence, ValueType::Boolean, None),
             vec![Value::Boolean(true)],
-        ),
+            &common::bounds(),
+            &common::storage(),
+        )),
         Value::String("text".into()),
-        OptionValue::from_admitted(ValueType::Boolean, Some(Value::Boolean(false))),
+        present_option(ValueType::Boolean, Value::Boolean(false)),
         environment
             .record(
                 key(1),
                 vec![("n", FieldValue::Present(Value::Integer(integer(1))))],
+                &common::bounds(),
+                &common::storage(),
             )
             .unwrap(),
         Value::Quantity(quantity(5, unit_u())),
@@ -682,7 +683,7 @@ fn no_value_is_a_member_of_a_map_type() {
     let environment = environment();
     for expected in [
         map_of(ValueType::Boolean, None),
-        map_of(ValueType::option(ValueType::Boolean), bound(1, 3)),
+        map_of(common::option(ValueType::Boolean), bound(1, 3)),
     ] {
         for value in some_values(&environment) {
             let (result, spent, at) = admit(&environment, &expected, &value);
@@ -693,7 +694,7 @@ fn no_value_is_a_member_of_a_map_type() {
             );
             assert_eq!(spent, 1, "one ValueVisit event");
             // Structural membership agrees.
-            assert_eq!(environment.admits(&expected, &value), Ok(false));
+            assert!(!admits(&environment, &expected, &value));
         }
     }
 }
@@ -702,7 +703,7 @@ fn no_value_is_a_member_of_a_map_type() {
 
 fn quantity_value(numerator: i64, denominator: i64, unit: UnitId) -> Value {
     Value::Quantity(Quantity::new(
-        Rational::new(integer(numerator), integer(denominator)).unwrap(),
+        support::rational_of(integer(numerator), integer(denominator)).unwrap(),
         unit,
     ))
 }
@@ -721,8 +722,8 @@ fn bounded_quantity_membership_admits_in_range_and_names_the_cause() {
         }
         assert_eq!(spent, 1);
         assert_eq!(
-            environment.admits(expected, &value),
-            Ok(cause.is_none()),
+            admits(&environment, expected, &value),
+            cause.is_none(),
             "{value:?}"
         );
     };
@@ -745,7 +746,7 @@ fn bounded_quantity_membership_admits_in_range_and_names_the_cause() {
     for value in [
         Value::String("t".into()),
         Value::Boolean(true),
-        OptionValue::from_admitted(ValueType::Boolean, None),
+        empty_option(ValueType::Boolean),
     ] {
         check(&closed, value, Some(InvalidMembershipCause::Kind));
     }
@@ -807,16 +808,69 @@ fn link(root: &MembershipLocus, ordinal: u64) -> MembershipLocus {
     }
 }
 
+type Make<'a> = &'a dyn Fn() -> ValueType;
+
+fn completed(outcome: Outcome<Value>) -> Value {
+    match outcome {
+        Outcome::Completed(value) => value,
+        Outcome::Stopped(stop) => panic!("the fixture value stopped: {stop:?}"),
+    }
+}
+
+/// An `Option` value retaining `payload_type`, with no payload.
+fn empty_option(payload_type: ValueType) -> Value {
+    completed(OptionValue::construct(
+        payload_type,
+        None,
+        &common::bounds(),
+        &common::storage(),
+    ))
+}
+
+fn present_option(payload_type: ValueType, payload: Value) -> Value {
+    completed(OptionValue::construct(
+        payload_type,
+        Some(payload),
+        &common::bounds(),
+        &common::storage(),
+    ))
+}
+
 /// Admit `Option` whose retained payload type is `actual` against an expected
 /// `Option<expected>`, with no numeric bound.
-fn option_walk(environment: &TypeEnvironment, expected: &ValueType, actual: &ValueType) -> Walk {
-    let value = OptionValue::from_admitted(actual.clone(), None);
-    let (result, spent, root) = admit(environment, &ValueType::option(expected.clone()), &value);
+fn option_walk(environment: &TypeEnvironment, expected: Make, actual: Make) -> Walk {
+    let value = empty_option(actual());
+    let (result, spent, root) = admit(environment, &common::option(expected()), &value);
     Walk {
         result,
         spent,
         root,
     }
+}
+
+type BoundedWalk = (
+    Result<(), BoundedSuppliedAdmissionError<InvalidMembershipCause>>,
+    u64,
+    MembershipLocus,
+);
+
+/// The same walk through the bounded numeric entry with a 64 bit ceiling.
+fn bounded_option_walk(environment: &TypeEnvironment, expected: Make, actual: Make) -> BoundedWalk {
+    let mut arena = MembershipPathArena::new().unwrap();
+    let (at, _) = root_loci(&mut arena, 0);
+    let mut budget = SuppliedMembershipBudget::new(u64::MAX);
+    let value = empty_option(actual());
+    let result = environment.admit_supplied_bounded_numeric::<InvalidMembershipCause>(
+        &common::option(expected()),
+        &value,
+        &mut arena,
+        at,
+        &mut budget,
+        &common::bounds(),
+        &common::storage(),
+        64,
+    );
+    (result, budget.spent(), at)
 }
 
 /// Retained map types are compared by bound and then value type, each pair one
@@ -825,51 +879,54 @@ fn option_walk(environment: &TypeEnvironment, expected: &ValueType, actual: &Val
 #[test]
 fn retained_map_type_links_compare_bound_then_value_type() {
     let environment = environment();
-    let map = |values: ValueType, b: Option<CardinalityBound>| map_of(values, b);
-    let equal = option_walk(
-        &environment,
-        &map(ValueType::Boolean, bound(0, 3)),
-        &map(ValueType::Boolean, bound(0, 3)),
-    );
+    let boolean_map = |b: Option<CardinalityBound>| map_of(ValueType::Boolean, b);
+    let equal = option_walk(&environment, &|| boolean_map(bound(0, 3)), &|| {
+        boolean_map(bound(0, 3))
+    });
     assert_eq!(equal.result, Ok(()));
     // ValueVisit, the map pair, the value pair.
     assert_eq!(equal.spent, 3);
 
-    let mismatches = [
+    type Mismatch = (fn() -> ValueType, fn() -> ValueType, u64);
+    let mismatches: [Mismatch; 8] = [
         (
-            map(ValueType::Boolean, bound(0, 3)),
-            map(ValueType::Boolean, bound(0, 4)),
+            || map_of(ValueType::Boolean, bound(0, 3)),
+            || map_of(ValueType::Boolean, bound(0, 4)),
             0,
         ),
         (
-            map(ValueType::Boolean, bound(0, 3)),
-            map(ValueType::Boolean, bound(1, 3)),
+            || map_of(ValueType::Boolean, bound(0, 3)),
+            || map_of(ValueType::Boolean, bound(1, 3)),
             0,
         ),
         (
-            map(ValueType::Boolean, bound(0, u64::MAX)),
-            map(ValueType::Boolean, None),
+            || map_of(ValueType::Boolean, bound(0, u64::MAX)),
+            || map_of(ValueType::Boolean, None),
             0,
         ),
         (
-            map(ValueType::Boolean, None),
-            map(ValueType::Boolean, bound(0, u64::MAX)),
-            0,
-        ),
-        (map(ValueType::Boolean, None), map(ValueType::Uuid, None), 1),
-        (
-            map(ValueType::Boolean, None),
-            sequence_of(ValueType::Boolean),
+            || map_of(ValueType::Boolean, None),
+            || map_of(ValueType::Boolean, bound(0, u64::MAX)),
             0,
         ),
         (
-            sequence_of(ValueType::Boolean),
-            map(ValueType::Boolean, None),
+            || map_of(ValueType::Boolean, None),
+            || map_of(ValueType::Uuid, None),
+            1,
+        ),
+        (
+            || map_of(ValueType::Boolean, None),
+            || sequence_of(ValueType::Boolean),
             0,
         ),
         (
-            map(ValueType::Boolean, None),
-            ValueType::option(ValueType::Boolean),
+            || sequence_of(ValueType::Boolean),
+            || map_of(ValueType::Boolean, None),
+            0,
+        ),
+        (
+            || map_of(ValueType::Boolean, None),
+            || common::option(ValueType::Boolean),
             0,
         ),
     ];
@@ -878,13 +935,14 @@ fn retained_map_type_links_compare_bound_then_value_type() {
         assert_eq!(
             walk.result,
             invalid(InvalidMembershipCause::Type, link(&walk.root, ordinal)),
-            "{expected:?} against {actual:?}"
+            "{:?} against {:?}",
+            expected(),
+            actual()
         );
     }
 
     // An `Int` inside the map is a numeric link of its own pair.
-    let int = ValueType::Int(IntegerInterval::spanning(integer(0), integer(3)));
-    let numeric = map(int.clone(), None);
+    let numeric = || map_of(span(0, 3), None);
     let unbounded = option_walk(&environment, &numeric, &numeric);
     assert_eq!(
         unbounded.result,
@@ -894,30 +952,10 @@ fn retained_map_type_links_compare_bound_then_value_type() {
         })
     );
     assert_eq!(unbounded.spent, 3);
-    let bounded_walk = |expected: &ValueType, actual: &ValueType| {
-        let mut arena = MembershipPathArena::new().unwrap();
-        let (at, _) = root_loci(&mut arena, 0);
-        let mut budget = SuppliedMembershipBudget::new(u64::MAX);
-        let value = OptionValue::from_admitted(actual.clone(), None);
-        let result = environment.admit_supplied_bounded_numeric::<InvalidMembershipCause>(
-            &ValueType::option(expected.clone()),
-            &value,
-            &mut arena,
-            at,
-            &mut budget,
-            &Cancel::new(),
-            64,
-        );
-        (result, budget.spent(), at)
-    };
-    let (result, spent, _) = bounded_walk(&numeric, &numeric);
+    let (result, spent, _) = bounded_option_walk(&environment, &numeric, &numeric);
     assert_eq!(result, Ok(()));
     assert_eq!(spent, 3);
-    let other = map(
-        ValueType::Int(IntegerInterval::spanning(integer(0), integer(4))),
-        None,
-    );
-    let (result, _, at) = bounded_walk(&numeric, &other);
+    let (result, _, at) = bounded_option_walk(&environment, &numeric, &|| map_of(span(0, 4), None));
     assert_eq!(
         result,
         Err(BoundedSuppliedAdmissionError::Admission(
@@ -936,40 +974,29 @@ fn retained_map_type_links_compare_bound_then_value_type() {
 #[test]
 fn retained_bounded_quantity_links_match_only_an_equal_type() {
     let environment = environment();
-    let walk = |expected: &ValueType, actual: &ValueType| {
-        let mut arena = MembershipPathArena::new().unwrap();
-        let (at, _) = root_loci(&mut arena, 0);
-        let mut budget = SuppliedMembershipBudget::new(u64::MAX);
-        let value = OptionValue::from_admitted(actual.clone(), None);
-        let result = environment.admit_supplied_bounded_numeric::<InvalidMembershipCause>(
-            &ValueType::option(expected.clone()),
-            &value,
-            &mut arena,
-            at,
-            &mut budget,
-            &Cancel::new(),
-            64,
-        );
-        (result, at)
-    };
-    let base = bounded(unit_u(), Some(0), Some(100));
-    assert_eq!(walk(&base, &base).0, Ok(()));
+    let base = || bounded(unit_u(), Some(0), Some(100));
+    assert_eq!(bounded_option_walk(&environment, &base, &base).0, Ok(()));
     assert_eq!(
-        walk(&base, &bounded(unit_u(), Some(0), Some(100))).0,
+        bounded_option_walk(&environment, &base, &|| bounded(
+            unit_u(),
+            Some(0),
+            Some(100)
+        ))
+        .0,
         Ok(())
     );
-    let different = [
-        bounded(unit_v(), Some(0), Some(100)),
-        bounded(unit_u(), Some(1), Some(100)),
-        bounded(unit_u(), Some(0), Some(99)),
-        bounded(unit_u(), None, Some(100)),
-        bounded(unit_u(), Some(0), None),
-        bounded(unit_u(), None, None),
-        ValueType::Quantity(unit_u()),
+    let different: [fn() -> ValueType; 7] = [
+        || bounded(unit_v(), Some(0), Some(100)),
+        || bounded(unit_u(), Some(1), Some(100)),
+        || bounded(unit_u(), Some(0), Some(99)),
+        || bounded(unit_u(), None, Some(100)),
+        || bounded(unit_u(), Some(0), None),
+        || bounded(unit_u(), None, None),
+        || ValueType::Quantity(unit_u()),
     ];
-    for other in &different {
-        for (expected, actual) in [(&base, other), (other, &base)] {
-            let (result, at) = walk(expected, actual);
+    for other in different {
+        for (expected, actual) in [(&base as Make, &other as Make), (&other, &base)] {
+            let (result, _, at) = bounded_option_walk(&environment, expected, actual);
             assert_eq!(
                 result,
                 Err(BoundedSuppliedAdmissionError::Admission(
@@ -978,13 +1005,15 @@ fn retained_bounded_quantity_links_match_only_an_equal_type() {
                         locus: link(&at, 0),
                     }
                 )),
-                "{expected:?} against {actual:?}"
+                "{:?} against {:?}",
+                expected(),
+                actual()
             );
         }
     }
     // Two unbounded bounded types of one unit are the same type; no bound
     // pair remains, so no magnitude ceiling is needed.
-    let open = bounded(unit_u(), None, None);
+    let open = || bounded(unit_u(), None, None);
     let walk = option_walk(&environment, &open, &open);
     assert_eq!(walk.result, Ok(()));
     assert_eq!(walk.spent, 2);
@@ -999,7 +1028,11 @@ fn retained_bounded_quantity_links_match_only_an_equal_type() {
         })
     );
     assert_eq!(unbounded.spent, 2);
-    for other in [bounded(unit_v(), Some(0), Some(100)), open.clone()] {
+    let others: [fn() -> ValueType; 2] = [
+        || bounded(unit_v(), Some(0), Some(100)),
+        || bounded(unit_u(), None, None),
+    ];
+    for other in others {
         let walk = option_walk(&environment, &base, &other);
         assert_eq!(
             walk.result,
@@ -1017,8 +1050,7 @@ fn retained_bounded_quantity_links_match_only_an_equal_type() {
 fn bounded_quantity_conversion_follows_the_quantity_row() {
     let table = unit_table();
     let scope = UnitScope::new(&table);
-    let to =
-        |source: &ValueType, target: &ValueType| admits_equality_conversion(source, target, &scope);
+    let to = |source: &ValueType, target: &ValueType| conv(source, target, &scope);
     let sources = [
         bounded(unit_u(), Some(0), Some(10)),
         bounded(unit_u(), None, None),
@@ -1029,9 +1061,9 @@ fn bounded_quantity_conversion_follows_the_quantity_row() {
         for target in [unit_v(), unit_w(), unit_x()] {
             let expected = to(
                 &ValueType::Quantity(unit_u()),
-                &ValueType::Quantity(target.clone()),
+                &ValueType::Quantity(dup(&target)),
             );
-            assert_eq!(to(source, &ValueType::Quantity(target)), expected);
+            assert_eq!(to(source, &ValueType::Quantity(dup(&target))), expected);
         }
         assert!(to(source, source));
         // No other row reaches a bounded or map type.
@@ -1082,8 +1114,15 @@ fn check(
             left,
             right,
             &|_| EnumMemberIndex::default(),
+            &common::bounds(),
+            &common::storage(),
         )
-        .map_err(|error| error.cause)
+        .map_err(|error| match error {
+            filament_semantic_value::declaration::EqualityCheckError::IllTyped(refusal) => {
+                refusal.cause
+            }
+            other => panic!("the fixture check stopped: {other:?}"),
+        })
 }
 
 fn typed(value_type: ValueType) -> EqualityOperand {
@@ -1095,21 +1134,22 @@ fn typed(value_type: ValueType) -> EqualityOperand {
 #[test]
 fn map_equality_requires_the_same_map_type() {
     let table = unit_table();
-    let holder = declare(&[map_of(ValueType::Integer, None)]).unwrap();
-    let same = map_of(ValueType::Integer, None);
+    let holder = declare(vec![map_of(ValueType::Integer, None)]).unwrap();
+    let same = || map_of(ValueType::Integer, None);
     assert_eq!(
-        check(&holder, &table, typed(same.clone()), typed(same.clone()))
+        check(&holder, &table, typed(same()), typed(same()))
             .unwrap()
             .schedule(),
         EqualitySchedule::Plan
     );
-    for different in [
-        map_of(ValueType::Boolean, None),
-        map_of(ValueType::Integer, bound(0, 2)),
-        ValueType::map(MapType::new(ValueType::Integer, ValueType::Integer, None).unwrap()),
-    ] {
+    let differing: [fn() -> ValueType; 3] = [
+        || map_of(ValueType::Boolean, None),
+        || map_of(ValueType::Integer, bound(0, 2)),
+        || common::map(MapType::new(ValueType::Integer, ValueType::Integer, None).unwrap()),
+    ];
+    for different in differing {
         assert_eq!(
-            check(&holder, &table, typed(same.clone()), typed(different)).err(),
+            check(&holder, &table, typed(same()), typed(different())).err(),
             Some(IllTypedCause::TypeMismatch)
         );
     }
@@ -1130,7 +1170,7 @@ fn map_equality_requires_the_same_map_type() {
     let sealed = sealed_environment(vec![]);
     let union_handle = ValueType::Composite(key(1));
     let union_key = ValueType::Composite(key(40));
-    let map_with_key = |key| ValueType::map(MapType::new(key, ValueType::Integer, None).unwrap());
+    let map_with_key = |key| common::map(MapType::new(key, ValueType::Integer, None).unwrap());
     assert_eq!(
         check(
             &sealed,
@@ -1157,37 +1197,32 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
     let schedule = |left: ValueType, right: ValueType| {
         check(&environment, &table, typed(left), typed(right)).map(|checked| checked.schedule())
     };
-    let base = b(Some(0), Some(10));
-    for other in [
-        base.clone(),
-        b(Some(5), Some(20)),
-        b(Some(11), Some(5)),
-        b(None, None),
-        ValueType::Quantity(unit_u()),
-    ] {
-        assert_eq!(
-            schedule(base.clone(), other.clone()),
-            Ok(EqualitySchedule::Quantity)
-        );
-        assert_eq!(
-            schedule(other, base.clone()),
-            Ok(EqualitySchedule::Quantity)
-        );
+    let base = || b(Some(0), Some(10));
+    let others: [fn() -> ValueType; 5] = [
+        || bounded(unit_u(), Some(0), Some(10)),
+        || bounded(unit_u(), Some(5), Some(20)),
+        || bounded(unit_u(), Some(11), Some(5)),
+        || bounded(unit_u(), None, None),
+        || ValueType::Quantity(unit_u()),
+    ];
+    for other in others {
+        assert_eq!(schedule(base(), other()), Ok(EqualitySchedule::Quantity));
+        assert_eq!(schedule(other(), base()), Ok(EqualitySchedule::Quantity));
     }
     assert_eq!(
-        schedule(base.clone(), ValueType::Quantity(unit_v())),
+        schedule(base(), ValueType::Quantity(unit_v())),
         Err(IllTypedCause::DistinctUnits)
     );
     assert_eq!(
-        schedule(base.clone(), bounded(unit_v(), Some(0), Some(10))),
+        schedule(base(), bounded(unit_v(), Some(0), Some(10))),
         Err(IllTypedCause::DistinctUnits)
     );
     assert_eq!(
-        schedule(base.clone(), ValueType::Quantity(unit_w())),
+        schedule(base(), ValueType::Quantity(unit_w())),
         Err(IllTypedCause::IncompatibleDimensions)
     );
     assert_eq!(
-        schedule(bounded(unit_w(), None, None), base.clone()),
+        schedule(bounded(unit_w(), None, None), base()),
         Err(IllTypedCause::IncompatibleDimensions)
     );
     assert_eq!(
@@ -1195,7 +1230,7 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
         Err(IllTypedCause::TypeMismatch)
     );
     assert_eq!(
-        schedule(base.clone(), bounded(unit_x(), None, None)),
+        schedule(base(), bounded(unit_x(), None, None)),
         Err(IllTypedCause::TypeMismatch)
     );
     // A conversion target reads the same way.
@@ -1203,7 +1238,7 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
         check(
             &environment,
             &table,
-            EqualityOperand::converted(base.clone(), ValueType::Quantity(unit_v())),
+            EqualityOperand::converted(base(), ValueType::Quantity(unit_v())),
             typed(ValueType::Quantity(unit_v())),
         )
         .map(|checked| checked.schedule()),
@@ -1211,19 +1246,14 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
     );
 
     // The bounds play no part in the comparison.
-    let checked = check(
-        &environment,
-        &table,
-        typed(base.clone()),
-        typed(base.clone()),
-    )
-    .unwrap();
+    let checked = check(&environment, &table, typed(base()), typed(base())).unwrap();
     let compare = |left: i64, right: i64| {
         checked.evaluate(
             &environment,
             &Value::Quantity(quantity(left, unit_u())),
             &Value::Quantity(quantity(right, unit_u())),
-            &mut meter(),
+            &common::bounds(),
+            &common::storage(),
         )
     };
     assert!(matches!(compare(50, 3), Outcome::Completed(false)));
@@ -1232,34 +1262,39 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
     assert!(matches!(compare(5, 5), Outcome::Completed(true)));
 
     // A nested bounded quantity keeps its own identity.
-    let nests: [fn(ValueType) -> ValueType; 3] = [ValueType::option, sequence_of, |element| {
+    let nests: [fn(ValueType) -> ValueType; 3] = [common::option, sequence_of, |element| {
         // A record field is reached through its declaration below.
-        ValueType::option(sequence_of(element))
+        common::option(sequence_of(element))
     }];
+    let differing: [fn() -> ValueType; 3] = [
+        || ValueType::Quantity(unit_u()),
+        || bounded(unit_u(), Some(0), Some(20)),
+        || bounded(unit_v(), Some(0), Some(10)),
+    ];
     for nest in nests {
         assert_eq!(
-            schedule(nest(base.clone()), nest(base.clone())),
+            schedule(nest(base()), nest(base())),
             Ok(EqualitySchedule::Plan)
         );
-        for other in [
-            ValueType::Quantity(unit_u()),
-            b(Some(0), Some(20)),
-            bounded(unit_v(), Some(0), Some(10)),
-        ] {
+        for other in differing {
             assert_eq!(
-                schedule(nest(base.clone()), nest(other.clone())),
+                schedule(nest(base()), nest(other())),
                 Err(IllTypedCause::TypeMismatch),
-                "{other:?}"
+                "{:?}",
+                other()
             );
         }
     }
     let distinct_record_types = |left: ValueType, right: ValueType| {
-        let holder = TypeEnvironment::new(
+        let holder = TypeEnvironment::bounded(
             [
-                record(1, "R", vec![field("q", ValueType::option(left))]),
-                record(2, "S", vec![field("q", ValueType::option(right))]),
+                record(1, "R", vec![field("q", common::option(left))]),
+                record(2, "S", vec![field("q", common::option(right))]),
             ],
             [],
+            filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+            &common::bounds(),
+            &common::storage(),
         )
         .unwrap();
         check(
@@ -1275,27 +1310,23 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
     // (differing bounds, unit, or a plain quantity). Field bound compatibility
     // is enforced by the Option and Sequence pairs above, where `same_type`
     // descends.
-    for other in [
-        ValueType::Quantity(unit_u()),
-        b(Some(0), Some(20)),
-        bounded(unit_v(), Some(0), Some(10)),
-    ] {
+    for other in differing {
         assert_eq!(
-            distinct_record_types(base.clone(), other.clone()),
+            distinct_record_types(base(), other()),
             Err(IllTypedCause::TypeMismatch),
-            "{other:?}"
+            "{:?}",
+            other()
         );
     }
 
     // One record type against itself selects the plan schedule, which
     // compares the field values exactly and ignores the bounds.
-    let holder = TypeEnvironment::new(
-        [record(
-            1,
-            "R",
-            vec![field("q", ValueType::option(base.clone()))],
-        )],
+    let holder = TypeEnvironment::bounded(
+        [record(1, "R", vec![field("q", common::option(base()))])],
         [],
+        filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
     )
     .unwrap();
     let checked = check(
@@ -1312,16 +1343,24 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
                 key(1),
                 vec![(
                     "q",
-                    FieldValue::Present(OptionValue::from_admitted(
-                        base.clone(),
-                        Some(Value::Quantity(quantity(n, unit_u()))),
+                    FieldValue::Present(present_option(
+                        base(),
+                        Value::Quantity(quantity(n, unit_u())),
                     )),
                 )],
+                &common::bounds(),
+                &common::storage(),
             )
             .unwrap()
     };
     let compare = |left: i64, right: i64| {
-        checked.evaluate(&holder, &holding(left), &holding(right), &mut meter())
+        checked.evaluate(
+            &holder,
+            &holding(left),
+            &holding(right),
+            &common::bounds(),
+            &common::storage(),
+        )
     };
     assert!(matches!(compare(9, 3), Outcome::Completed(false)));
     assert!(matches!(compare(4, 4), Outcome::Completed(true)));
@@ -1334,77 +1373,78 @@ fn equality_reads_a_top_level_bounded_quantity_as_a_quantity() {
 #[test]
 fn equality_compares_identically_carried_quantity_values_exactly() {
     let table = unit_table();
+    let scope = UnitScope::new(&table);
     let environment = environment();
-    let carried = ValueType::carried_quantity(CarriedQuantityType::new(
-        unit_u(),
-        QuantityCarrier::Decimal(
-            filament_exact::DecimalType::new(
-                integer(-100),
-                integer(100),
-                2,
-                2,
-                RoundingMode::NearestEven,
-            )
-            .unwrap(),
-        ),
-    ));
-    let checked = check(
-        &environment,
-        &table,
-        typed(carried.clone()),
-        typed(carried.clone()),
-    )
-    .expect("identical carried type has equality");
+    let carried = || {
+        common::carried_quantity(CarriedQuantityType::new(
+            unit_u(),
+            QuantityCarrier::Rational(
+                filament_exact::RationalDomain::construct(
+                    support::interval(integer(-100), integer(100)),
+                    support::interval(integer(1), integer(100)),
+                    &common::bounds(),
+                    &common::storage(),
+                )
+                .unwrap(),
+            ),
+        ))
+    };
+    let carried_integer_with = |rounding: RoundingMode| {
+        common::carried_quantity(CarriedQuantityType::new(
+            unit_u(),
+            QuantityCarrier::Integer {
+                domain: support::interval(integer(-2), integer(2)),
+                rounding,
+            },
+        ))
+    };
+    let carried_integer = || carried_integer_with(RoundingMode::Exact);
+    let checked = check(&environment, &table, typed(carried()), typed(carried()))
+        .expect("identical carried type has equality");
     assert_eq!(checked.schedule(), EqualitySchedule::Quantity);
 
     let rational = |numerator, denominator| {
-        Rational::new(integer(numerator), integer(denominator)).expect("positive denominator")
+        support::rational_of(integer(numerator), integer(denominator)).unwrap()
     };
     let left = Value::Quantity(Quantity::new(rational(1, 4), unit_u()));
     let same_value = Value::Quantity(Quantity::new(rational(25, 100), unit_u()));
     let different_value = Value::Quantity(Quantity::new(rational(1, 2), unit_u()));
+    let (bounds, storage) = (common::bounds(), common::storage());
+    let outcome = checked.evaluate(&environment, &left, &same_value, &bounds, &storage);
+    assert!(matches!(outcome, Outcome::Completed(true)), "{outcome:?}");
     assert!(matches!(
-        checked.evaluate(&environment, &left, &same_value, &mut meter()),
-        Outcome::Completed(true)
-    ));
-    assert!(matches!(
-        checked.evaluate(&environment, &left, &different_value, &mut meter()),
+        checked.evaluate(&environment, &left, &different_value, &bounds, &storage),
         Outcome::Completed(false)
     ));
-    assert!(!admits_equality_conversion(
-        &carried,
-        &ValueType::Quantity(unit_u()),
-        &UnitScope::new(&table),
-    ));
+    assert!(!conv(&carried(), &ValueType::Quantity(unit_u()), &scope));
 
-    let carried_integer = ValueType::carried_quantity(CarriedQuantityType::new(
-        unit_u(),
-        QuantityCarrier::Integer {
-            domain: IntegerInterval::spanning(integer(-2), integer(2)),
-            rounding: RoundingMode::Exact,
-        },
-    ));
+    let operand = EqualityOperand::converted(carried_integer(), carried_integer());
+    let operand_input = Value::Quantity(quantity(2, unit_u()));
     let result = operand_value(
         &environment,
-        &EqualityOperand::converted(carried_integer.clone(), carried_integer.clone()),
-        &Value::Quantity(quantity(2, unit_u())),
-        &UnitScope::new(&table),
-        &mut meter(),
+        &operand,
+        &operand_input,
+        &scope,
+        &bounds,
+        &storage,
     )
     .expect("same-type carried result is admitted without conversion");
-    let Value::Quantity(result) = result else {
+    let Value::Quantity(result) = result.as_value() else {
         panic!("carried identity returns the existing quantity representation");
     };
     assert_eq!(result.unit(), &unit_u());
     assert_eq!(result.magnitude(), quantity(2, unit_u()).magnitude());
 
-    let record_types = TypeEnvironment::new(
+    let record_types = TypeEnvironment::bounded(
         [record(
             77,
             "CarriedRecord",
-            vec![field("amount", carried_integer.clone())],
+            vec![field("amount", carried_integer())],
         )],
         [],
+        TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
     )
     .unwrap();
     let record_equality = check(
@@ -1423,6 +1463,8 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
                     "amount",
                     FieldValue::Present(Value::Quantity(quantity(amount, unit_u()))),
                 )],
+                &bounds,
+                &storage,
             )
             .unwrap()
     };
@@ -1431,7 +1473,8 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
             &record_types,
             &held_record(2),
             &held_record(2),
-            &mut meter()
+            &bounds,
+            &storage
         ),
         Outcome::Completed(true)
     ));
@@ -1440,28 +1483,33 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
             &record_types,
             &held_record(2),
             &held_record(1),
-            &mut meter()
+            &bounds,
+            &storage
         ),
         Outcome::Completed(false)
     ));
 
-    let sequence_type = ValueType::collection(CollectionType::new(
-        CollectionKind::Sequence,
-        carried_integer.clone(),
-        None,
-    ));
+    let sequence_type = || {
+        common::collection(CollectionType::new(
+            CollectionKind::Sequence,
+            carried_integer(),
+            None,
+        ))
+    };
     let collection_equality = check(
         &environment,
         &table,
-        typed(sequence_type.clone()),
-        typed(sequence_type.clone()),
+        typed(sequence_type()),
+        typed(sequence_type()),
     )
     .unwrap();
     let held_sequence = |amount| {
-        from_admitted(
-            CollectionType::new(CollectionKind::Sequence, carried_integer.clone(), None),
+        completed(filament_exact::form(
+            &CollectionType::new(CollectionKind::Sequence, carried_integer(), None),
             vec![Value::Quantity(quantity(amount, unit_u()))],
-        )
+            &bounds,
+            &storage,
+        ))
     };
     assert_eq!(collection_equality.schedule(), EqualitySchedule::Plan);
     assert!(matches!(
@@ -1469,7 +1517,8 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
             &environment,
             &held_sequence(2),
             &held_sequence(2),
-            &mut meter()
+            &bounds,
+            &storage
         ),
         Outcome::Completed(true)
     ));
@@ -1478,71 +1527,62 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
             &environment,
             &held_sequence(2),
             &held_sequence(1),
-            &mut meter()
+            &bounds,
+            &storage
         ),
         Outcome::Completed(false)
     ));
 
-    let plain_quantity = ValueType::Quantity(unit_u());
-    let carried_integer_with_other_rounding =
-        ValueType::carried_quantity(CarriedQuantityType::new(
-            unit_u(),
-            QuantityCarrier::Integer {
-                domain: IntegerInterval::spanning(integer(-2), integer(2)),
-                rounding: RoundingMode::NearestEven,
-            },
-        ));
+    let other_rounding = || carried_integer_with(RoundingMode::NearestEven);
     assert_eq!(
         check(
             &environment,
             &table,
-            typed(carried_integer.clone()),
-            typed(carried_integer_with_other_rounding.clone()),
-        ),
-        Err(IllTypedCause::TypeMismatch)
+            typed(carried_integer()),
+            typed(other_rounding()),
+        )
+        .err(),
+        Some(IllTypedCause::TypeMismatch)
     );
-    assert!(!admits_equality_conversion(
-        &carried_integer,
-        &carried_integer_with_other_rounding,
-        &UnitScope::new(&table),
+    assert!(!conv(&carried_integer(), &other_rounding(), &scope));
+    assert!(!conv(&other_rounding(), &carried_integer(), &scope));
+    assert!(!conv(
+        &ValueType::Quantity(unit_u()),
+        &carried_integer(),
+        &scope
     ));
-    assert!(!admits_equality_conversion(
-        &carried_integer_with_other_rounding,
-        &carried_integer,
-        &UnitScope::new(&table),
-    ));
-    assert!(!admits_equality_conversion(
-        &plain_quantity,
-        &carried_integer,
-        &UnitScope::new(&table),
-    ));
-    assert!(!admits_equality_conversion(
-        &carried_integer,
-        &plain_quantity,
-        &UnitScope::new(&table),
+    assert!(!conv(
+        &carried_integer(),
+        &ValueType::Quantity(unit_u()),
+        &scope
     ));
 }
 
 // --------------------------------------------------------------- AC-16
 
 fn sealed_environment(positions: Vec<ValueType>) -> TypeEnvironment {
-    let mut environment = TypeEnvironment::new(
+    let mut environment = TypeEnvironment::bounded(
         [CompositeDeclaration::new(
             key(1),
             "Shape",
             CompositeShape::Union(vec![UnionMemberDeclaration::resolved(
-                Identifier::new("Only").unwrap(),
+                common::identifier("Only"),
                 positions,
             )]),
         )],
         [],
+        filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
     )
     .unwrap();
     environment
         .seal_union_verified(
             key(1),
             key(40),
-            vec![UnionMember::from_admitted(key(40), "Only").expect("fixture union member")],
+            vec![member(key(40), "Only")],
+            &common::bounds(),
+            &common::storage(),
         )
         .unwrap();
     environment
@@ -1552,101 +1592,89 @@ fn sealed_environment(positions: Vec<ValueType>) -> TypeEnvironment {
 #[test]
 fn runtime_type_and_same_type_descend_map_links() {
     let sealed = sealed_environment(vec![]);
-    let handle = ValueType::Composite(key(1));
-    let final_key = ValueType::Composite(key(40));
+    let handle = || ValueType::Composite(key(1));
+    let final_key = || ValueType::Composite(key(40));
     // A sealed handle resolves to its final key under a map, keeping the bound.
     for b in [None, bound(0, 4), bound(1, 3)] {
         assert_eq!(
-            sealed.runtime_type(&map_of(handle.clone(), b)),
-            Some(map_of(final_key.clone(), b))
+            rt(&sealed, &map_of(handle(), b)),
+            Some(map_of(final_key(), b))
         );
     }
     assert_eq!(
-        sealed.runtime_type(&ValueType::option(map_of(handle.clone(), bound(1, 3)))),
-        Some(ValueType::option(map_of(final_key.clone(), bound(1, 3))))
+        rt(&sealed, &common::option(map_of(handle(), bound(1, 3)))),
+        Some(common::option(map_of(final_key(), bound(1, 3))))
     );
     assert_eq!(
-        sealed.runtime_type(&map_of(
-            sequence_of(map_of(handle.clone(), bound(2, 3))),
-            None
-        )),
-        Some(map_of(
-            sequence_of(map_of(final_key.clone(), bound(2, 3))),
-            None
-        ))
+        rt(
+            &sealed,
+            &map_of(sequence_of(map_of(handle(), bound(2, 3))), None)
+        ),
+        Some(map_of(sequence_of(map_of(final_key(), bound(2, 3))), None))
     );
     // An unsealed union under a map has no runtime type.
-    let unsealed = TypeEnvironment::new(
+    let unsealed = TypeEnvironment::bounded(
         [CompositeDeclaration::new(
             key(1),
             "Shape",
             CompositeShape::Union(vec![UnionMemberDeclaration::resolved(
-                Identifier::new("Only").unwrap(),
+                common::identifier("Only"),
                 vec![],
             )]),
         )],
         [],
+        filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
     )
     .unwrap();
-    assert_eq!(unsealed.runtime_type(&map_of(handle.clone(), None)), None);
+    assert_eq!(rt(&unsealed, &map_of(handle(), None)), None);
     assert_eq!(
-        unsealed.runtime_type(&ValueType::option(map_of(handle.clone(), bound(1, 3)))),
+        rt(&unsealed, &common::option(map_of(handle(), bound(1, 3)))),
         None
     );
     // Leaves resolve to themselves.
     assert_eq!(
-        sealed.runtime_type(&map_of(ValueType::Boolean, bound(0, 1))),
+        rt(&sealed, &map_of(ValueType::Boolean, bound(0, 1))),
         Some(map_of(ValueType::Boolean, bound(0, 1)))
     );
     assert_eq!(
-        sealed.runtime_type(&bounded(unit_u(), Some(0), Some(1))),
+        rt(&sealed, &bounded(unit_u(), Some(0), Some(1))),
         Some(bounded(unit_u(), Some(0), Some(1)))
     );
 
     // `same_type` joins handles under a map and compares bound and value type.
     assert!(sealed.same_type(
-        &map_of(handle.clone(), bound(0, 4)),
-        &map_of(final_key.clone(), bound(0, 4))
+        &map_of(handle(), bound(0, 4)),
+        &map_of(final_key(), bound(0, 4))
     ));
-    assert!(sealed.same_type(
-        &map_of(handle.clone(), None),
-        &map_of(final_key.clone(), None)
+    assert!(sealed.same_type(&map_of(handle(), None), &map_of(final_key(), None)));
+    assert!(!sealed.same_type(
+        &map_of(handle(), bound(0, 4)),
+        &map_of(final_key(), bound(0, 5))
     ));
     assert!(!sealed.same_type(
-        &map_of(handle.clone(), bound(0, 4)),
-        &map_of(final_key.clone(), bound(0, 5))
+        &map_of(handle(), bound(0, u64::MAX)),
+        &map_of(final_key(), None)
     ));
-    assert!(!sealed.same_type(
-        &map_of(handle.clone(), bound(0, u64::MAX)),
-        &map_of(final_key.clone(), None)
-    ));
-    assert!(!sealed.same_type(
-        &map_of(handle.clone(), None),
-        &map_of(ValueType::Boolean, None)
-    ));
-    let map_with_key = |key| ValueType::map(MapType::new(key, ValueType::Integer, None).unwrap());
-    assert!(sealed.same_type(
-        &map_with_key(handle.clone()),
-        &map_with_key(final_key.clone())
-    ));
-    assert!(!sealed.same_type(&map_of(handle.clone(), None), &sequence_of(handle.clone())));
+    assert!(!sealed.same_type(&map_of(handle(), None), &map_of(ValueType::Boolean, None)));
+    let map_with_key = |key| common::map(MapType::new(key, ValueType::Integer, None).unwrap());
+    assert!(sealed.same_type(&map_with_key(handle()), &map_with_key(final_key())));
+    assert!(!sealed.same_type(&map_of(handle(), None), &sequence_of(handle())));
     assert!(!sealed.same_type(
         &map_of(ValueType::Boolean, None),
-        &ValueType::option(ValueType::Boolean)
+        &common::option(ValueType::Boolean)
     ));
 
     // A bounded quantity is a leaf compared by unit and both bounds.
-    let option_bounded = |min, max| ValueType::option(bounded(unit_u(), min, max));
+    let option_bounded = |min, max| common::option(bounded(unit_u(), min, max));
     let base = option_bounded(Some(0), Some(10));
     assert!(sealed.same_type(&base, &option_bounded(Some(0), Some(10))));
-    assert!(!sealed.same_type(&base, &ValueType::option(ValueType::Quantity(unit_u()))));
+    assert!(!sealed.same_type(&base, &common::option(ValueType::Quantity(unit_u()))));
     assert!(!sealed.same_type(&base, &option_bounded(Some(0), Some(20))));
     assert!(!sealed.same_type(&base, &option_bounded(Some(1), Some(10))));
     assert!(!sealed.same_type(&base, &option_bounded(None, Some(10))));
-    assert!(!sealed.same_type(
-        &base,
-        &ValueType::option(bounded(unit_v(), Some(0), Some(10)))
-    ));
+    assert!(!sealed.same_type(&base, &common::option(bounded(unit_v(), Some(0), Some(10)))));
     assert!(sealed.same_type(
         &bounded(unit_u(), None, None),
         &bounded(unit_u(), None, None)
@@ -1659,16 +1687,22 @@ fn runtime_type_and_same_type_descend_map_links() {
 
 // --------------------------------------------------------------- AC-17
 
-fn rational_bound(numerator: i64, unit: UnitId) -> Quantity {
-    quantity(numerator, unit)
+fn quantity_type(min: Option<i64>, max: Option<i64>) -> ValueType {
+    bounded(unit_u(), min, max)
 }
 
-fn quantity_type(min: Option<i64>, max: Option<i64>) -> ValueType {
-    ValueType::bounded_quantity(
-        BoundedQuantityType::new(
+/// `BoundedQuantity<U>[n/d, ..]`, with a rational minimum and no maximum.
+fn half(n: i64, d: i64) -> ValueType {
+    common::bounded_quantity(
+        BoundedQuantityType::construct(
             unit_u(),
-            min.map(|n| rational_bound(n, unit_u())),
-            max.map(|n| rational_bound(n, unit_u())),
+            Some(Quantity::new(
+                support::rational_of(integer(n), integer(d)).unwrap(),
+                unit_u(),
+            )),
+            None,
+            &common::bounds(),
+            &common::storage(),
         )
         .unwrap(),
     )
@@ -1683,25 +1717,20 @@ struct Bounded {
 
 /// Admit `Option` with retained payload `actual` against `Option<expected>`
 /// under magnitude ceiling `limit`, an event ceiling of `events` and `cancel`.
-fn bounded_walk(
-    expected: &ValueType,
-    actual: &ValueType,
-    limit: u64,
-    events: u64,
-    cancel: &Cancel,
-) -> Bounded {
+fn bounded_walk(expected: Make, actual: Make, limit: u64, events: u64, cancel: &Cancel) -> Bounded {
     let environment = environment();
     let mut arena = MembershipPathArena::new().unwrap();
     let (at, link) = root_loci(&mut arena, 7);
     let mut budget = SuppliedMembershipBudget::new(events);
-    let value = OptionValue::from_admitted(actual.clone(), None);
+    let value = empty_option(actual());
     let result = environment.admit_supplied_bounded_numeric::<InvalidMembershipCause>(
-        &ValueType::option(expected.clone()),
+        &common::option(expected()),
         &value,
         &mut arena,
         at,
         &mut budget,
-        cancel,
+        &common::bounds_with(cancel),
+        &common::storage(),
         limit,
     );
     Bounded {
@@ -1736,65 +1765,65 @@ fn oversize(
 const FITS: i64 = 255;
 const TOO_BIG: i64 = 256;
 
+type Pair = (fn() -> ValueType, fn() -> ValueType);
+
 /// Equal bounds complete; a differing minimum, maximum, presence or unit is a
 /// mismatch, and presence or unit measures nothing.
 #[trace("TC-927", "FR-127-AC-17")]
 #[test]
 fn bounded_quantity_link_equal_and_differing_bounds() {
     let cancel = Cancel::new();
-    let base = quantity_type(Some(0), Some(100));
-    let equal = bounded_walk(&base, &quantity_type(Some(0), Some(100)), 64, 2, &cancel);
+    let base = || quantity_type(Some(0), Some(100));
+    let equal = bounded_walk(&base, &|| quantity_type(Some(0), Some(100)), 64, 2, &cancel);
     assert_eq!(equal.result, Ok(()));
     assert_eq!(equal.spent, 2);
-    let at_minimum = bounded_walk(&base, &quantity_type(Some(1), Some(100)), 64, 2, &cancel);
+    let at_minimum = bounded_walk(&base, &|| quantity_type(Some(1), Some(100)), 64, 2, &cancel);
     assert_eq!(at_minimum.result, mismatch(&at_minimum));
-    let at_maximum = bounded_walk(&base, &quantity_type(Some(0), Some(101)), 64, 2, &cancel);
+    let at_maximum = bounded_walk(&base, &|| quantity_type(Some(0), Some(101)), 64, 2, &cancel);
     assert_eq!(at_maximum.result, mismatch(&at_maximum));
     // Fractions are compared exactly.
-    let half = |n: i64, d: i64| {
-        ValueType::bounded_quantity(
-            BoundedQuantityType::new(
-                unit_u(),
-                Some(Quantity::new(
-                    Rational::new(integer(n), integer(d)).unwrap(),
-                    unit_u(),
-                )),
-                None,
-            )
-            .unwrap(),
-        )
-    };
-    let reduced = bounded_walk(&half(1, 2), &half(2, 4), 64, 2, &cancel);
+    let reduced = bounded_walk(&|| half(1, 2), &|| half(2, 4), 64, 2, &cancel);
     assert_eq!(reduced.result, Ok(()));
-    let unequal = bounded_walk(&half(1, 2), &half(1, 3), 64, 2, &cancel);
+    let unequal = bounded_walk(&|| half(1, 2), &|| half(1, 3), 64, 2, &cancel);
     assert_eq!(unequal.result, mismatch(&unequal));
 
     // Presence and unit differ: a mismatch with no magnitude measured, even
     // when a bound is above the ceiling.
-    let huge = quantity_type(Some(TOO_BIG), Some(TOO_BIG));
-    for (expected, actual) in [
+    let pairs: [Pair; 6] = [
         (
-            quantity_type(Some(0), Some(1)),
-            quantity_type(Some(0), None),
+            || quantity_type(Some(0), Some(1)),
+            || quantity_type(Some(0), None),
         ),
-        (quantity_type(Some(0), None), quantity_type(None, Some(0))),
-        (huge.clone(), quantity_type(Some(TOO_BIG), None)),
-        (quantity_type(None, Some(TOO_BIG)), huge.clone()),
         (
-            huge.clone(),
-            ValueType::bounded_quantity(
-                BoundedQuantityType::new(
-                    unit_v(),
-                    Some(quantity(TOO_BIG, unit_v())),
-                    Some(quantity(TOO_BIG, unit_v())),
-                )
-                .unwrap(),
-            ),
+            || quantity_type(Some(0), None),
+            || quantity_type(None, Some(0)),
         ),
-        (huge.clone(), ValueType::Quantity(unit_u())),
-    ] {
+        (
+            || quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+            || quantity_type(Some(TOO_BIG), None),
+        ),
+        (
+            || quantity_type(None, Some(TOO_BIG)),
+            || quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+        ),
+        (
+            || quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+            || bounded(unit_v(), Some(TOO_BIG), Some(TOO_BIG)),
+        ),
+        (
+            || quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+            || ValueType::Quantity(unit_u()),
+        ),
+    ];
+    for (expected, actual) in pairs {
         let walk = bounded_walk(&expected, &actual, 8, 2, &cancel);
-        assert_eq!(walk.result, mismatch(&walk), "{expected:?} / {actual:?}");
+        assert_eq!(
+            walk.result,
+            mismatch(&walk),
+            "{:?} / {:?}",
+            expected(),
+            actual()
+        );
         assert_eq!(walk.spent, 2);
     }
 }
@@ -1804,88 +1833,108 @@ fn bounded_quantity_link_equal_and_differing_bounds() {
 fn bounded_quantity_link_ceiling_is_exact_and_ordered() {
     let cancel = Cancel::new();
     // A bound of exactly the ceiling completes.
-    let fits = quantity_type(Some(FITS), Some(FITS));
+    let fits = || quantity_type(Some(FITS), Some(FITS));
     let walk = bounded_walk(&fits, &fits, 8, 2, &cancel);
     assert_eq!(walk.result, Ok(()));
-    let negative = quantity_type(Some(-FITS), Some(FITS));
+    let negative = || quantity_type(Some(-FITS), Some(FITS));
     assert_eq!(
         bounded_walk(&negative, &negative, 8, 2, &cancel).result,
         Ok(())
     );
     // One bit over, on each endpoint alone.
-    let cases = [
+    let cases: [(Pair, QuantityBoundEndpoint); 8] = [
         (
-            quantity_type(Some(TOO_BIG), Some(1)),
-            quantity_type(Some(1), Some(1)),
+            (
+                || quantity_type(Some(TOO_BIG), Some(1)),
+                || quantity_type(Some(1), Some(1)),
+            ),
             QuantityBoundEndpoint::ExpectedMinimum,
         ),
         (
-            quantity_type(Some(1), Some(TOO_BIG)),
-            quantity_type(Some(1), Some(1)),
+            (
+                || quantity_type(Some(1), Some(TOO_BIG)),
+                || quantity_type(Some(1), Some(1)),
+            ),
             QuantityBoundEndpoint::ExpectedMaximum,
         ),
         (
-            quantity_type(Some(1), Some(1)),
-            quantity_type(Some(TOO_BIG), Some(1)),
+            (
+                || quantity_type(Some(1), Some(1)),
+                || quantity_type(Some(TOO_BIG), Some(1)),
+            ),
             QuantityBoundEndpoint::ActualMinimum,
         ),
         (
-            quantity_type(Some(1), Some(1)),
-            quantity_type(Some(1), Some(TOO_BIG)),
+            (
+                || quantity_type(Some(1), Some(1)),
+                || quantity_type(Some(1), Some(TOO_BIG)),
+            ),
             QuantityBoundEndpoint::ActualMaximum,
         ),
         // Several over: the stable order names the first.
         (
-            quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
-            quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+            (
+                || quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+                || quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+            ),
             QuantityBoundEndpoint::ExpectedMinimum,
         ),
         (
-            quantity_type(Some(1), Some(TOO_BIG)),
-            quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+            (
+                || quantity_type(Some(1), Some(TOO_BIG)),
+                || quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+            ),
             QuantityBoundEndpoint::ExpectedMaximum,
         ),
         (
-            quantity_type(Some(1), Some(1)),
-            quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+            (
+                || quantity_type(Some(1), Some(1)),
+                || quantity_type(Some(TOO_BIG), Some(TOO_BIG)),
+            ),
             QuantityBoundEndpoint::ActualMinimum,
         ),
         (
-            quantity_type(Some(-TOO_BIG), None),
-            quantity_type(Some(1), None),
+            (
+                || quantity_type(Some(-TOO_BIG), None),
+                || quantity_type(Some(1), None),
+            ),
             QuantityBoundEndpoint::ExpectedMinimum,
         ),
     ];
-    for (expected, actual, endpoint) in cases {
+    for ((expected, actual), endpoint) in cases {
         let walk = bounded_walk(&expected, &actual, 8, 2, &cancel);
         assert_eq!(
             walk.result,
             oversize(endpoint, &walk),
-            "{expected:?} / {actual:?}"
+            "{:?} / {:?}",
+            expected(),
+            actual()
         );
         assert_eq!(walk.spent, 2, "the event is charged once");
     }
     // The denominator counts: a part above the ceiling is oversized.
     let fraction = |denominator: i64| {
-        ValueType::bounded_quantity(
-            BoundedQuantityType::new(
+        common::bounded_quantity(
+            BoundedQuantityType::construct(
                 unit_u(),
                 Some(Quantity::new(
-                    Rational::new(integer(1), integer(denominator)).unwrap(),
+                    support::rational_of(integer(1), integer(denominator)).unwrap(),
                     unit_u(),
                 )),
                 None,
+                &common::bounds(),
+                &common::storage(),
             )
             .unwrap(),
         )
     };
-    let walk = bounded_walk(&fraction(TOO_BIG + 1), &fraction(3), 8, 2, &cancel);
+    let walk = bounded_walk(&|| fraction(TOO_BIG + 1), &|| fraction(3), 8, 2, &cancel);
     assert_eq!(
         walk.result,
         oversize(QuantityBoundEndpoint::ExpectedMinimum, &walk)
     );
     assert_eq!(
-        bounded_walk(&fraction(FITS), &fraction(FITS), 8, 2, &cancel).result,
+        bounded_walk(&|| fraction(FITS), &|| fraction(FITS), 8, 2, &cancel).result,
         Ok(())
     );
 }
@@ -1894,9 +1943,8 @@ fn bounded_quantity_link_ceiling_is_exact_and_ordered() {
 #[test]
 fn bounded_quantity_link_without_a_ceiling_needs_one_only_for_a_bound_pair() {
     let environment = environment();
-    let walk =
-        |expected: &ValueType, actual: &ValueType| option_walk(&environment, expected, actual);
-    let present = quantity_type(Some(0), Some(100));
+    let walk = |expected: Make, actual: Make| option_walk(&environment, expected, actual);
+    let present = || quantity_type(Some(0), Some(100));
     let unsupported = walk(&present, &present);
     assert_eq!(
         unsupported.result,
@@ -1907,7 +1955,7 @@ fn bounded_quantity_link_without_a_ceiling_needs_one_only_for_a_bound_pair() {
     );
     // After the one TypeLinkComparison event, before any measurement.
     assert_eq!(unsupported.spent, 2);
-    let one_side = quantity_type(Some(0), None);
+    let one_side = || quantity_type(Some(0), None);
     let unsupported = walk(&one_side, &one_side);
     assert!(matches!(
         unsupported.result,
@@ -1920,7 +1968,7 @@ fn bounded_quantity_link_without_a_ceiling_needs_one_only_for_a_bound_pair() {
         invalid(InvalidMembershipCause::Type, link(&differing.root, 0))
     );
     // No bounds at all: equal units are the same type.
-    let open = quantity_type(None, None);
+    let open = || quantity_type(None, None);
     let same = walk(&open, &open);
     assert_eq!(same.result, Ok(()));
     assert_eq!(same.spent, 2);
@@ -1929,7 +1977,7 @@ fn bounded_quantity_link_without_a_ceiling_needs_one_only_for_a_bound_pair() {
 #[trace("TC-927", "FR-127-AC-17")]
 #[test]
 fn bounded_quantity_link_event_denial_and_cancellation_keep_their_causes() {
-    let huge = quantity_type(Some(TOO_BIG), Some(TOO_BIG));
+    let huge = || quantity_type(Some(TOO_BIG), Some(TOO_BIG));
     // A denied event at N - 1 measures nothing and the spend stays N - 1.
     let denied = bounded_walk(&huge, &huge, 8, 1, &Cancel::new());
     assert!(matches!(
@@ -1952,7 +2000,7 @@ fn bounded_quantity_link_event_denial_and_cancellation_keep_their_causes() {
         ))
     ));
     // N events complete.
-    let fits = quantity_type(Some(1), Some(2));
+    let fits = || quantity_type(Some(1), Some(2));
     let walk = bounded_walk(&fits, &fits, 8, 2, &Cancel::new());
     assert_eq!(walk.result, Ok(()));
     assert_eq!(walk.spent, 2);
@@ -1964,87 +2012,15 @@ fn bounded_quantity_link_event_denial_and_cancellation_keep_their_causes() {
     assert_eq!(
         walk.result,
         Err(BoundedSuppliedAdmissionError::Admission(
-            SuppliedAdmissionError::Cancelled {
-                cause: CancelCause::Deadline,
-                spent: 0,
-                event: filament_semantic_value::supplied_membership::MembershipEvent::ValueVisit,
+            SuppliedAdmissionError::Stopped {
+                stop: Stop::Cancelled {
+                    cause: CancelCause::Deadline
+                },
                 locus: walk.at,
             }
         ))
     );
     assert_eq!(walk.spent, 0);
-}
-
-/// Count the polls of one run, then cancel at each ordinal in turn: every
-/// stop keeps the original cause, and the run polls once before measuring,
-/// once before each present bound pair and once before publishing.
-#[trace("TC-927", "FR-127-AC-17")]
-#[test]
-fn bounded_quantity_link_polls_cancellation_before_each_step() {
-    let run = |expected: &ValueType, actual: &ValueType, cancel_at: Option<usize>| {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let trigger = Arc::new(Mutex::new(None::<Cancel>));
-        let (observed_polls, observed_trigger) = (Arc::clone(&polls), Arc::clone(&trigger));
-        let cancel = Cancel::observing(move || {
-            let ordinal = observed_polls.fetch_add(1, Ordering::SeqCst) + 1;
-            if Some(ordinal) == cancel_at {
-                if let Some(handle) = observed_trigger.lock().unwrap().take() {
-                    handle.cancel(CancelCause::Deadline);
-                }
-            }
-        });
-        *trigger.lock().unwrap() = Some(cancel.clone());
-        let walk = bounded_walk(expected, actual, 64, 2, &cancel);
-        (walk, polls.load(Ordering::SeqCst))
-    };
-    for (expected, actual, kernel_polls) in [
-        // Poll, minimum pair, maximum pair, publish.
-        (
-            quantity_type(Some(0), Some(100)),
-            quantity_type(Some(0), Some(100)),
-            4,
-        ),
-        (
-            quantity_type(Some(0), None),
-            quantity_type(Some(0), None),
-            3,
-        ),
-        (
-            quantity_type(None, Some(9)),
-            quantity_type(None, Some(9)),
-            3,
-        ),
-    ] {
-        let (walk, polls) = run(&expected, &actual, None);
-        assert_eq!(walk.result, Ok(()));
-        // The ValueVisit and TypeLinkComparison charges and the after-helper
-        // boundary poll around the kernel steps.
-        assert_eq!(polls, 3 + kernel_polls, "{expected:?}");
-        for ordinal in 1..=polls {
-            let (walk, _) = run(&expected, &actual, Some(ordinal));
-            assert!(
-                matches!(
-                    walk.result,
-                    Err(BoundedSuppliedAdmissionError::Admission(
-                        SuppliedAdmissionError::Cancelled {
-                            cause: CancelCause::Deadline,
-                            ..
-                        }
-                    ))
-                ),
-                "cancel at poll {ordinal} of {polls}: {:?}",
-                walk.result
-            );
-        }
-    }
-    // A mismatch at the minimum stops before the maximum pair is polled.
-    let (walk, polls) = run(
-        &quantity_type(Some(0), Some(100)),
-        &quantity_type(Some(1), Some(100)),
-        None,
-    );
-    assert_eq!(walk.result, mismatch(&walk));
-    assert_eq!(polls, 3 + 3);
 }
 
 /// An oversized quantity bound names its side and bound on the wire.

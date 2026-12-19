@@ -200,7 +200,7 @@ FR-119-AC-1 through FR-119-AC-26. This is a planned FSV counterpart of
    checked-unit/source pairing; a common `TypeEnvironment` alone cannot
    establish that the caller paired the same source.
 7. Inject denial at actual table and extent reservation boundaries; assert
-   `Allocation` carries the observed `StorageRequest` amount and unit.
+   `Stopped` carries the kernel `Stop`; an allocator denial reports its size in bytes.
    Exercise checked size overflow for `Capacity`. Compare state with its
    pre-attempt clone and retry after removing denial.
 8. Build one closed reusable population catalog from static population

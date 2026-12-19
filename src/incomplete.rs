@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Typed incomplete outcomes whose cause is not a denied kernel charge.
+//! Typed incomplete outcomes whose cause is semantic, not a kernel stop.
 //!
-//! The kernel's [`filament_exact::Incomplete`] represents only a denied
-//! charge. Evaluation families also preserve semantic incompleteness with its
-//! original cause, source path, and owner-funded catalog projection.
+//! Evaluation families preserve semantic incompleteness with its original
+//! cause, source path, and owner-funded catalog projection.
 
-use filament_exact::{IdentityCopyError, ValueFundingError, ValueFundingRequest};
+use filament_exact::{Bounds, Needed, PhysicalStop, Stop, StorageBudget};
 use ix_trace_rs::implements;
 
 use crate::catalog::projection::{FieldFormatter, ProjectionFailure, ProjectionUnavailable};
 use crate::catalog::{CatalogCode, Category};
-use crate::native_funding::NativeFunding;
+use crate::scratch::Scratch;
 use crate::value_path::{RuntimeValuePath, ValuePathStep};
 
 /// A family-owned incomplete cause (ADR-013 O-16/O-17).
 ///
 /// Unlike [`crate::catalog::CatalogCoded`], this trait does not describe a
 /// refusal. Implementations always map to [`Category::Incomplete`]; callers
-/// must not turn them into a kernel meter record.
+/// must not turn them into a kernel stop.
 pub trait IncompleteCoded: core::fmt::Debug + Send + Sync + 'static {
     /// This cause's catalog code and cause pair.
     fn catalog_code(&self) -> CatalogCode;
@@ -48,7 +47,7 @@ pub trait IncompleteCoded: core::fmt::Debug + Send + Sync + 'static {
 }
 
 /// An unavailable sequence occurrence stopped a collection operation.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct UnavailableObservation {
     index: usize,
     value_path: Option<RuntimeValuePath>,
@@ -72,34 +71,41 @@ impl UnavailableObservation {
         self.index
     }
 
-    /// Attach the exact source collection path under the diagnostic owner's
-    /// work and retained-byte grants. `source_position` is the original
+    /// Attach the exact source collection path under the caller's
+    /// bounds and storage budget. `source_position` is the original
     /// position after applying the operand's source-position mapping; `index()`
     /// continues to report the native scan position. On denial, the original
     /// cause and unchanged prefix are returned with the original typed denial.
     /// # Errors
     /// The owner's refusal, impossible capacity, or native allocation failure.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the failure carries the kernel Stop unchanged"
+    )]
     #[implements("FSpec-FR-331-AC-87", "FSpec-FR-145-AC-15")]
-    pub fn attach_value_path<E>(
+    pub fn attach_value_path(
         mut self,
         mut prefix: RuntimeValuePath,
         source_position: usize,
-        before: &mut impl FnMut(ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<Self, IncompletePathFailure<E>> {
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Self, IncompletePathFailure> {
         let Some(index) = u64::try_from(source_position).ok() else {
-            let requested = source_position;
             return Err(IncompletePathFailure {
                 cause: self,
                 path_prefix: prefix,
-                error: IdentityCopyError::Capacity { requested },
+                error: Stop::Physical(PhysicalStop::Capacity {
+                    requested: Needed::Unrepresentable,
+                }),
             });
         };
-        let funding = NativeFunding::new(before);
-        if let Err(error) = funding.push(&mut prefix.steps, ValuePathStep::Index(index)) {
+        if let Err(error) =
+            Scratch::new(bounds, storage).push(&mut prefix.steps, ValuePathStep::Index(index))
+        {
             return Err(IncompletePathFailure {
                 cause: self,
                 path_prefix: prefix,
-                error: error.into_value(),
+                error,
             });
         }
         self.value_path = Some(prefix);
@@ -148,22 +154,16 @@ impl IncompleteCoded for UnavailableObservation {
 /// A denied attempt to attach the source path to an unavailable occurrence.
 /// It owns the original cause and unchanged path prefix.
 #[derive(Debug)]
-pub struct IncompletePathFailure<E> {
+pub struct IncompletePathFailure {
     cause: UnavailableObservation,
     path_prefix: RuntimeValuePath,
-    error: ValueFundingError<E>,
+    error: Stop,
 }
 
-impl<E> IncompletePathFailure<E> {
-    /// Return the exact cause, untouched prefix and original typed denial.
+impl IncompletePathFailure {
+    /// Return the exact cause, untouched prefix and the kernel stop.
     #[must_use]
-    pub fn into_parts(
-        self,
-    ) -> (
-        UnavailableObservation,
-        RuntimeValuePath,
-        ValueFundingError<E>,
-    ) {
+    pub fn into_parts(self) -> (UnavailableObservation, RuntimeValuePath, Stop) {
         (self.cause, self.path_prefix, self.error)
     }
 }
@@ -172,16 +172,38 @@ impl<E> IncompletePathFailure<E> {
 mod tests {
     use alloc::string::String;
     use alloc::vec;
-    use alloc::vec::Vec;
-    use filament_exact::{IdentityCopyError, ValueFundingRequest};
+    use filament_exact::{
+        Bounds, Cancel, CancelCause, Needed, PhysicalStop, Stop, StorageBudget, StorageClass,
+        ValueLimits,
+    };
     use ix_trace_rs::trace;
 
     use super::{IncompleteCoded, UnavailableObservation};
-    use crate::catalog::projection::{incomplete_fields_with_funding, ProjectionFailure};
+    use crate::catalog::projection::{incomplete_fields, ProjectionError, ProjectionFailure};
     use crate::catalog::{CatalogCode, Category};
     use crate::value_path::{
         ObservationIdentity, RuntimeValuePath, ValuePathStep, ValuePathSubject,
     };
+
+    fn bounds() -> Bounds {
+        Bounds::new(
+            ValueLimits {
+                integer_bits: 1024,
+                decimal_digits: 1024,
+                scale_expansion: 1024,
+                text_input_bytes: 1024,
+                text_scalars: 1024,
+                normalized_scalars: 1024,
+                unit_edges: 1024,
+                value_occurrences: 1024,
+            },
+            Cancel::new(),
+        )
+    }
+
+    fn storage(bound: u64) -> StorageBudget {
+        StorageBudget::new(StorageClass::Workspace, bound)
+    }
 
     fn path() -> RuntimeValuePath {
         RuntimeValuePath {
@@ -284,66 +306,31 @@ mod tests {
     /// Trace: FSpec-FR-145-AC-15, FSpec-FR-331-AC-87.
     #[trace("FSpec-FR-145-AC-15", "FSpec-FR-331-AC-87")]
     #[test]
-    fn funded_path_attachment_ends_at_the_exact_unavailable_index() {
+    fn path_attachment_ends_at_the_exact_unavailable_index() {
+        let (bounds, storage) = (bounds(), storage(1 << 20));
         for index in [0, 1, 3] {
-            let mut events = Vec::new();
-            let mut fund = |event| {
-                events.push(event);
-                Ok::<(), &'static str>(())
-            };
             let incomplete = UnavailableObservation::new(index)
-                .attach_value_path(path(), index, &mut fund)
-                .expect("owner funds terminal path step");
+                .attach_value_path(path(), index, &bounds, &storage)
+                .expect("the storage budget admits the terminal path step");
             assert_eq!(incomplete.index(), index);
             let value_path = incomplete.value_path().expect("path was attached");
             assert_attached_path(value_path, index);
-            assert!(matches!(
-                events.first(),
-                Some(ValueFundingRequest::Work { .. })
-            ));
-            assert!(events
-                .iter()
-                .any(|event| matches!(event, ValueFundingRequest::InitializePayload { .. })));
         }
         let mapped = UnavailableObservation::new(1)
-            .attach_value_path(path(), 3, &mut |_| Ok::<(), ()>(()))
-            .expect("owner funds mapped source position");
+            .attach_value_path(path(), 3, &bounds, &storage)
+            .expect("the storage budget admits the mapped source position");
         assert_eq!(mapped.index(), 1);
         assert_attached_path(mapped.value_path().expect("mapped path retained"), 3);
+        assert_eq!(storage.live(), 0);
     }
 
     /// Trace: FSpec-FR-145-AC-15, FSpec-FR-331-AC-87.
     #[trace("FSpec-FR-145-AC-15", "FSpec-FR-331-AC-87")]
     #[test]
-    fn funded_path_append_uses_one_work_unit_when_capacity_is_already_admitted() {
-        let mut prefix = path();
-        prefix.steps.reserve(1);
-        let mut work_units = 0_u64;
-        let mut fund = |event| match event {
-            ValueFundingRequest::Work { units } => {
-                work_units += units;
-                if work_units > 1 {
-                    Err("unneeded-work")
-                } else {
-                    Ok(())
-                }
-            }
-            _ => Ok(()),
-        };
-        let incomplete = UnavailableObservation::new(0)
-            .attach_value_path(prefix, 0, &mut fund)
-            .expect("the already-capacious append needs one work unit");
-        assert_eq!(work_units, 1);
-        assert_attached_path(incomplete.value_path().expect("path was attached"), 0);
-    }
-
-    /// Trace: FSpec-FR-145-AC-15, FSpec-FR-331-AC-87.
-    #[trace("FSpec-FR-145-AC-15", "FSpec-FR-331-AC-87")]
-    #[test]
-    fn funded_path_append_preserves_typed_key_index_and_four_label_root() {
+    fn path_append_preserves_typed_key_index_and_four_label_root() {
         let incomplete = UnavailableObservation::new(1)
-            .attach_value_path(rich_path(), 3, &mut |_| Ok::<(), ()>(()))
-            .expect("owner funds terminal path step");
+            .attach_value_path(rich_path(), 3, &bounds(), &storage(1 << 20))
+            .expect("the storage budget admits the terminal path step");
         assert_eq!(incomplete.index(), 1);
         assert_rich_prefix_preserved(incomplete.value_path().expect("path attached"));
     }
@@ -351,42 +338,46 @@ mod tests {
     /// Trace: FSpec-FR-145-AC-15, FSpec-FR-331-AC-87.
     #[trace("FSpec-FR-145-AC-15", "FSpec-FR-331-AC-87")]
     #[test]
-    fn path_work_or_byte_denial_returns_original_cause_prefix_and_denial() {
-        for deny_reserve in [false, true] {
-            let original = UnavailableObservation::new(3);
-            let mut requests = Vec::new();
-            let mut fund = |event| {
-                requests.push(event);
-                if (deny_reserve && matches!(event, ValueFundingRequest::Reserve { .. }))
-                    || (!deny_reserve && matches!(event, ValueFundingRequest::Work { .. }))
-                {
-                    Err("owner-denied")
-                } else {
-                    Ok(())
-                }
-            };
-            let failure = original
-                .clone()
-                .attach_value_path(path(), 3, &mut fund)
-                .expect_err("owner denial must retain the cause");
-            let (cause, prefix, error) = failure.into_parts();
-            assert_eq!(cause.index(), original.index());
-            assert!(cause.value_path().is_none());
-            let expected = path();
-            assert_eq!(prefix.observation, expected.observation);
-            assert_eq!(prefix.subject, expected.subject);
-            assert_eq!(prefix.steps.len(), expected.steps.len());
-            assert!(
-                matches!(prefix.steps.first(), Some(ValuePathStep::Member(name)) if name == "items")
-            );
-            assert_eq!(error, IdentityCopyError::Policy("owner-denied"));
-            assert_eq!(
-                requests
-                    .iter()
-                    .any(|event| matches!(event, ValueFundingRequest::Reserve { .. })),
-                deny_reserve
-            );
-        }
+    fn a_storage_denial_returns_original_cause_prefix_and_bytes() {
+        let original_index = UnavailableObservation::new(3).index();
+        let failure = UnavailableObservation::new(3)
+            .attach_value_path(path(), 3, &bounds(), &storage(0))
+            .expect_err("a zero storage bound denies the growth");
+        let (cause, prefix, stop) = failure.into_parts();
+        assert_eq!(cause.index(), original_index);
+        assert!(cause.value_path().is_none());
+        let expected = path();
+        assert_eq!(prefix.observation, expected.observation);
+        assert_eq!(prefix.subject, expected.subject);
+        assert_eq!(prefix.steps.len(), expected.steps.len());
+        assert!(
+            matches!(prefix.steps.first(), Some(ValuePathStep::Member(name)) if name == "items")
+        );
+        assert!(matches!(
+            stop,
+            Stop::Physical(PhysicalStop::WorkspaceLimit {
+                requested: Needed::Exact(bytes),
+                ..
+            }) if bytes > 0
+        ));
+    }
+
+    /// Trace: FSpec-FR-331-AC-87.
+    #[trace("FSpec-FR-331-AC-87")]
+    #[test]
+    fn a_cancelled_attachment_reports_the_cause_unchanged() {
+        let bounds = bounds();
+        bounds.cancel().cancel(CancelCause::Deadline);
+        let failure = UnavailableObservation::new(1)
+            .attach_value_path(path(), 1, &bounds, &storage(1 << 20))
+            .expect_err("the cancelled handle stops the attachment");
+        let (_, _, stop) = failure.into_parts();
+        assert_eq!(
+            stop,
+            Stop::Cancelled {
+                cause: CancelCause::Deadline
+            }
+        );
     }
 
     /// Trace: FSpec-FR-331-AC-87.
@@ -394,24 +385,11 @@ mod tests {
     #[test]
     fn incomplete_fields_are_projected_only_after_owner_admission() {
         let cause = UnavailableObservation::new(1);
-        let mut events = Vec::new();
-        let mut accept = |event| {
-            events.push(event);
-            Ok::<(), &'static str>(())
-        };
+        let (bounds, storage) = (bounds(), storage(1 << 20));
+        let mut accept = |_| Ok::<(), &'static str>(());
         assert_eq!(
-            incomplete_fields_with_funding(&cause, &mut accept),
+            incomplete_fields(&cause, &bounds, &storage, &mut accept),
             Ok(Ok(None))
-        );
-        assert!(matches!(
-            events.first(),
-            Some(ValueFundingRequest::Work { units: 1 })
-        ));
-
-        let mut deny = |_| Err::<(), _>("diagnostic-owner-denied");
-        assert_eq!(
-            incomplete_fields_with_funding(&cause, &mut deny),
-            Err(IdentityCopyError::Policy("diagnostic-owner-denied"))
         );
         assert_eq!(cause.index(), 1);
     }
@@ -437,8 +415,9 @@ mod tests {
         }
 
         let cause = Fields;
+        let (bounds, storage) = (bounds(), storage(1 << 20));
         let mut accept = |_| Ok::<(), &'static str>(());
-        let projected = incomplete_fields_with_funding(&cause, &mut accept)
+        let projected = incomplete_fields(&cause, &bounds, &storage, &mut accept)
             .expect("owner admits fields")
             .expect("cause supplies funded projection")
             .expect("fields are present");
@@ -446,12 +425,50 @@ mod tests {
 
         let mut deny = |_| Err::<(), _>("field-owner-denied");
         assert_eq!(
-            incomplete_fields_with_funding(&cause, &mut deny),
-            Err(IdentityCopyError::Policy("field-owner-denied"))
+            incomplete_fields(&cause, &bounds, &storage, &mut deny),
+            Err(ProjectionError::Caller("field-owner-denied"))
         );
         assert_eq!(
             cause.catalog_code(),
             CatalogCode::new("incomplete_population", "missing-required-artifact")
         );
+    }
+
+    /// Trace: FSpec-FR-331-AC-87.
+    #[trace("FSpec-FR-331-AC-87")]
+    #[test]
+    fn a_family_callback_trips_the_cancel_mid_projection() {
+        #[derive(Debug)]
+        struct Fields;
+        impl IncompleteCoded for Fields {
+            fn catalog_code(&self) -> CatalogCode {
+                CatalogCode::new("incomplete_population", "missing-required-artifact")
+            }
+
+            fn project_incomplete_fields(
+                &self,
+                output: &mut crate::catalog::projection::FieldFormatter<'_>,
+            ) -> Result<Option<()>, ProjectionFailure> {
+                output.text("first", "one")?;
+                output.text("second", "two")?;
+                Ok(Some(()))
+            }
+        }
+
+        let bounds = bounds();
+        let storage = storage(1 << 20);
+        let mut grants = 0_u32;
+        let mut trip = |_| {
+            grants += 1;
+            bounds.cancel().cancel(CancelCause::Requested);
+            Ok::<(), ()>(())
+        };
+        assert_eq!(
+            incomplete_fields(&Fields, &bounds, &storage, &mut trip),
+            Err(ProjectionError::Stopped(Stop::Cancelled {
+                cause: CancelCause::Requested
+            }))
+        );
+        assert_eq!(storage.live(), 0);
     }
 }

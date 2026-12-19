@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 
 use filament_canonical::{Encode, Error, Sink, Writer};
-use filament_exact::NodeKey;
+use filament_exact::{Bounds, NodeKey, Stop, StorageBudget};
 
 /// One step row of a refinement declaration, named by its zero-based position
 /// in the declaration node's `steps` order, which is declaration order
@@ -103,20 +103,49 @@ impl StepSimulationRecord {
     }
 }
 
-impl Encode for StepSimulationRecord {
-    fn encode_into<S: Sink + ?Sized>(&self, writer: &mut Writer<'_, S>) -> Result<(), Error> {
+/// Why a record was not encoded.
+#[derive(Debug)]
+pub enum RecordEncodeError {
+    /// The canonical writer refused.
+    Encode(Error),
+    /// Rendering a node identity stopped: cancellation, a bound or an allocator denial.
+    Stopped(Stop),
+}
+
+impl From<Error> for RecordEncodeError {
+    fn from(error: Error) -> Self {
+        Self::Encode(error)
+    }
+}
+
+impl From<Stop> for RecordEncodeError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
+impl StepSimulationRecord {
+    /// Write the record as canonical JSON, each node identity rendered within
+    /// `bounds` and `storage`.
+    pub fn encode_with<S: Sink + ?Sized>(
+        &self,
+        writer: &mut Writer<'_, S>,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<(), RecordEncodeError> {
         writer.begin_object()?;
         writer.name("hypotheses")?;
         writer.begin_array()?;
         for key in &self.hypotheses {
-            writer.string(&alloc::string::ToString::to_string(key))?;
+            writer.string(key.to_identity_text(bounds, storage)?.as_str())?;
         }
         writer.end_array()?;
         writer.name("obligation")?;
         self.obligation.encode_into(writer)?;
         writer.name("refinement")?;
-        writer.string(&alloc::string::ToString::to_string(&self.refinement))?;
-        writer.end_object()
+        writer.string(self.refinement.to_identity_text(bounds, storage)?.as_str())?;
+        writer.end_object()?;
+        Ok(())
     }
 }
 
@@ -126,11 +155,49 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    use filament_canonical::{to_vec, Error, Limits};
-    use filament_exact::NodeKey;
+    use filament_canonical::{to_vec as encode_vec, Encode, Error, Limits, Sink, Writer};
+    use filament_exact::{Bounds, Cancel, NodeKey, StorageBudget, StorageClass, ValueLimits};
     use ix_trace_rs::trace;
 
     use super::{StepObligation, StepRowRef, StepSimulationRecord};
+
+    struct Rendered<'a>(&'a StepSimulationRecord, Bounds, StorageBudget);
+
+    impl Encode for Rendered<'_> {
+        fn encode_into<S: Sink + ?Sized>(&self, writer: &mut Writer<'_, S>) -> Result<(), Error> {
+            match self.0.encode_with(writer, &self.1, &self.2) {
+                Ok(()) => Ok(()),
+                Err(super::RecordEncodeError::Encode(error)) => Err(error),
+                Err(super::RecordEncodeError::Stopped(stop)) => {
+                    panic!("rendering stopped: {stop:?}")
+                }
+            }
+        }
+    }
+
+    fn to_vec(record: &StepSimulationRecord, limits: Limits) -> Result<Vec<u8>, Error> {
+        let bounds = Bounds::new(
+            ValueLimits {
+                integer_bits: 1024,
+                decimal_digits: 1024,
+                scale_expansion: 1024,
+                text_input_bytes: 1024,
+                text_scalars: 1024,
+                normalized_scalars: 1024,
+                unit_edges: 1024,
+                value_occurrences: 1024,
+            },
+            Cancel::new(),
+        );
+        encode_vec(
+            &Rendered(
+                record,
+                bounds,
+                StorageBudget::new(StorageClass::Workspace, 1 << 20),
+            ),
+            limits,
+        )
+    }
 
     #[allow(
         clippy::disallowed_methods,
@@ -224,11 +291,11 @@ mod tests {
         let expected = br#"{"hypotheses":["fsv-test:[\"00000000000000000001\",]:0","fsv-test:[\"00000000000000000205\",]:0"],"obligation":{"kind":"step","row":6},"refinement":"fsv-test:[\"00000000000000000171\",]:0"}"#;
         assert_eq!(to_vec(&stepped, limits).expect("step record"), expected);
         assert_eq!(
-            to_vec(&StepObligation::Initial, limits).expect("obligation"),
+            encode_vec(&StepObligation::Initial, limits).expect("obligation"),
             b"{\"kind\":\"initial\"}"
         );
         assert_eq!(
-            to_vec(&StepRowRef::new(4_294_967_295), limits).expect("row"),
+            encode_vec(&StepRowRef::new(4_294_967_295), limits).expect("row"),
             b"4294967295"
         );
         for changed in [

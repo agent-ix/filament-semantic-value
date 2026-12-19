@@ -52,39 +52,30 @@
 //! compensation, since `Population<T>[N]` is reachable there directly as a bare
 //! parameter type.
 
-use crate::native_funding::{FundedStop, FundingFailure, NativeFunding};
-
-use alloc::borrow::{Cow, ToOwned};
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-#[cfg(test)]
-use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use filament_exact::{
-    compare_shifted, Charge, ChargePoint, CheckedInvariantCause, ComparisonOperator, Decimal,
-    DecimalOperation, DecimalType, IllTyped, IllTypedCause, Integer, LimitKind, Meter, Outcome,
-    Presence, Quantity, Rational, Refusal, UnitId,
+    compare_shifted, Bounds, CheckedInvariantCause, ComparisonOperator, Decimal, DecimalOperation,
+    DecimalType, IllTyped, IllTypedCause, Integer, Outcome, Presence, Quantity, Rational, Refusal,
+    Stop, StorageBudget, UnitId,
 };
-use filament_exact::{
-    from_admitted_slots, retain_composite, Deferred, FieldValue, Value, ValueType,
-};
+use filament_exact::{from_admitted_slots, Deferred, FieldValue, Value, ValueType};
 
 use crate::enumeration::EnumMemberIndex;
-#[cfg(test)]
-use crate::quantity::convert_quantity;
 use crate::quantity::{ConvertedValue, QuantityTarget, UnitScope, UnitTable};
-use crate::stop::{outcome_from_stop, outcome_into_stop, Stop};
+use crate::scratch::Scratch;
 use core::alloc::Layout;
 use core::fmt;
 use filament_exact::CollectionKind;
 use filament_exact::EffectiveId;
 use filament_exact::EnumShape;
-use filament_exact::IdentityCopyError;
 use filament_exact::NodeKey;
-use filament_exact::{Identifier, UnionMember, UnionValue, VariantId};
+use filament_exact::{Identifier, UnionMember, VariantId};
 use ix_trace_rs::implements;
 
 use crate::supplied_membership::{
@@ -112,808 +103,6 @@ pub struct FieldRef {
     pub name: String,
 }
 
-#[cfg(test)]
-mod storage_reservation_tests {
-    use super::*;
-    use core::cell::Cell;
-    use ix_trace_rs::trace;
-
-    struct DenyFirstElement {
-        seen: Cell<Option<StorageRequest>>,
-    }
-
-    impl ReservationPolicy for DenyFirstElement {
-        fn permit(&self, request: StorageRequest) -> bool {
-            if request.unit() == StorageUnit::AdditionalElements {
-                self.seen.set(Some(request));
-                false
-            } else {
-                true
-            }
-        }
-    }
-
-    /// Trace: FR-108-AC-1, FR-108-AC-3
-    #[trace("TC-907", "FR-108-AC-1", "FR-108-AC-3")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies a checked declaration key without minting one in production"
-    )]
-    #[test]
-    fn registry_denial_retains_reservation_and_retry_admits() {
-        let declarations = || {
-            [CompositeDeclaration::new(
-                crate::test_identity::node(1),
-                "R",
-                CompositeShape::Tuple(Vec::new()),
-            )]
-        };
-        let deny = DenyFirstElement {
-            seen: Cell::new(None),
-        };
-        let denied = TypeEnvironment::bounded_with_reservations(
-            declarations(),
-            [],
-            TypeEnvironmentLimits::default(),
-            None,
-            &deny,
-        );
-        let request = deny.seen.get().expect("registry made a reservation");
-        assert_eq!(denied, Err(EnvironmentFailure::Allocation(request)));
-        assert_eq!(
-            request,
-            StorageRequest::new(1, StorageUnit::AdditionalElements)
-        );
-        let admitted = TypeEnvironment::new(declarations(), []).expect("retry admits");
-        assert_eq!(admitted.composites().count(), 1);
-    }
-
-    /// Trace: FR-113-AC-16
-    #[trace("TC-912", "FR-113-AC-16")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies a checked declaration key without minting one in production"
-    )]
-    #[test]
-    fn owning_admission_requests_work_before_native_charge_and_preserves_denials() {
-        #[derive(Debug, Eq, PartialEq)]
-        struct CallerDenied(&'static str);
-
-        let declaration = || {
-            CompositeDeclaration::new(
-                union_key(1),
-                "Tree",
-                CompositeShape::Union(vec![UnionMemberDeclaration::resolved(
-                    Identifier::new("End").unwrap(),
-                    vec![],
-                )]),
-            )
-        };
-        let mut calls = Vec::new();
-        let admitted = TypeEnvironment::bounded_with_work(
-            [declaration()],
-            [],
-            TypeEnvironmentLimits::default(),
-            |units| {
-                calls.push(units);
-                Ok::<_, CallerDenied>(())
-            },
-        )
-        .expect("permitted admission completes");
-        assert!(!calls.is_empty());
-        assert_eq!(
-            u64::try_from(calls.iter().sum::<usize>()).expect("fixture charges fit u64"),
-            admitted.spent()
-        );
-
-        let mut denied_calls = 0;
-        let denied = TypeEnvironment::bounded_with_work(
-            [declaration()],
-            [],
-            TypeEnvironmentLimits::default(),
-            |_| {
-                denied_calls += 1;
-                if denied_calls == 1 {
-                    Ok(())
-                } else {
-                    Err(CallerDenied("stop"))
-                }
-            },
-        );
-        assert_eq!(
-            denied,
-            Err(AdmissionWorkError::Caller(CallerDenied("stop")))
-        );
-        assert_eq!(denied_calls, 2);
-
-        let mut native_limit_calls = 0;
-        let native_limit = TypeEnvironment::bounded_with_work(
-            [declaration()],
-            [],
-            TypeEnvironmentLimits {
-                work_units: 0,
-                ..TypeEnvironmentLimits::default()
-            },
-            |_| {
-                native_limit_calls += 1;
-                Ok::<_, CallerDenied>(())
-            },
-        );
-        assert!(matches!(
-            native_limit,
-            Err(AdmissionWorkError::Environment(EnvironmentFailure::Limit(limit)))
-                if limit.kind() == EnvironmentLimitKind::WorkUnits
-        ));
-        assert_eq!(native_limit_calls, 0);
-    }
-
-    /// Trace: FR-108-AC-2
-    #[trace("TC-907", "FR-108-AC-2", "TC-929", "FR-132-AC-3")]
-    #[test]
-    fn size_overflow_is_distinct_from_allocator_denial() {
-        let mut values: Vec<u8> = Vec::new();
-        let failure = reserve_elements(&mut values, usize::MAX, &GlobalReservations)
-            .expect_err("overflow cannot reach the allocator");
-        assert_eq!(
-            failure,
-            StorageFailure::Capacity(StorageRequest::new(
-                usize::MAX,
-                StorageUnit::AdditionalElements,
-            ))
-        );
-        assert_eq!(
-            TypeCheckError::from(failure),
-            TypeCheckError::Capacity(StorageRequest::new(
-                usize::MAX,
-                StorageUnit::AdditionalElements
-            ),)
-        );
-    }
-
-    struct DenyBytes {
-        seen: Cell<Option<StorageRequest>>,
-    }
-
-    impl ReservationPolicy for DenyBytes {
-        fn permit(&self, request: StorageRequest) -> bool {
-            if request.unit() == StorageUnit::Bytes {
-                self.seen.set(Some(request));
-                false
-            } else {
-                true
-            }
-        }
-    }
-
-    struct DenyByteAmount {
-        amount: usize,
-        seen: Cell<Option<StorageRequest>>,
-    }
-
-    impl ReservationPolicy for DenyByteAmount {
-        fn permit(&self, request: StorageRequest) -> bool {
-            if request.unit() == StorageUnit::Bytes && request.amount() == self.amount {
-                self.seen.set(Some(request));
-                false
-            } else {
-                true
-            }
-        }
-    }
-
-    struct NthByteRequest {
-        deny_at: Option<usize>,
-        count: Cell<usize>,
-        denied: Cell<Option<StorageRequest>>,
-    }
-
-    impl ReservationPolicy for NthByteRequest {
-        fn permit(&self, request: StorageRequest) -> bool {
-            if request.unit() == StorageUnit::Bytes {
-                let count = self.count.get() + 1;
-                self.count.set(count);
-                if self.deny_at == Some(count) {
-                    self.denied.set(Some(request));
-                    return false;
-                }
-            }
-            true
-        }
-    }
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "structural fixtures retain supplied identities; this is not FR441 minting"
-    )]
-    fn union_key(byte: u8) -> NodeKey {
-        crate::test_identity::node(u64::from(byte))
-    }
-
-    fn union_topology() -> CompositeDeclaration {
-        CompositeDeclaration::new(
-            union_key(1),
-            "Tree",
-            CompositeShape::Union(vec![
-                UnionMemberDeclaration::resolved(Identifier::new("End").unwrap(), vec![]),
-                UnionMemberDeclaration::resolved(
-                    Identifier::new("Next").unwrap(),
-                    vec![ValueType::option(ValueType::Composite(union_key(1)))],
-                ),
-            ]),
-        )
-    }
-
-    fn union_bindings() -> Vec<UnionMember> {
-        vec![
-            UnionMember::from_admitted(union_key(40), "End").expect("fixture union member"),
-            UnionMember::from_admitted(union_key(40), "Next").expect("fixture union member"),
-        ]
-    }
-
-    struct DenyUnionPhase {
-        selected: StoragePhase,
-        phase: Cell<Option<StoragePhase>>,
-        next: usize,
-        calls: Cell<usize>,
-        denied: Cell<Option<StorageRequest>>,
-    }
-
-    impl ReservationPolicy for DenyUnionPhase {
-        fn phase(&self, phase: StoragePhase) {
-            self.phase.set(Some(phase));
-        }
-
-        fn permit(&self, request: StorageRequest) -> bool {
-            if self.phase.get() == Some(self.selected) {
-                let call = self.calls.get() + 1;
-                self.calls.set(call);
-                if call == self.next {
-                    self.denied.set(Some(request));
-                    return false;
-                }
-            }
-            true
-        }
-    }
-
-    /// Trace: FR-108-AC-1, FR-108-AC-3, FR-115-AC-3
-    #[trace("TC-907", "TC-915", "FR-108-AC-1", "FR-108-AC-3", "FR-115-AC-3")]
-    #[test]
-    fn union_topology_storage_denial_and_retry_use_the_production_boundary() {
-        for selected in [
-            StoragePhase::Registry,
-            StoragePhase::MemberTypes,
-            StoragePhase::Traversal,
-        ] {
-            let denial = DenyUnionPhase {
-                selected,
-                phase: Cell::new(None),
-                next: 1,
-                calls: Cell::new(0),
-                denied: Cell::new(None),
-            };
-            let result = TypeEnvironment::bounded_with_reservations(
-                [union_topology()],
-                [],
-                TypeEnvironmentLimits::default(),
-                None,
-                &denial,
-            );
-            let requested = denial
-                .denied
-                .get()
-                .expect("selected Union boundary reached");
-            assert_eq!(
-                requested,
-                StorageRequest::new(1, StorageUnit::AdditionalElements)
-            );
-            assert_eq!(result, Err(EnvironmentFailure::Allocation(requested)));
-            let retry = TypeEnvironment::new([union_topology()], [])
-                .expect("same input admits after denial");
-            assert_eq!(retry.union_key(union_key(1)), None);
-            assert_eq!(retry.union_handle(union_key(40)), None);
-        }
-    }
-
-    /// Trace: FR-108-AC-3, FR-115-AC-2, FR-115-AC-3
-    #[trace("TC-907", "TC-915", "FR-108-AC-3", "FR-115-AC-2", "FR-115-AC-3")]
-    #[test]
-    fn each_union_seal_destination_denies_before_any_binding_is_published() {
-        for (next, expected_amount) in [(1, 2), (2, 1), (3, 1)] {
-            let mut environment = TypeEnvironment::new([union_topology()], []).unwrap();
-            let before = environment.clone();
-            let denial = DenyUnionPhase {
-                selected: StoragePhase::KeyJoin,
-                phase: Cell::new(None),
-                next,
-                calls: Cell::new(0),
-                denied: Cell::new(None),
-            };
-            let result = environment.seal_union_with_reservations(
-                union_key(1),
-                union_key(40),
-                union_bindings(),
-                &denial,
-            );
-            let requested = denial
-                .denied
-                .get()
-                .expect("selected join reservation reached");
-            assert_eq!(
-                requested,
-                StorageRequest::new(expected_amount, StorageUnit::AdditionalElements)
-            );
-            assert_eq!(result, Err(EnvironmentFailure::Allocation(requested)));
-            assert_eq!(environment, before);
-            assert_eq!(environment.union_key(union_key(1)), None);
-            assert_eq!(environment.union_handle(union_key(40)), None);
-            let CompositeShape::Union(members) =
-                environment.composite(union_key(1)).unwrap().shape()
-            else {
-                panic!("resolved Union descriptor retained");
-            };
-            assert!(members.iter().all(|member| member.member().is_none()));
-            environment
-                .seal_union_verified(union_key(1), union_key(40), union_bindings())
-                .unwrap();
-            let mut fresh = before;
-            fresh
-                .seal_union_verified(union_key(1), union_key(40), union_bindings())
-                .unwrap();
-            assert_eq!(environment, fresh);
-            assert_eq!(environment.union_key(union_key(1)), Some(union_key(40)));
-            assert_eq!(environment.union_handle(union_key(40)), Some(union_key(1)));
-        }
-    }
-
-    /// Trace: FR-108-AC-1, FR-108-AC-4, FR-115-AC-3
-    #[trace("TC-907", "TC-915", "FR-108-AC-1", "FR-108-AC-4", "FR-115-AC-3")]
-    #[test]
-    fn union_binding_validation_byte_failure_retains_its_native_request() {
-        let mut environment = TypeEnvironment::new([union_topology()], []).unwrap();
-        let before = environment.clone();
-        let denial = DenyBytes {
-            seen: Cell::new(None),
-        };
-        let bad = || {
-            vec![UnionMember::from_admitted(union_key(40), "End").expect("fixture union member")]
-        };
-        assert_eq!(
-            environment.seal_union_with_reservations(union_key(1), union_key(40), bad(), &denial,),
-            Err(EnvironmentFailure::Allocation(StorageRequest::new(
-                4,
-                StorageUnit::Bytes
-            )))
-        );
-        assert_eq!(
-            denial.seen.get(),
-            Some(StorageRequest::new(4, StorageUnit::Bytes))
-        );
-        assert_eq!(environment, before);
-        assert_eq!(
-            environment.seal_union_verified(union_key(1), union_key(40), bad()),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                declaration: "Tree".into(),
-                cause: DeclarationCause::Type(IllTypedCause::TypeMismatch),
-            }))
-        );
-        assert_eq!(environment, before);
-    }
-
-    /// Trace: FR-108-AC-1, FR-108-AC-2, FR-108-AC-4
-    #[trace("TC-907", "FR-108-AC-1", "FR-108-AC-2", "FR-108-AC-4")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies checked declaration keys without minting them in production"
-    )]
-    #[test]
-    fn admission_byte_denial_preserves_request_and_invalid_declaration_classification() {
-        let declarations = || {
-            [
-                CompositeDeclaration::new(
-                    crate::test_identity::node(1),
-                    "first",
-                    CompositeShape::Tuple(vec![]),
-                ),
-                CompositeDeclaration::new(
-                    crate::test_identity::node(1),
-                    "second",
-                    CompositeShape::Tuple(vec![]),
-                ),
-            ]
-        };
-        let deny = DenyByteAmount {
-            amount: 6,
-            seen: Cell::new(None),
-        };
-        assert_eq!(
-            TypeEnvironment::bounded_with_reservations(
-                declarations(),
-                [],
-                TypeEnvironmentLimits::default(),
-                None,
-                &deny,
-            ),
-            Err(EnvironmentFailure::Allocation(StorageRequest::new(
-                6,
-                StorageUnit::Bytes,
-            )))
-        );
-        assert_eq!(
-            deny.seen.get(),
-            Some(StorageRequest::new(6, StorageUnit::Bytes))
-        );
-        assert_eq!(
-            TypeEnvironment::new(declarations(), []),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                declaration: "second".into(),
-                cause: DeclarationCause::DuplicateKey,
-            }))
-        );
-    }
-
-    /// Trace: FR-391-AC-4, FR-108-AC-5, FR-115-AC-3.
-    #[trace("TC-907", "TC-915", "FR-391-AC-4", "FR-108-AC-5", "FR-115-AC-3")]
-    #[test]
-    fn structural_copy_requests_keep_byte_units_and_seal_is_atomic_on_denial() {
-        let key = union_key(1);
-        let denial = DenyBytes {
-            seen: Cell::new(None),
-        };
-        let shared = try_clone_node(&key, &denial).expect("immutable NodeKey clone");
-        assert_eq!(shared, key);
-        assert!(
-            denial.seen.get().is_none(),
-            "Arc clone allocates no storage"
-        );
-
-        let effective = crate::test_identity::effective(1);
-        let denial = DenyBytes {
-            seen: Cell::new(None),
-        };
-        let denied = try_clone_effective(&effective, &denial);
-        let request = denial.seen.get().expect("effective copy requested bytes");
-        assert!(request.amount() > 0);
-        assert_eq!(request.unit(), StorageUnit::Bytes);
-        assert_eq!(denied, Err(EnvironmentFailure::Allocation(request)));
-
-        let requested = 17;
-        let bytes = StorageRequest::new(requested, StorageUnit::Bytes);
-        assert_eq!(
-            identity_copy_failure(IdentityCopyError::Policy(StorageFailure::Capacity(bytes))),
-            EnvironmentFailure::Capacity(bytes)
-        );
-        assert_eq!(
-            identity_copy_failure(IdentityCopyError::Allocation { requested }),
-            EnvironmentFailure::Allocation(bytes)
-        );
-        assert_eq!(
-            identity_copy_failure(IdentityCopyError::Capacity { requested }),
-            EnvironmentFailure::Capacity(bytes)
-        );
-
-        let mut environment = TypeEnvironment::new([union_topology()], []).unwrap();
-        let before = environment.clone();
-        let denial = DenyBytes {
-            seen: Cell::new(None),
-        };
-        let denied = environment.seal_union_with_reservations(
-            union_key(1),
-            union_key(40),
-            union_bindings(),
-            &denial,
-        );
-        let request = denial.seen.get().expect("seal copied a structural key");
-        assert!(request.amount() > 0);
-        assert_eq!(request.unit(), StorageUnit::Bytes);
-        assert_eq!(denied, Err(EnvironmentFailure::Allocation(request)));
-        assert_eq!(environment, before);
-
-        let count = NthByteRequest {
-            deny_at: None,
-            count: Cell::new(0),
-            denied: Cell::new(None),
-        };
-        let mut admitted = before.clone();
-        admitted
-            .seal_union_with_reservations(union_key(1), union_key(40), union_bindings(), &count)
-            .expect("same seal admits when reservations succeed");
-        assert!(count.count.get() > 1);
-
-        let last = NthByteRequest {
-            deny_at: Some(count.count.get()),
-            count: Cell::new(0),
-            denied: Cell::new(None),
-        };
-        let mut environment = before.clone();
-        let denied = environment.seal_union_with_reservations(
-            union_key(1),
-            union_key(40),
-            union_bindings(),
-            &last,
-        );
-        let request = last.denied.get().expect("last structural copy was reached");
-        assert_eq!(request.unit(), StorageUnit::Bytes);
-        assert_eq!(denied, Err(EnvironmentFailure::Allocation(request)));
-        assert_eq!(environment, before);
-    }
-
-    /// Trace: FR-108-AC-4
-    #[trace("TC-907", "FR-108-AC-4")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies a checked identity without minting it in production"
-    )]
-    #[test]
-    fn cancellation_keeps_the_work_limit_classification() {
-        let cancel = filament_exact::Cancel::new();
-        cancel.cancel(filament_exact::CancelCause::Requested);
-        let denied = TypeEnvironment::bounded_with_cancel(
-            [],
-            [ObjectTypeDeclaration::new(
-                crate::test_identity::effective(8),
-                "O",
-                vec![FieldDeclaration::new(
-                    "field",
-                    ValueType::Boolean,
-                    Presence::Required,
-                )],
-            )],
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        );
-        let Err(EnvironmentFailure::Limit(limit)) = denied else {
-            panic!("cancelled admission must keep the work-limit classification");
-        };
-        assert_eq!(limit.kind(), EnvironmentLimitKind::WorkUnits);
-        assert_eq!(limit.configured_bound(), DEFAULT_WORK_UNITS);
-        assert_eq!(limit.actual(), 1);
-        assert_eq!(
-            cancel.tripped(),
-            Some(filament_exact::CancelCause::Requested)
-        );
-    }
-
-    /// Trace: FR-108-AC-4
-    #[trace("TC-907", "FR-108-AC-4")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies a checked type identity without minting one in production"
-    )]
-    #[test]
-    fn admission_work_units_admits_at_n_and_reports_n_at_n_minus_one() {
-        let key = crate::test_identity::effective(9);
-        let declarations = || {
-            [ObjectTypeDeclaration::new(
-                key.clone(),
-                "O",
-                vec![FieldDeclaration::new(
-                    "field",
-                    ValueType::Boolean,
-                    Presence::Required,
-                )],
-            )]
-        };
-        let limits = |work_units| TypeEnvironmentLimits {
-            work_units,
-            ..TypeEnvironmentLimits::default()
-        };
-        let admitted = TypeEnvironment::bounded([], declarations(), limits(2))
-            .expect("one field costs exactly two admission work units");
-        assert!(admitted.attribute(key.clone(), "field").is_some());
-        let Err(EnvironmentFailure::Limit(limit)) =
-            TypeEnvironment::bounded([], declarations(), limits(1))
-        else {
-            panic!("one fewer work unit must stop public admission");
-        };
-        assert_eq!(limit.kind(), EnvironmentLimitKind::WorkUnits);
-        assert_eq!(limit.configured_bound(), 1);
-        assert_eq!(limit.actual(), 2);
-    }
-
-    /// Trace: FR-108-AC-3, FR-108-AC-5
-    #[trace("TC-907", "FR-108-AC-3", "FR-108-AC-5")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies checked type identities without minting them in production"
-    )]
-    #[test]
-    fn inherited_attribute_view_resolves_the_original_field() {
-        let a = crate::test_identity::effective(1);
-        let b = crate::test_identity::effective(2);
-        let parent = ObjectTypeDeclaration::new(
-            a.clone(),
-            "A",
-            vec![FieldDeclaration::new(
-                "x",
-                ValueType::Integer,
-                Presence::Required,
-            )],
-        );
-        let child =
-            ObjectTypeDeclaration::new(b.clone(), "B", vec![]).with_supertypes(vec![a.clone()]);
-        let environment = TypeEnvironment::new([], [child, parent]).expect("inheritance admits");
-        let attributes = environment
-            .attributes(b.clone())
-            .expect("child has admitted type");
-        assert_eq!(attributes.len(), 1);
-        let inherited = attributes.iter().next().expect("one inherited attribute");
-        assert_eq!(inherited.owner(), a.clone());
-        assert_eq!(inherited.field().name(), "x");
-        assert!(inherited.stands_for(&FieldRef::new(a.clone(), "x")));
-        assert_eq!(
-            environment
-                .attribute(b.clone(), "x")
-                .expect("name lookup")
-                .identity(),
-            FieldRef::new(a.clone(), "x")
-        );
-    }
-
-    /// Trace: FR-108-AC-3, FR-108-AC-5
-    #[trace("TC-907", "FR-108-AC-3", "FR-108-AC-5")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies checked declaration identities without minting them in production"
-    )]
-    #[test]
-    fn registry_order_and_inherited_slot_order_survive_reversed_inputs() {
-        let record = crate::test_identity::node(1);
-        let tuple = crate::test_identity::node(2);
-        let parent = crate::test_identity::effective(1);
-        let child = crate::test_identity::effective(2);
-        let environment = TypeEnvironment::new(
-            [
-                CompositeDeclaration::new(tuple.clone(), "T", CompositeShape::Tuple(vec![])),
-                CompositeDeclaration::new(record.clone(), "R", CompositeShape::Record(vec![])),
-            ],
-            [
-                ObjectTypeDeclaration::new(
-                    child.clone(),
-                    "Child",
-                    vec![FieldDeclaration::new(
-                        "own",
-                        ValueType::Integer,
-                        Presence::Required,
-                    )],
-                )
-                .with_supertypes(vec![parent.clone()]),
-                ObjectTypeDeclaration::new(
-                    parent.clone(),
-                    "Parent",
-                    vec![FieldDeclaration::new(
-                        "inherited",
-                        ValueType::Boolean,
-                        Presence::Required,
-                    )],
-                ),
-            ],
-        )
-        .expect("reversed declarations admit");
-        assert_eq!(
-            environment
-                .composites()
-                .map(CompositeDeclaration::key)
-                .collect::<Vec<_>>(),
-            vec![record.clone(), tuple.clone()]
-        );
-        assert_eq!(
-            environment
-                .object_types()
-                .map(ObjectTypeDeclaration::key)
-                .collect::<Vec<_>>(),
-            vec![parent.clone(), child.clone()]
-        );
-        let slots = environment.attributes(child.clone()).expect("child admits");
-        assert_eq!(
-            slots
-                .iter()
-                .map(|slot| (slot.owner(), slot.field().name()))
-                .collect::<Vec<_>>(),
-            vec![(child.clone(), "own"), (parent.clone(), "inherited")]
-        );
-        assert!(environment
-            .attribute(child.clone(), "inherited")
-            .expect("inherited link resolves")
-            .stands_for(&FieldRef::new(parent.clone(), "inherited")));
-    }
-
-    struct DenyPhase {
-        target: StoragePhase,
-        current: Cell<Option<StoragePhase>>,
-        denied: Cell<Option<StorageRequest>>,
-    }
-
-    impl ReservationPolicy for DenyPhase {
-        fn phase(&self, phase: StoragePhase) {
-            self.current.set(Some(phase));
-        }
-
-        fn permit(&self, request: StorageRequest) -> bool {
-            if self.current.get() == Some(self.target) && self.denied.get().is_none() {
-                self.denied.set(Some(request));
-                false
-            } else {
-                true
-            }
-        }
-    }
-
-    /// Trace: FR-108-AC-1, FR-108-AC-3, FR-108-AC-5
-    #[trace("TC-907", "FR-108-AC-1", "FR-108-AC-3", "FR-108-AC-5")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies checked identities without minting them in production"
-    )]
-    #[test]
-    fn denial_at_each_admission_phase_is_atomic_and_retryable() {
-        let declarations = || {
-            (
-                [
-                    CompositeDeclaration::new(
-                        crate::test_identity::node(3),
-                        "R",
-                        CompositeShape::Record(vec![FieldDeclaration::new(
-                            "field",
-                            ValueType::Integer,
-                            Presence::Required,
-                        )]),
-                    ),
-                    CompositeDeclaration::new(
-                        crate::test_identity::node(4),
-                        "T",
-                        CompositeShape::Tuple(vec![ValueType::Boolean]),
-                    ),
-                ],
-                [ObjectTypeDeclaration::new(
-                    crate::test_identity::effective(5),
-                    "O",
-                    vec![FieldDeclaration::new(
-                        "x",
-                        ValueType::Integer,
-                        Presence::Required,
-                    )],
-                )],
-            )
-        };
-        let (composites, objects) = declarations();
-        let expected = TypeEnvironment::new(composites, objects).expect("fixture admits");
-        for target in [
-            StoragePhase::Registry,
-            StoragePhase::MemberTypes,
-            StoragePhase::Traversal,
-            StoragePhase::Ancestors,
-            StoragePhase::FieldIndex,
-            StoragePhase::Sealing,
-            StoragePhase::KeyJoin,
-        ] {
-            let policy = DenyPhase {
-                target,
-                current: Cell::new(None),
-                denied: Cell::new(None),
-            };
-            let (composites, objects) = declarations();
-            let denied = TypeEnvironment::bounded_with_reservations(
-                composites,
-                objects,
-                TypeEnvironmentLimits::default(),
-                None,
-                &policy,
-            );
-            let request = policy.denied.get().expect("phase reached a reservation");
-            assert_eq!(denied, Err(EnvironmentFailure::Allocation(request)));
-            let (composites, objects) = declarations();
-            let retried = TypeEnvironment::new(composites, objects).expect("retry admits");
-            assert_eq!(retried, expected);
-            let field = FieldRef::new(crate::test_identity::effective(5), "x");
-            assert!(retried
-                .attribute(field.owner.clone(), &field.name)
-                .expect("retry restores the member link")
-                .stands_for(&field));
-        }
-    }
-}
-
 impl FieldRef {
     /// The field `name` declared by the object type `owner`.
     pub fn new(owner: EffectiveId, name: impl Into<String>) -> Self {
@@ -925,7 +114,7 @@ impl FieldRef {
 }
 
 /// A declaration-owned named field; its identity is (declaration key, name).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct FieldDeclaration {
     name: String,
     value_type: ValueType,
@@ -1040,22 +229,8 @@ pub enum ConstructionCause {
     },
     /// A value that is not a member of the declared type.
     TypeMismatch,
-    /// A representable admission worklist reservation was denied, so
-    /// membership was not decided.
-    StorageDenied(StorageRequest),
-    /// Admission worklist size arithmetic overflowed, so membership was not
-    /// decided.
-    StorageCapacity(StorageRequest),
 }
 
-impl From<StorageFailure> for ConstructionCause {
-    fn from(failure: StorageFailure) -> Self {
-        match failure {
-            StorageFailure::Allocation(request) => Self::StorageDenied(request),
-            StorageFailure::Capacity(request) => Self::StorageCapacity(request),
-        }
-    }
-}
 /// A typed construction refusal at its originating component.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, thiserror::Error)]
 #[error("construction refused at {component:?}: {cause:?}")]
@@ -1071,6 +246,62 @@ impl ConstructionRefusal {
     pub const CODE: &'static str = IllTyped::CODE;
 }
 
+/// Why a construction produced no value: a refusal naming its component, or
+/// the kernel stop (cancellation, a bound or an allocator denial) unchanged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConstructionError {
+    /// The construction is refused.
+    Refused(ConstructionRefusal),
+    /// The construction stopped.
+    Stopped(Stop),
+}
+
+impl From<ConstructionRefusal> for ConstructionError {
+    fn from(refusal: ConstructionRefusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<Stop> for ConstructionError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
+impl From<StorageFailure> for ConstructionError {
+    fn from(failure: StorageFailure) -> Self {
+        Self::Stopped(failure.into())
+    }
+}
+
+/// Why filling a slot stopped, inside the crate: a refusal of one component,
+/// or a kernel stop.
+pub(crate) enum SlotRefusal {
+    Invalid(ConstructionRefusal),
+    Stopped(Stop),
+}
+
+impl From<Stop> for SlotRefusal {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
+impl From<StorageFailure> for SlotRefusal {
+    fn from(failure: StorageFailure) -> Self {
+        Self::Stopped(failure.into())
+    }
+}
+
+impl From<SlotRefusal> for ConstructionError {
+    fn from(refusal: SlotRefusal) -> Self {
+        match refusal {
+            SlotRefusal::Invalid(refusal) => Self::Refused(refusal),
+            SlotRefusal::Stopped(stop) => Self::Stopped(stop),
+        }
+    }
+}
+
 /// Refuse construction of `component` with `cause`.
 fn refuse<T>(component: Component, cause: ConstructionCause) -> Result<T, ConstructionRefusal> {
     Err(ConstructionRefusal { component, cause })
@@ -1081,113 +312,22 @@ fn refuse<T>(component: Component, cause: ConstructionCause) -> Result<T, Constr
 /// it to match supplied `FieldExpression`s to declared fields the same way
 /// [`fill_slots`] matches supplied `FieldValue`s.
 #[implements("FR-106-AC-16", "FR-106-AC-17")]
-fn match_names<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>, T>(
-    declared: D,
-    supplied: Vec<(&str, T)>,
-) -> Result<OrderedIndex<&str, T>, ConstructionRefusal> {
-    let mut permit = |_| Ok::<_, core::convert::Infallible>(());
-    let funding = NativeFunding::legacy(&mut permit);
-    let mut fields = Vec::new();
-    for field in declared {
-        funding
-            .push_with_retention(&mut fields, field, filament_exact::ValueRetention::Temporary)
-            .map_err(slot_storage_refusal)?;
-    }
-    match_names_with_funding(&fields, supplied, &funding).map_err(legacy_slot_refusal)
-}
-
-pub(crate) enum SlotFundingRefusal<E> {
-    Funding(FundingFailure<E>),
-    Invalid(ConstructionRefusal),
-}
-
-impl<E> From<FundingFailure<E>> for SlotFundingRefusal<E> {
-    #[implements("FR-106-AC-17")]
-    fn from(failure: FundingFailure<E>) -> Self {
-        Self::Funding(failure)
-    }
-}
-
-impl<E> From<SuppliedAdmissionError<InvalidMembershipCause>> for SlotFundingRefusal<E> {
-    #[implements("FR-106-AC-16", "FR-106-AC-17")]
-    fn from(failure: SuppliedAdmissionError<InvalidMembershipCause>) -> Self {
-        match failure {
-            SuppliedAdmissionError::Invalid { .. } => Self::Invalid(ConstructionRefusal {
-                component: Component::Value,
-                cause: ConstructionCause::TypeMismatch,
-            }),
-            SuppliedAdmissionError::Allocation { request, .. } => {
-                Self::Funding(StorageFailure::Allocation(request).into())
-            }
-            SuppliedAdmissionError::Capacity { request, .. } => {
-                Self::Funding(StorageFailure::Capacity(request).into())
-            }
-            SuppliedAdmissionError::Limit { .. }
-            | SuppliedAdmissionError::Cancelled { .. }
-            | SuppliedAdmissionError::UnsupportedHelper { .. } => {
-                // The closure's callback returns its own typed funding error;
-                // it never constructs a supplied-admission budget stop.
-                unreachable!("closure membership has no supplied-admission budget")
-            }
-        }
-    }
-}
-
-#[implements("FR-106-AC-16")]
-fn slot_storage_refusal(failure: FundingFailure<core::convert::Infallible>) -> ConstructionRefusal {
-    match failure {
-        FundingFailure::Caller(never) => match never {},
-        FundingFailure::Storage(failure) => ConstructionRefusal {
-            component: Component::Value,
-            cause: failure.into(),
-        },
-    }
-}
-
-#[implements("FR-106-AC-16")]
-fn legacy_slot_refusal(
-    failure: SlotFundingRefusal<core::convert::Infallible>,
-) -> ConstructionRefusal {
-    match failure {
-        SlotFundingRefusal::Funding(failure) => slot_storage_refusal(failure),
-        SlotFundingRefusal::Invalid(refusal) => refusal,
-    }
-}
-
-#[implements("FR-106-AC-16", "FR-106-AC-17")]
-fn field_refusal<E>(
-    field: &str,
-    cause: ConstructionCause,
-    funding: &NativeFunding<'_, E>,
-) -> Result<SlotFundingRefusal<E>, FundingFailure<E>> {
-    funding.work(1)?;
-    Ok(SlotFundingRefusal::Invalid(ConstructionRefusal {
-        component: Component::Field(funding.text(field)?),
-        cause,
-    }))
-}
-
-#[implements("FR-106-AC-16", "FR-106-AC-17")]
-fn match_names_with_funding<'n, F: AsRef<FieldDeclaration>, T, E>(
+pub(crate) fn match_names<'n, F: AsRef<FieldDeclaration>, T>(
     declared: &[F],
     supplied: Vec<(&'n str, T)>,
-    funding: &NativeFunding<'_, E>,
-) -> Result<OrderedIndex<&'n str, T>, SlotFundingRefusal<E>> {
+    scratch: &Scratch<'_>,
+) -> Result<OrderedIndex<&'n str, T>, SlotRefusal> {
     let mut by_name = OrderedIndex::default();
-    funding.work(1)?;
     let mut supplied = supplied.into_iter();
     loop {
-        funding.work(1)?;
+        scratch.poll()?;
         let Some((name, entry)) = supplied.next() else {
             break;
         };
         let mut known = false;
-        funding.work(1)?;
-        let mut declared = declared.iter();
-        loop {
-            funding.work(1)?;
-            let Some(field) = declared.next() else { break };
-            if funding.compare(field.as_ref().name.as_str(), name)?.is_eq() {
+        for field in declared {
+            scratch.poll()?;
+            if scratch.compare(field.as_ref().name.as_str(), name)?.is_eq() {
                 known = true;
                 break;
             }
@@ -1196,18 +336,30 @@ fn match_names_with_funding<'n, F: AsRef<FieldDeclaration>, T, E>(
             return Err(field_refusal(
                 name,
                 ConstructionCause::UndeclaredField,
-                funding,
-            )?);
+                scratch,
+            ));
         }
-        if funding.insert(&mut by_name, name, entry)?.is_some() {
+        if scratch.insert(&mut by_name, name, entry)?.is_some() {
             return Err(field_refusal(
                 name,
                 ConstructionCause::DuplicateField,
-                funding,
-            )?);
+                scratch,
+            ));
         }
     }
     Ok(by_name)
+}
+
+/// The refusal of the field `field`, its name copied within the storage bound.
+#[implements("FR-106-AC-16", "FR-106-AC-17")]
+fn field_refusal(field: &str, cause: ConstructionCause, scratch: &Scratch<'_>) -> SlotRefusal {
+    match scratch.text(field) {
+        Ok(name) => SlotRefusal::Invalid(ConstructionRefusal {
+            component: Component::Field(name),
+            cause,
+        }),
+        Err(stop) => SlotRefusal::Stopped(stop),
+    }
 }
 
 /// Declaration-ordered slots of a record or object from supplied fields. An
@@ -1216,44 +368,40 @@ fn match_names_with_funding<'n, F: AsRef<FieldDeclaration>, T, E>(
 /// present value must be admitted by its field's type under `types`'
 /// conformance ([`TypeEnvironment::admits`]).
 #[implements("FR-106-AC-16", "FR-106-AC-17")]
-pub fn fill_slots<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>>(
+pub fn fill_slots<F: AsRef<FieldDeclaration>, D: IntoIterator<Item = F>>(
     types: &TypeEnvironment,
     declared: D,
     supplied: Vec<(&str, FieldValue)>,
-) -> Result<Box<[FieldValue]>, ConstructionRefusal> {
-    let mut permit = |_| Ok::<_, core::convert::Infallible>(());
-    let funding = NativeFunding::legacy(&mut permit);
+    bounds: &Bounds,
+    storage: &StorageBudget,
+) -> Result<Box<[FieldValue]>, ConstructionError> {
+    let scratch = Scratch::new(bounds, storage);
     let mut fields = Vec::new();
     for field in declared {
-        funding
-            .push_with_retention(&mut fields, field, filament_exact::ValueRetention::Temporary)
-            .map_err(slot_storage_refusal)?;
+        scratch.push(&mut fields, field)?;
     }
-    fill_slots_with_funding(types, &fields, supplied, &funding)
+    fill_slots_in(types, &fields, supplied, &scratch)
         .map(Vec::into_boxed_slice)
-        .map_err(legacy_slot_refusal)
+        .map_err(ConstructionError::from)
 }
 
 #[implements("FR-106-AC-16", "FR-106-AC-17")]
-pub(crate) fn fill_slots_with_funding<F: AsRef<FieldDeclaration>, E>(
+pub(crate) fn fill_slots_in<F: AsRef<FieldDeclaration>>(
     types: &TypeEnvironment,
     declared: &[F],
     supplied: Vec<(&str, FieldValue)>,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Vec<FieldValue>, SlotFundingRefusal<E>> {
-    let mut by_name = match_names_with_funding(declared, supplied, funding)?;
-    let mut slots = funding.vector(declared.len())?;
-    funding.work(1)?;
-    let mut declared = declared.iter();
-    loop {
-        funding.work(1)?;
-        let Some(field) = declared.next() else { break };
+    scratch: &Scratch<'_>,
+) -> Result<Vec<FieldValue>, SlotRefusal> {
+    let mut by_name = match_names(declared, supplied, scratch)?;
+    let mut slots = scratch.vector(declared.len())?;
+    for field in declared {
+        scratch.poll()?;
         let field = field.as_ref();
         let slot = by_name
             .remove_with_comparison(
                 &field.name.as_str(),
-                &mut |amount| funding.work(amount),
-                &mut |left, right| funding.compare(left, right),
+                &mut |_| scratch.poll(),
+                &mut |left, right| scratch.compare(left, right),
             )?
             .unwrap_or(FieldValue::Absent);
         match (&slot, field.presence) {
@@ -1261,33 +409,28 @@ pub(crate) fn fill_slots_with_funding<F: AsRef<FieldDeclaration>, E>(
                 return Err(field_refusal(
                     &field.name,
                     ConstructionCause::MissingField,
-                    funding,
-                )?)
+                    scratch,
+                ))
             }
             (FieldValue::Null, Presence::Required) => {
                 return Err(field_refusal(
                     &field.name,
                     ConstructionCause::NullForRequiredField,
-                    funding,
-                )?)
+                    scratch,
+                ))
             }
             (FieldValue::Present(value), _) => {
-                match types.admits_for_closure(&field.value_type, value, funding) {
+                match types.admits_for_closure(&field.value_type, value, scratch) {
                     Ok(()) => {}
-                    Err(SlotFundingRefusal::Invalid(refusal)) => {
-                        return Err(field_refusal(&field.name, refusal.cause, funding)?);
+                    Err(SlotRefusal::Invalid(refusal)) => {
+                        return Err(field_refusal(&field.name, refusal.cause, scratch));
                     }
-                    Err(SlotFundingRefusal::Funding(FundingFailure::Storage(failure)))
-                        if funding.attribute_storage_refusals() =>
-                    {
-                        return Err(field_refusal(&field.name, failure.into(), funding)?);
-                    }
-                    Err(failure) => return Err(failure),
+                    Err(stopped @ SlotRefusal::Stopped(_)) => return Err(stopped),
                 }
             }
             (FieldValue::Absent | FieldValue::Null, _) => {}
         }
-        funding.push(&mut slots, slot)?;
+        scratch.push(&mut slots, slot)?;
     }
     Ok(slots)
 }
@@ -1300,19 +443,26 @@ pub(crate) fn fill_slots_with_funding<F: AsRef<FieldDeclaration>, E>(
 /// check is needed (and the kernel's own checked `record`/`tuple` are not
 /// reachable here, since they take `MemberId`-keyed declarations this
 /// module does not have -- see the module doc comment).
-fn composite(declaration: NodeKey, slots: Box<[FieldValue]>) -> Value {
-    from_admitted_slots(declaration, slots)
+fn composite(
+    declaration: NodeKey,
+    slots: Box<[FieldValue]>,
+    scratch: &Scratch<'_>,
+) -> Result<Value, Stop> {
+    match from_admitted_slots(declaration, slots, scratch.bounds(), scratch.storage()) {
+        Outcome::Completed(value) => Ok(value),
+        Outcome::Stopped(stop) => Err(stop),
+    }
 }
 
 /// One resolved union member's topology, optionally sealed to a verified identity.
 /// Names and position types are available before canonical declaration lowering.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct UnionMemberDeclaration {
     identity: UnionMemberIdentity,
     positions: Vec<ValueType>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 enum UnionMemberIdentity {
     Resolved(Identifier),
     Verified(UnionMember),
@@ -1360,7 +510,7 @@ impl UnionMemberDeclaration {
 }
 
 /// The shape of a composite declaration.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum CompositeShape {
     /// A record with fields in declaration order.
     Record(Vec<FieldDeclaration>),
@@ -1372,7 +522,7 @@ pub enum CompositeShape {
 
 /// A record, tuple or union declaration with its producer-assigned node key and
 /// optional direct composite supertypes.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct CompositeDeclaration {
     key: NodeKey,
     name: String,
@@ -1431,7 +581,7 @@ impl CompositeDeclaration {
 /// `Reference<T>` value's type component carries (QSpec FR-143), which `model`
 /// computes over the domain package's effective view -- never a checked
 /// node id.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct ObjectTypeDeclaration {
     key: EffectiveId,
     name: String,
@@ -1529,10 +679,12 @@ struct EffectiveStorage {
 /// Model-assembly admission awaiting the caller's completed conformance verdict.
 /// Dropping this value abandons admission. Only [`Self::complete`] can produce
 /// a public environment; its declaration and attribute storage stays private.
+/// The pending interval keeps the caller's bounds and storage budget: every
+/// read and the completion observe the same cancellation handle.
 pub struct PendingTypeEnvironment<'a> {
     environment: TypeEnvironment,
     storage: EffectiveStorage,
-    budget: WorkBudget<'a>,
+    scratch: Scratch<'a>,
     needs_widening_check: bool,
 }
 
@@ -1580,24 +732,23 @@ pub enum PendingFieldFailure {
     UnknownTarget(FieldRef),
     /// More than one parent slot stands for the target.
     AmbiguousTarget(FieldRef),
-    /// The pending admission's original work or cancellation limit was reached.
-    Limit(EnvironmentLimit),
-    /// A reservation needed to preserve the actual field identity failed.
-    Storage(EnvironmentFailure),
+    /// The read stopped: cancellation, a bound or an allocator denial.
+    Stopped(Stop),
+}
+
+impl From<Stop> for PendingFieldFailure {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
 }
 
 impl PendingTypeEnvironment<'_> {
-    /// Work units spent by structural admission and restricted pending reads.
-    pub fn spent(&self) -> u64 {
-        self.budget.spent
-    }
-
     /// The admitted composite declaration, without effective attributes.
     pub fn composite(
         &mut self,
         key: NodeKey,
     ) -> Result<Option<&CompositeDeclaration>, PendingFieldFailure> {
-        self.budget.charge(1).map_err(PendingFieldFailure::Limit)?;
+        self.scratch.poll()?;
         Ok(self.environment.composites.get(&key))
     }
 
@@ -1605,9 +756,7 @@ impl PendingTypeEnvironment<'_> {
     pub fn composites(
         &mut self,
     ) -> Result<impl Iterator<Item = &CompositeDeclaration>, PendingFieldFailure> {
-        self.budget
-            .charge(self.environment.composites.len().saturating_add(1))
-            .map_err(PendingFieldFailure::Limit)?;
+        self.scratch.poll()?;
         Ok(self.environment.composites.values())
     }
 
@@ -1616,7 +765,7 @@ impl PendingTypeEnvironment<'_> {
         &mut self,
         key: EffectiveId,
     ) -> Result<Option<&ObjectTypeDeclaration>, PendingFieldFailure> {
-        self.budget.charge(1).map_err(PendingFieldFailure::Limit)?;
+        self.scratch.poll()?;
         Ok(self.environment.object_types.get(&key))
     }
 
@@ -1624,9 +773,7 @@ impl PendingTypeEnvironment<'_> {
     pub fn object_types(
         &mut self,
     ) -> Result<impl Iterator<Item = &ObjectTypeDeclaration>, PendingFieldFailure> {
-        self.budget
-            .charge(self.environment.object_types.len().saturating_add(1))
-            .map_err(PendingFieldFailure::Limit)?;
+        self.scratch.poll()?;
         Ok(self.environment.object_types.values())
     }
 
@@ -1636,7 +783,7 @@ impl PendingTypeEnvironment<'_> {
         sub: EffectiveId,
         sup: EffectiveId,
     ) -> Result<bool, PendingFieldFailure> {
-        self.budget.charge(1).map_err(PendingFieldFailure::Limit)?;
+        self.scratch.poll()?;
         Ok(self.environment.conforms(sub, sup))
     }
 
@@ -1647,7 +794,7 @@ impl PendingTypeEnvironment<'_> {
         owner: EffectiveId,
         name: &str,
     ) -> Result<PendingDeclaredField<'_>, PendingFieldFailure> {
-        self.budget.charge(1).map_err(PendingFieldFailure::Limit)?;
+        self.scratch.poll()?;
         let declaration = self
             .environment
             .object_types
@@ -1655,7 +802,7 @@ impl PendingTypeEnvironment<'_> {
             .ok_or(PendingFieldFailure::UnknownObjectType(owner.clone()))?;
         let mut found = None;
         for field in &declaration.attributes {
-            self.budget.charge(1).map_err(PendingFieldFailure::Limit)?;
+            self.scratch.poll()?;
             if field.name() == name {
                 found = Some(field);
                 break;
@@ -1665,8 +812,7 @@ impl PendingTypeEnvironment<'_> {
         Ok(PendingDeclaredField {
             field: FieldRef {
                 owner,
-                name: try_clone_str(field.name(), &GlobalReservations)
-                    .map_err(PendingFieldFailure::Storage)?,
+                name: self.scratch.text(field.name())?,
             },
             value_type: field.value_type(),
             presence: field.presence(),
@@ -1684,7 +830,7 @@ impl PendingTypeEnvironment<'_> {
         source: S,
         observation: O,
     ) -> Result<PendingParentField<'_, S, O>, PendingFieldFailure> {
-        self.budget.charge(1).map_err(PendingFieldFailure::Limit)?;
+        self.scratch.poll()?;
         let child_type = self
             .environment
             .object_types
@@ -1692,7 +838,7 @@ impl PendingTypeEnvironment<'_> {
             .ok_or(PendingFieldFailure::UnknownChild(child.clone()))?;
         let mut direct_parent = false;
         for supertype in &child_type.supertypes {
-            self.budget.charge(1).map_err(PendingFieldFailure::Limit)?;
+            self.scratch.poll()?;
             if *supertype == parent {
                 direct_parent = true;
                 break;
@@ -1701,14 +847,15 @@ impl PendingTypeEnvironment<'_> {
         if !direct_parent {
             return Err(PendingFieldFailure::NotImmediateParent { child, parent });
         }
+        let scratch = self.scratch;
         let unknown = || {
-            try_clone_field_ref(target, &GlobalReservations)
+            try_clone_field_ref(target, &scratch)
                 .map(PendingFieldFailure::UnknownTarget)
-                .map_err(PendingFieldFailure::Storage)
+                .map_err(PendingFieldFailure::Stopped)
         };
         let mut target_position = None;
         for (position, (owner, field_index)) in self.environment.field_keys.iter().enumerate() {
-            self.budget.charge(1).map_err(PendingFieldFailure::Limit)?;
+            self.scratch.poll()?;
             if *owner == target.owner
                 && self
                     .environment
@@ -1731,21 +878,17 @@ impl PendingTypeEnvironment<'_> {
             .ok_or(PendingFieldFailure::NotImmediateParent { child, parent })?;
         let mut selected = None;
         for &index in slots {
-            self.budget.charge(1).map_err(PendingFieldFailure::Limit)?;
+            self.scratch.poll()?;
             let Some(slot) = self.storage.slots.get(index) else {
                 continue;
             };
-            self.budget
-                .charge(slot.members.len())
-                .map_err(PendingFieldFailure::Limit)?;
             if slot.members.binary_search(&target_position).is_err() {
                 continue;
             }
             if selected.is_some() {
-                return Err(PendingFieldFailure::AmbiguousTarget(
-                    try_clone_field_ref(target, &GlobalReservations)
-                        .map_err(PendingFieldFailure::Storage)?,
-                ));
+                return Err(PendingFieldFailure::AmbiguousTarget(try_clone_field_ref(
+                    target, &scratch,
+                )?));
             }
             let Some(declaration) = self.environment.object_types.get(&slot.owner) else {
                 continue;
@@ -1760,8 +903,7 @@ impl PendingTypeEnvironment<'_> {
         };
         let identity = FieldRef {
             owner,
-            name: try_clone_str(field.name(), &GlobalReservations)
-                .map_err(PendingFieldFailure::Storage)?,
+            name: scratch.text(field.name())?,
         };
         Ok(PendingParentField {
             field: identity,
@@ -1775,42 +917,33 @@ impl PendingTypeEnvironment<'_> {
     /// Complete FSV's value-type safety and storage checks after the caller's
     /// conformance verdict. An error consumes the pending admission, so no
     /// partially admitted environment can escape.
-    pub fn complete(self) -> Admission<TypeEnvironment> {
-        self.complete_with_reservations(&GlobalReservations)
-    }
-
-    fn complete_with_reservations<R: ReservationPolicy>(
-        mut self,
-        reserve: &R,
-    ) -> Admission<TypeEnvironment> {
+    pub fn complete(mut self) -> Admission<TypeEnvironment> {
+        let scratch = self.scratch;
         // The same cancel handle remains live across the pending interval.
-        if self.needs_widening_check {
-            self.budget.charge(0).map_err(EnvironmentFailure::Limit)?;
-        } else {
-            reserve.phase(StoragePhase::KeyJoin);
-        }
-        let table = FieldTable::new(&self.environment.object_types, reserve)?;
+        scratch.poll()?;
+        let table = FieldTable::new(&self.environment.object_types, &scratch)?;
         if self.needs_widening_check {
             for (owner, indices) in &self.storage.index {
+                scratch.poll()?;
                 let Some(declaration) = self.environment.object_types.get(owner) else {
                     continue;
                 };
                 for &index in indices {
                     if let Some(widened) =
                         self.environment
-                            .widened(index, &self.storage.slots, &table, reserve)?
+                            .widened(index, &self.storage.slots, &table, &scratch)?
                     {
                         return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                            declaration: try_clone_str(declaration.name(), reserve)?,
+                            declaration: scratch.text(declaration.name())?,
                             cause: DeclarationCause::RedefinitionWidens(widened),
-                        }));
+                        })
+                        .into());
                     }
                 }
             }
         }
         self.environment.effective = self.storage.index;
         self.environment.attribute_slots = self.storage.slots;
-        self.environment.admission_work_units = self.budget.spent;
         Ok(self.environment)
     }
 }
@@ -1921,13 +1054,14 @@ impl<'a> AttributeIter<'a> {
         }
     }
 
+    /// The next attribute, polling cancellation once per slot.
     #[implements("FR-106-AC-17", "FR-137-AC-5")]
-    pub(crate) fn next_with_funding<E>(
+    pub(crate) fn next_in(
         &mut self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Option<EffectiveAttribute<'a>>, FundingFailure<E>> {
-        self.next_with_comparison(&mut || funding.work(1), &mut |left, right| {
-            funding.compare(left, right)
+        scratch: &Scratch<'_>,
+    ) -> Result<Option<EffectiveAttribute<'a>>, Stop> {
+        self.next_with_comparison(&mut || scratch.poll(), &mut |left, right| {
+            scratch.compare(left, right)
         })
     }
 }
@@ -1945,12 +1079,6 @@ impl<'a> IntoIterator for AttributeSet<'a> {
 /// which [`TypeEnvironment::new`] admits under. It equals the model's own
 /// `ModelNormalizationLimits` and `PopulationAdmissionLimits` defaults.
 pub const DEFAULT_ANCESTOR_STEPS: u64 = 16_777_216;
-
-/// The FSL NFR-012 default admission `work_units` budget, the same value as the
-/// model's own `ModelNormalizationLimits::work_units` and
-/// `PopulationAdmissionLimits::work_units` defaults.
-pub const DEFAULT_WORK_UNITS: u64 = 16_777_216;
-
 /// The ceilings [`TypeEnvironment::bounded`] admits object types and
 /// composites under.
 /// Every member is a real limit; zero is never "unlimited".
@@ -1960,99 +1088,22 @@ pub struct TypeEnvironmentLimits {
     /// object-type or composite conformance walk may follow, an edge count
     /// over the walk's closure and never a chain depth.
     pub ancestor_steps: u64,
-    /// Cumulative work units admission may spend building the object/composite
-    /// ancestor closure and flattening every object type's attributes. One unit is
-    /// one ancestor or attribute copied into a type's set, or one field a
-    /// lineage names. Running out is an
-    /// [`EnvironmentLimitKind::WorkUnits`] limit.
-    pub work_units: u64,
 }
 
 impl Default for TypeEnvironmentLimits {
     fn default() -> Self {
         Self {
             ancestor_steps: DEFAULT_ANCESTOR_STEPS,
-            work_units: DEFAULT_WORK_UNITS,
         }
     }
 }
 
-/// The admission work meter: charges fail once `limit` units are spent.
-struct WorkBudget<'a> {
-    spent: u64,
-    limit: u64,
-    cancel: Option<filament_exact::Cancel>,
-    before_work: Option<&'a mut dyn FnMut(usize) -> bool>,
-}
-
-impl WorkBudget<'_> {
-    fn new<'a>(limit: u64, cancel: Option<&filament_exact::Cancel>) -> WorkBudget<'a> {
-        WorkBudget {
-            spent: 0,
-            limit,
-            cancel: cancel.cloned(),
-            before_work: None,
-        }
-    }
-
-    fn with_before_work<'a>(
-        limit: u64,
-        cancel: Option<&filament_exact::Cancel>,
-        before_work: &'a mut dyn FnMut(usize) -> bool,
-    ) -> WorkBudget<'a> {
-        WorkBudget {
-            spent: 0,
-            limit,
-            cancel: cancel.cloned(),
-            before_work: Some(before_work),
-        }
-    }
-
-    /// Charge `units`, or the [`EnvironmentLimitKind::WorkUnits`] limit (FSL FR-082)
-    /// once the budget would be passed, naming the cumulative total the
-    /// refused charge would have reached.
-    #[implements("FR-113-AC-16")]
-    fn charge(&mut self, units: usize) -> Result<(), EnvironmentLimit> {
-        let requested = units;
-        let units = u64::try_from(units).unwrap_or(u64::MAX);
-        // A cancelled handle (FSL FR-276) denies the charge as an exhausted
-        // budget does; the caller that owns the handle reports the
-        // cancellation.
-        let cancelled = self
-            .cancel
-            .as_ref()
-            .is_some_and(filament_exact::Cancel::poll);
-        match self.spent.checked_add(units) {
-            Some(spent) if spent <= self.limit && !cancelled => {
-                if self
-                    .before_work
-                    .as_mut()
-                    .is_some_and(|before_work| !before_work(requested))
-                {
-                    return Err(EnvironmentLimit::new(
-                        EnvironmentLimitKind::WorkUnits,
-                        self.limit,
-                        u128::from(spent),
-                    ));
-                }
-                self.spent = spent;
-                Ok(())
-            }
-            _ => Err(EnvironmentLimit::new(
-                EnvironmentLimitKind::WorkUnits,
-                self.limit,
-                u128::from(self.spent) + u128::from(units),
-            )),
-        }
-    }
-}
-
-/// Why admitting one declaration stopped: a refusal of the input, or a
-/// reached ceiling, which names no declaration.
+/// Why admitting one declaration stopped: a refusal of the input, a
+/// reached ceiling that names no declaration, or a kernel stop.
 enum Stopped {
     Refused(DeclarationCause),
     Limit(EnvironmentLimit),
-    Storage(EnvironmentFailure),
+    Stop(Stop),
 }
 
 impl From<DeclarationCause> for Stopped {
@@ -2067,33 +1118,43 @@ impl From<EnvironmentLimit> for Stopped {
     }
 }
 
-impl From<EnvironmentFailure> for Stopped {
-    fn from(failure: EnvironmentFailure) -> Self {
-        Self::Storage(failure)
+impl From<Stop> for Stopped {
+    fn from(stop: Stop) -> Self {
+        Self::Stop(stop)
     }
 }
 
 impl From<StorageFailure> for Stopped {
     fn from(failure: StorageFailure) -> Self {
-        Self::from(EnvironmentFailure::from(failure))
+        Self::Stop(failure.into())
+    }
+}
+
+impl From<EnvironmentError> for Stopped {
+    fn from(error: EnvironmentError) -> Self {
+        match error {
+            EnvironmentError::Failure(EnvironmentFailure::Limit(limit)) => Self::Limit(limit),
+            EnvironmentError::Failure(EnvironmentFailure::Refused(invalid)) => {
+                Self::Refused(invalid.cause)
+            }
+            EnvironmentError::Stopped(stop) => Self::Stop(stop),
+        }
     }
 }
 
 impl Stopped {
-    /// This stop as the admission's stage failure, a refusal naming
+    /// This stop as the admission's stage error, a refusal naming
     /// `declaration`.
-    fn at<R: ReservationPolicy>(
-        self,
-        declaration: &str,
-        reserve: &R,
-    ) -> Admission<EnvironmentFailure> {
+    fn at(self, declaration: &str, scratch: &Scratch<'_>) -> EnvironmentError {
         match self {
-            Self::Refused(cause) => Ok(EnvironmentFailure::Refused(InvalidDeclaration {
-                declaration: try_clone_str(declaration, reserve)?,
-                cause,
-            })),
-            Self::Limit(limit) => Ok(EnvironmentFailure::Limit(limit)),
-            Self::Storage(failure) => Ok(failure),
+            Self::Refused(cause) => match scratch.text(declaration) {
+                Ok(declaration) => {
+                    EnvironmentFailure::Refused(InvalidDeclaration { declaration, cause }).into()
+                }
+                Err(stop) => stop.into(),
+            },
+            Self::Limit(limit) => EnvironmentFailure::Limit(limit).into(),
+            Self::Stop(stop) => stop.into(),
         }
     }
 }
@@ -2104,11 +1165,7 @@ pub enum EnvironmentLimitKind {
     /// `ancestor_steps`: one object type's or composite's conformance walk
     /// would follow more distinct `supertypes` edges than the ceiling (FSL FR-082).
     AncestorSteps,
-    /// `work_units`: the admission's cumulative object/composite
-    /// ancestor-closure and flattening work.
-    WorkUnits,
 }
-
 /// A [`TypeEnvironmentLimits`] ceiling reached during admission: which one,
 /// its configured bound, and the counter the refused step would have
 /// reached. It is wider than the bound because a cumulative total of two
@@ -2147,56 +1204,24 @@ impl EnvironmentLimit {
     }
 }
 
-/// Native unit of a type-environment storage reservation.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum StorageUnit {
-    /// Additional collection elements.
-    AdditionalElements,
-    /// Bytes.
-    Bytes,
-}
-
-/// The exact amount submitted at a storage reservation boundary.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct StorageRequest {
-    amount: usize,
-    unit: StorageUnit,
-}
-
-impl StorageRequest {
-    /// Make a request in its native unit.
-    pub const fn new(amount: usize, unit: StorageUnit) -> Self {
-        Self { amount, unit }
-    }
-
-    /// The amount submitted to the reservation.
-    pub const fn amount(self) -> usize {
-        self.amount
-    }
-
-    /// The request's native unit.
-    pub const fn unit(self) -> StorageUnit {
-        self.unit
-    }
-}
-
 /// Failure of an external type check, without retained traversal state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TypeCheckError {
     /// The type is semantically ineligible.
     Refused(IllTyped),
-    /// An allocator denied this representable reservation.
-    Allocation(StorageRequest),
-    /// Reservation sizing overflowed.
-    Capacity(StorageRequest),
+    /// The check stopped: cancellation, a bound or an allocator denial.
+    Stopped(Stop),
+}
+
+impl From<Stop> for TypeCheckError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
 }
 
 impl From<StorageFailure> for TypeCheckError {
     fn from(failure: StorageFailure) -> Self {
-        match failure {
-            StorageFailure::Allocation(request) => Self::Allocation(request),
-            StorageFailure::Capacity(request) => Self::Capacity(request),
-        }
+        Self::Stopped(failure.into())
     }
 }
 
@@ -2214,11 +1239,11 @@ impl TypeRefusal<'_> {
         }
     }
 
-    fn into_declaration<R: ReservationPolicy>(self, reserve: &R) -> Admission<DeclarationCause> {
+    fn into_declaration(self, scratch: &Scratch<'_>) -> Result<DeclarationCause, Stop> {
         match self {
-            Self::UnknownDeclaration(key) => Ok(DeclarationCause::UnknownDeclaration(
-                try_clone_node(key, reserve)?,
-            )),
+            Self::UnknownDeclaration(key) => {
+                Ok(DeclarationCause::UnknownDeclaration(scratch.node(key)?))
+            }
             Self::Type(cause) => Ok(DeclarationCause::Type(cause)),
         }
     }
@@ -2236,13 +1261,11 @@ trait TypeWalkStorage<E> {
     }
 }
 
-struct FallibleTypeStorage<'a, R>(&'a R);
+struct FallibleTypeStorage<'a, 's>(&'a Scratch<'s>);
 
-impl<R: ReservationPolicy, E: From<StorageFailure>> TypeWalkStorage<E>
-    for FallibleTypeStorage<'_, R>
-{
+impl<E: From<Stop>> TypeWalkStorage<E> for FallibleTypeStorage<'_, '_> {
     fn reserve<T>(&self, values: &mut Vec<T>, additional: usize) -> Result<(), E> {
-        reserve_elements(values, additional, self.0).map_err(E::from)
+        self.0.reserve(values, additional).map_err(E::from)
     }
 }
 
@@ -2259,46 +1282,45 @@ impl TypeWalkStorage<core::convert::Infallible> for EqualityTypeStorage {
     }
 }
 
-/// Test control for an actual type-environment storage reservation.
-///
-/// `AllocationDenied` and `CapacityExceeded` classify the measured request at
-/// the reservation boundary; they do not construct an `EnvironmentFailure`
-/// directly. Production constructors use the allocator without this control.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReservationDecision {
-    /// Permit this measured reservation to reach the allocator.
-    Permit,
-    /// Report an allocator denial for this measured reservation.
-    AllocationDenied,
-    /// Report a capacity failure for this measured reservation.
-    CapacityExceeded,
-}
-
 /// Why type-environment admission produced no environment (FSL FR-082,
-/// FR-108). Storage failures carry no configured bound or declaration cause.
+/// FR-108): a refusal of the declarations or a reached structural ceiling.
+/// Cancellation, value limits and storage are a [`Stop`], see
+/// [`EnvironmentError`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EnvironmentFailure {
     /// A ceiling was reached first.
     Limit(EnvironmentLimit),
     /// The declarations are refused.
     Refused(InvalidDeclaration),
-    /// A representable reservation was denied.
-    Allocation(StorageRequest),
-    /// Reservation size arithmetic or representation overflowed.
-    Capacity(StorageRequest),
 }
 
-/// Failure while admitting an owning environment with caller-funded work.
-///
-/// A caller denial retains its original typed error; native admission limits,
-/// refusals and storage failures remain [`EnvironmentFailure`] values.
+/// Why an environment operation produced no result: an environment failure
+/// that is not a stop, or the kernel stop (cancellation, a value limit, a
+/// storage bound or an allocator denial) unchanged.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AdmissionWorkError<E> {
-    /// The caller denied the requested work.
-    Caller(E),
-    /// Native type-environment admission failed.
-    Environment(EnvironmentFailure),
+pub enum EnvironmentError {
+    /// A refusal or structural ceiling.
+    Failure(EnvironmentFailure),
+    /// The operation stopped.
+    Stopped(Stop),
+}
+
+impl From<EnvironmentFailure> for EnvironmentError {
+    fn from(failure: EnvironmentFailure) -> Self {
+        Self::Failure(failure)
+    }
+}
+
+impl From<Stop> for EnvironmentError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
+impl From<StorageFailure> for EnvironmentError {
+    fn from(failure: StorageFailure) -> Self {
+        Self::Stopped(failure.into())
+    }
 }
 
 impl EnvironmentFailure {
@@ -2306,140 +1328,41 @@ impl EnvironmentFailure {
     pub fn into_refused(self) -> Result<InvalidDeclaration, Self> {
         match self {
             Self::Refused(invalid) => Ok(invalid),
-            other => Err(other),
+            other @ Self::Limit(_) => Err(other),
         }
     }
 }
 
-/// Injects denial at the same reservation boundary used in production.
-pub(crate) trait ReservationPolicy {
-    fn permit(&self, request: StorageRequest) -> bool;
-
-    fn check_request(&self, request: StorageRequest) -> Result<(), StorageFailure> {
-        if self.permit(request) {
-            Ok(())
-        } else {
-            Err(StorageFailure::Allocation(request))
+impl EnvironmentError {
+    /// The refusal, or the unchanged other error.
+    pub fn into_refused(self) -> Result<InvalidDeclaration, Self> {
+        match self {
+            Self::Failure(failure) => failure.into_refused().map_err(Self::Failure),
+            other @ Self::Stopped(_) => Err(other),
         }
-    }
-
-    #[implements("FR-106-AC-16", "FR-106-AC-17")]
-    fn check_reservation(
-        &self,
-        request: StorageRequest,
-        _bytes: usize,
-        _moved: usize,
-    ) -> Result<(), StorageFailure> {
-        self.check_request(request)
-    }
-
-    fn initialize(&self, _bytes: usize) -> Result<(), StorageFailure> {
-        Ok(())
-    }
-
-    fn initialize_payload(
-        &self,
-        _retention: filament_exact::ValueRetention,
-        bytes: usize,
-    ) -> Result<(), StorageFailure> {
-        self.initialize(bytes)
-    }
-
-    fn phase(&self, _phase: StoragePhase) {}
-}
-
-struct InjectedReservations<'a> {
-    decide: &'a dyn Fn(StorageRequest) -> ReservationDecision,
-}
-
-impl ReservationPolicy for InjectedReservations<'_> {
-    fn permit(&self, request: StorageRequest) -> bool {
-        (self.decide)(request) == ReservationDecision::Permit
-    }
-
-    fn check_request(&self, request: StorageRequest) -> Result<(), StorageFailure> {
-        match (self.decide)(request) {
-            ReservationDecision::Permit => Ok(()),
-            ReservationDecision::AllocationDenied => Err(StorageFailure::Allocation(request)),
-            ReservationDecision::CapacityExceeded => Err(StorageFailure::Capacity(request)),
-        }
-    }
-}
-
-impl<F: Fn(StorageRequest) -> bool> ReservationPolicy for F {
-    fn permit(&self, request: StorageRequest) -> bool {
-        self(request)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StoragePhase {
-    Registry,
-    MemberTypes,
-    Traversal,
-    Ancestors,
-    FieldIndex,
-    Sealing,
-    KeyJoin,
-}
-
-pub(crate) struct GlobalReservations;
-
-impl ReservationPolicy for GlobalReservations {
-    fn permit(&self, _request: StorageRequest) -> bool {
-        true
     }
 }
 
 /// A reservation that produced no storage: the two classifications every
-/// checked reservation distinguishes.
+/// checked reservation distinguishes. The size is in bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StorageFailure {
-    /// A representable reservation was denied.
-    Allocation(StorageRequest),
+    /// A representable reservation of this many bytes was denied.
+    Allocation(usize),
     /// Reservation size arithmetic or representation overflowed.
-    Capacity(StorageRequest),
+    Capacity,
 }
 
-impl From<StorageFailure> for EnvironmentFailure {
-    fn from(failure: StorageFailure) -> Self {
-        match failure {
-            StorageFailure::Allocation(request) => Self::Allocation(request),
-            StorageFailure::Capacity(request) => Self::Capacity(request),
-        }
-    }
-}
-
-#[implements("FR-106-AC-16", "FR-106-AC-17")]
-#[implements("FR-138-AC-6")]
-pub(crate) fn reserve_elements<T, R: ReservationPolicy + ?Sized>(
-    values: &mut Vec<T>,
-    additional: usize,
-    policy: &R,
-) -> Result<(), StorageFailure> {
-    let request = StorageRequest::new(additional, StorageUnit::AdditionalElements);
-    let Some((additional, bytes)) =
-        native_growth::<T>(values.len(), values.capacity(), additional, request)?
-    else {
-        return Ok(());
-    };
-    policy.check_reservation(request, bytes, values.len())?;
-    values
-        .try_reserve_exact(additional)
-        .map_err(|_| StorageFailure::Allocation(request))
-}
-
-#[implements("FR-106-AC-17", "FR-137-AC-4", "FR-137-AC-6")]
+#[implements("FR-137-AC-4", "FR-137-AC-6")]
 pub(crate) fn native_growth<T>(
     length: usize,
     capacity: usize,
     additional: usize,
-    request: StorageRequest,
 ) -> Result<Option<(usize, usize)>, StorageFailure> {
     let required = length
         .checked_add(additional)
-        .ok_or(StorageFailure::Capacity(request))?;
-    Layout::array::<T>(required).map_err(|_| StorageFailure::Capacity(request))?;
+        .ok_or(StorageFailure::Capacity)?;
+    Layout::array::<T>(required).map_err(|_| StorageFailure::Capacity)?;
     if required <= capacity {
         return Ok(None);
     }
@@ -2449,106 +1372,25 @@ pub(crate) fn native_growth<T>(
         Err(_) => required,
     };
     let bytes = Layout::array::<T>(target)
-        .map_err(|_| StorageFailure::Capacity(request))?
+        .map_err(|_| StorageFailure::Capacity)?
         .size();
     Ok(Some((target - length, bytes)))
 }
 
-fn try_push<T, R: ReservationPolicy>(
-    values: &mut Vec<T>,
-    value: T,
-    policy: &R,
-) -> Result<(), StorageFailure> {
-    reserve_elements(values, 1, policy)?;
-    values.push(value);
-    Ok(())
-}
-
-fn try_extend_clone<T: Clone, R: ReservationPolicy>(
+fn try_extend_clone<T: Clone>(
     values: &mut Vec<T>,
     source: &[T],
-    policy: &R,
-) -> Admission<()> {
-    reserve_elements(values, source.len(), policy)?;
+    scratch: &Scratch<'_>,
+) -> Result<(), Stop> {
+    scratch.reserve(values, source.len())?;
     values.extend_from_slice(source);
     Ok(())
 }
 
-fn reserve_bytes<R: ReservationPolicy>(
-    value: &mut String,
-    additional: usize,
-    policy: &R,
-) -> Admission<()> {
-    let request = StorageRequest::new(additional, StorageUnit::Bytes);
-    let required = value
-        .len()
-        .checked_add(additional)
-        .ok_or(EnvironmentFailure::Capacity(request))?;
-    if required > isize::MAX as usize {
-        return Err(EnvironmentFailure::Capacity(request));
-    }
-    if required <= value.capacity() {
-        return Ok(());
-    }
-    policy
-        .check_request(request)
-        .map_err(EnvironmentFailure::from)?;
-    value
-        .try_reserve_exact(additional)
-        .map_err(|_| EnvironmentFailure::Allocation(request))
-}
-
-fn try_clone_str<R: ReservationPolicy>(value: &str, policy: &R) -> Admission<String> {
-    let mut owned = String::new();
-    reserve_bytes(&mut owned, value.len(), policy)?;
-    owned.push_str(value);
-    Ok(owned)
-}
-
-fn identity_copy_failure(error: IdentityCopyError<StorageFailure>) -> EnvironmentFailure {
-    match error {
-        IdentityCopyError::Policy(failure) => failure.into(),
-        IdentityCopyError::Allocation { requested } => {
-            EnvironmentFailure::Allocation(StorageRequest::new(requested, StorageUnit::Bytes))
-        }
-        IdentityCopyError::Capacity { requested } => {
-            EnvironmentFailure::Capacity(StorageRequest::new(requested, StorageUnit::Bytes))
-        }
-    }
-}
-
-fn try_clone_node<R: ReservationPolicy>(key: &NodeKey, _policy: &R) -> Admission<NodeKey> {
-    // NodeKey is an immutable, Arc-backed structural identity. Its ordinary
-    // clone only increments the shared owner count; deep-copying it here
-    // repeatedly allocates the package, path, and copy-stack scratch for each
-    // independent declaration root. Retain the identity without duplicating
-    // its immutable structure.
-    Ok(key.clone())
-}
-
-fn try_clone_effective<R: ReservationPolicy>(
-    key: &EffectiveId,
-    policy: &R,
-) -> Admission<EffectiveId> {
-    key.try_clone_with(&mut |requested| {
-        policy.check_request(StorageRequest::new(requested, StorageUnit::Bytes))
-    })
-    .map_err(identity_copy_failure)
-}
-
-fn try_clone_variant<R: ReservationPolicy>(
-    variant: &VariantId,
-    policy: &R,
-) -> Admission<VariantId> {
-    let owner = try_clone_node(variant.owner(), policy)?;
-    let case = try_clone_str(variant.case(), policy)?;
-    Ok(VariantId::new(owner, case).expect("admitted variant case is nonempty"))
-}
-
-fn try_clone_field_ref<R: ReservationPolicy>(value: &FieldRef, policy: &R) -> Admission<FieldRef> {
+fn try_clone_field_ref(value: &FieldRef, scratch: &Scratch<'_>) -> Result<FieldRef, Stop> {
     Ok(FieldRef {
-        owner: try_clone_effective(&value.owner, policy)?,
-        name: try_clone_str(&value.name, policy)?,
+        owner: scratch.effective(&value.owner)?,
+        name: scratch.text(&value.name)?,
     })
 }
 
@@ -2730,16 +1572,16 @@ impl<K: Ord, V> OrderedIndex<K, V> {
 
     #[implements("FR-137-AC-6")]
     fn insert_ordinary(&mut self, key: K, value: V, occupied: ExistingEntry) -> Option<V> {
-        crate::native_funding::permitting(|funding| {
-            self.insert_with_policy(
-                key,
-                value,
-                &mut |amount| funding.work(amount),
-                &mut |left, right| Ok(left.cmp(right)),
-                |entries| funding.reserve(entries, 1),
-                occupied,
-            )
-        })
+        match self.entries.binary_search_by(|(item, _)| item.cmp(&key)) {
+            Ok(at) => match occupied {
+                ExistingEntry::Replace => Some(core::mem::replace(&mut self.entries[at].1, value)),
+                ExistingEntry::Keep => None,
+            },
+            Err(at) => {
+                self.entries.insert(at, (key, value));
+                None
+            }
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2751,12 +1593,8 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         &self,
         before_visit: &mut impl FnMut() -> Result<(), E>,
         copy: &mut impl FnMut(&K, &V) -> Result<(K, V), E>,
-        storage: (
-            impl FnOnce(&mut Vec<(K, V)>, usize) -> Result<(), E>,
-            &mut impl FnMut(usize) -> Result<(), E>,
-        ),
+        reserve: impl FnOnce(&mut Vec<(K, V)>, usize) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let (reserve, before_initialize) = storage;
         before_visit()?;
         let mut entries = Vec::new();
         reserve(&mut entries, self.entries.len())?;
@@ -2767,7 +1605,6 @@ impl<K: Ord, V> OrderedIndex<K, V> {
                 break;
             };
             let entry = copy(key, value)?;
-            before_initialize(core::mem::size_of::<(K, V)>())?;
             entries.push(entry);
         }
         Ok(Self { entries })
@@ -2788,13 +1625,14 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         Map(self)
     }
 
-    pub(crate) fn try_insert<R: ReservationPolicy>(
+    pub(crate) fn try_insert(
         &mut self,
         key: K,
         value: V,
-        reserve: &R,
-    ) -> Result<Option<V>, StorageFailure> {
-        self.insert_with(key, value, |entries| reserve_elements(entries, 1, reserve))
+        scratch: &Scratch<'_>,
+    ) -> Result<Option<V>, Stop> {
+        scratch.poll()?;
+        self.insert_with(key, value, |entries| scratch.reserve(entries, 1))
     }
 
     #[implements("FR-106-AC-16", "FR-106-AC-17")]
@@ -2853,14 +1691,7 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         reserve: impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
         occupied: ExistingEntry,
     ) -> Result<Option<V>, E> {
-        self.insert_controlled(
-            key,
-            value,
-            before_work,
-            compare,
-            (reserve, &mut |_| Ok(())),
-            occupied,
-        )
+        self.insert_controlled(key, value, before_work, compare, reserve, occupied)
     }
 
     #[implements("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
@@ -2870,17 +1701,14 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         value: V,
         before_work: &mut impl FnMut(usize) -> Result<(), E>,
         compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
-        storage: (
-            impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
-            &mut impl FnMut(usize) -> Result<(), E>,
-        ),
+        reserve: impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
         occupied: ExistingEntry,
     ) -> Result<Option<V>, E> {
         self.insert_candidate(
             (key, value),
             before_work,
             &mut |left, candidate| compare(left, &candidate.0),
-            storage,
+            reserve,
             |entry| Ok(entry),
             occupied,
         )
@@ -2892,14 +1720,10 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         candidate: C,
         before_work: &mut impl FnMut(usize) -> Result<(), E>,
         compare: &mut impl FnMut(&K, &C) -> Result<core::cmp::Ordering, E>,
-        storage: (
-            impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
-            &mut impl FnMut(usize) -> Result<(), E>,
-        ),
+        reserve: impl FnOnce(&mut Vec<(K, V)>) -> Result<(), E>,
         build: impl FnOnce(C) -> Result<(K, V), E>,
         occupied: ExistingEntry,
     ) -> Result<Option<V>, E> {
-        let (reserve, before_initialize) = storage;
         let append = match self.entries.last() {
             None => true,
             Some((last, _)) => {
@@ -2909,7 +1733,6 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         };
         if append {
             let entry = build(candidate)?;
-            before_initialize(core::mem::size_of::<(K, V)>())?;
             reserve(&mut self.entries)?;
             self.entries.push(entry);
             return Ok(None);
@@ -2934,7 +1757,6 @@ impl<K: Ord, V> OrderedIndex<K, V> {
             Err(at) => at,
         };
         let entry = build(candidate)?;
-        before_initialize(core::mem::size_of::<(K, V)>())?;
         reserve(&mut self.entries)?;
         before_work(self.entries.len() - start)?;
         self.entries.insert(start, entry);
@@ -3030,7 +1852,7 @@ impl<'a, K: Ord, V> IntoIterator for &'a OrderedIndex<K, V> {
 }
 
 /// Type-environment admission's outcome (FSL FR-082).
-pub type Admission<T> = Result<T, EnvironmentFailure>;
+pub type Admission<T> = Result<T, EnvironmentError>;
 
 /// Why a declaration set is not admitted.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, thiserror::Error)]
@@ -3123,7 +1945,7 @@ pub enum DeclarationCause {
 
 /// One checked package's closed, admitted record, tuple and object-type
 /// declarations.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct TypeEnvironment {
     composites: OrderedIndex<NodeKey, CompositeDeclaration>,
     /// Each composite declaration's proper ancestors, computed once after
@@ -3150,8 +1972,6 @@ pub struct TypeEnvironment {
     union_keys: OrderedIndex<NodeKey, NodeKey>,
     /// The inverse join, used only for sealed unions; Record/Tuple keys stay intact.
     union_handles: OrderedIndex<NodeKey, NodeKey>,
-    /// Admission work is observed separately from semantic equality.
-    admission_work_units: u64,
 }
 
 impl PartialEq for TypeEnvironment {
@@ -3180,41 +2000,6 @@ struct Edge<'a> {
 }
 
 impl TypeEnvironment {
-    /// Work units spent admitting the completed environment.
-    pub fn spent(&self) -> u64 {
-        self.admission_work_units
-    }
-
-    /// Admit `composites` and `object_types` as one closed environment,
-    /// under the FSL NFR-012 default ceilings ([`TypeEnvironmentLimits::default`]).
-    /// See [`Self::bounded`].
-    pub fn new(
-        composites: impl IntoIterator<Item = CompositeDeclaration>,
-        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
-    ) -> Admission<Self> {
-        Self::bounded(composites, object_types, TypeEnvironmentLimits::default())
-    }
-
-    /// [`Self::new`] with a control at each actual registry reservation.
-    ///
-    /// This public seam lets an external test observe a real
-    /// [`StorageRequest`] and choose whether the allocator is reached or the
-    /// request is classified as allocation or capacity failure. The callback
-    /// runs only when admission needs additional storage. Use [`Self::new`]
-    /// for ordinary admission.
-    pub fn new_with_reservation(
-        composites: impl IntoIterator<Item = CompositeDeclaration>,
-        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
-        decide: &impl Fn(StorageRequest) -> ReservationDecision,
-    ) -> Admission<Self> {
-        Self::bounded_with_reservation(
-            composites,
-            object_types,
-            TypeEnvironmentLimits::default(),
-            decide,
-        )
-    }
-
     /// Admit `composites` and `object_types` as one closed environment.
     ///
     /// `limits.ancestor_steps` is the FSL FR-082 ceiling the model walks this
@@ -3225,223 +2010,130 @@ impl TypeEnvironment {
     /// side: every conformance question the checker answers from this
     /// environment is one evaluation completes with the same verdict.
     ///
-    /// `limits.work_units` bounds the whole admission's object/composite
-    /// ancestor-closure and flattening work; running out is an
-    /// [`EnvironmentLimitKind::WorkUnits`] limit.
+    /// Cancellation, a storage bound and an allocator denial stop admission as
+    /// the kernel [`Stop`] of `bounds` and `storage`, unchanged.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub fn bounded(
         composites: impl IntoIterator<Item = CompositeDeclaration>,
         object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
         limits: TypeEnvironmentLimits,
+        bounds: &Bounds,
+        storage: &StorageBudget,
     ) -> Admission<Self> {
-        Self::bounded_with_reservations(composites, object_types, limits, None, &GlobalReservations)
-    }
-
-    /// Admit an owning environment while requesting caller permission before
-    /// each actual native work charge. A caller denial returns its typed error
-    /// unchanged and leaves the native work budget unchanged.
-    #[implements("FR-113-AC-16")]
-    pub fn bounded_with_work<E>(
-        composites: impl IntoIterator<Item = CompositeDeclaration>,
-        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
-        limits: TypeEnvironmentLimits,
-        mut before_work: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<Self, AdmissionWorkError<E>> {
-        let mut caller_error = None;
-        let mut permit = |units| match before_work(units) {
-            Ok(()) => true,
-            Err(error) => {
-                caller_error = Some(error);
-                false
-            }
-        };
-        let result = Self::prepare(
-            composites,
-            object_types,
-            limits,
-            None,
-            Some(&mut permit),
-            &GlobalReservations,
-            true,
-        )
-        .and_then(PendingTypeEnvironment::complete);
-        match result {
-            Ok(environment) => Ok(environment),
-            Err(_) if caller_error.is_some() => {
-                let Some(error) = caller_error else {
-                    unreachable!("caller error was checked above")
-                };
-                Err(AdmissionWorkError::Caller(error))
-            }
-            Err(error) => Err(AdmissionWorkError::Environment(error)),
-        }
-    }
-
-    /// [`Self::bounded`] with a control at each actual registry reservation.
-    ///
-    /// The callback receives the native request only when a collection must
-    /// grow. Returning [`ReservationDecision::AllocationDenied`] or
-    /// [`ReservationDecision::CapacityExceeded`] reports the corresponding
-    /// typed `EnvironmentFailure` for that request. This is intended for
-    /// external tests of the public failure contract; ordinary callers use
-    /// [`Self::bounded`].
-    pub fn bounded_with_reservation(
-        composites: impl IntoIterator<Item = CompositeDeclaration>,
-        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
-        limits: TypeEnvironmentLimits,
-        decide: &impl Fn(StorageRequest) -> ReservationDecision,
-    ) -> Admission<Self> {
-        let reservations = InjectedReservations { decide };
-        Self::bounded_with_reservations(composites, object_types, limits, None, &reservations)
-    }
-
-    /// [`Self::bounded`] with the caller's [`filament_exact::Cancel`] handle
-    /// polled at every work charge (FSL FR-276). A cancelled handle stops
-    /// admission with a [`EnvironmentLimitKind::WorkUnits`] limit, which the
-    /// caller that owns the handle reads as its cancellation.
-    pub fn bounded_with_cancel(
-        composites: impl IntoIterator<Item = CompositeDeclaration>,
-        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
-        limits: TypeEnvironmentLimits,
-        cancel: &filament_exact::Cancel,
-    ) -> Admission<Self> {
-        Self::bounded_with_reservations(
-            composites,
-            object_types,
-            limits,
-            Some(cancel),
-            &GlobalReservations,
-        )
-    }
-
-    /// Begin admission for FSL's model assembly under the same limits and
-    /// cancellation handle as direct admission. The caller must finish its
-    /// complete conformance verdict before calling [`PendingTypeEnvironment::complete`].
-    pub fn stage_model_with_cancel(
-        composites: impl IntoIterator<Item = CompositeDeclaration>,
-        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
-        limits: TypeEnvironmentLimits,
-        cancel: &filament_exact::Cancel,
-    ) -> Admission<PendingTypeEnvironment<'static>> {
         Self::prepare(
             composites,
             object_types,
             limits,
-            Some(cancel),
-            None,
-            &GlobalReservations,
+            Scratch::new(bounds, storage),
+            true,
+        )?
+        .complete()
+    }
+
+    /// Begin admission for FSL's model assembly under the same limits and
+    /// bounds as direct admission. The caller must finish its complete
+    /// conformance verdict before calling [`PendingTypeEnvironment::complete`].
+    pub fn stage_model<'a>(
+        composites: impl IntoIterator<Item = CompositeDeclaration>,
+        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
+        limits: TypeEnvironmentLimits,
+        bounds: &'a Bounds,
+        storage: &'a StorageBudget,
+    ) -> Admission<PendingTypeEnvironment<'a>> {
+        Self::prepare(
+            composites,
+            object_types,
+            limits,
+            Scratch::new(bounds, storage),
             false,
         )
     }
 
-    fn bounded_with_reservations<R: ReservationPolicy>(
+    fn prepare<'a>(
         composites: impl IntoIterator<Item = CompositeDeclaration>,
         object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
         limits: TypeEnvironmentLimits,
-        cancel: Option<&filament_exact::Cancel>,
-        reserve: &R,
-    ) -> Admission<Self> {
-        Self::prepare(
-            composites,
-            object_types,
-            limits,
-            cancel,
-            None,
-            reserve,
-            true,
-        )?
-        .complete_with_reservations(reserve)
-    }
-
-    fn prepare<'a, R: ReservationPolicy>(
-        composites: impl IntoIterator<Item = CompositeDeclaration>,
-        object_types: impl IntoIterator<Item = ObjectTypeDeclaration>,
-        limits: TypeEnvironmentLimits,
-        cancel: Option<&filament_exact::Cancel>,
-        before_work: Option<&'a mut dyn FnMut(usize) -> bool>,
-        reserve: &R,
+        pending: Scratch<'a>,
         check_widening: bool,
     ) -> Admission<PendingTypeEnvironment<'a>> {
+        let scratch = &pending;
         let mut environment = Self::default();
-        let mut budget: WorkBudget<'a> = match before_work {
-            Some(before_work) => {
-                WorkBudget::with_before_work(limits.work_units, cancel, before_work)
-            }
-            None => WorkBudget::new(limits.work_units, cancel),
-        };
-        reserve.phase(StoragePhase::Registry);
         for declaration in composites {
-            let refuse = |cause| -> Admission<EnvironmentFailure> {
-                Ok(EnvironmentFailure::Refused(InvalidDeclaration {
-                    declaration: try_clone_str(&declaration.name, reserve)?,
-                    cause,
-                }))
+            let refuse = |cause| -> EnvironmentError {
+                match scratch.text(&declaration.name) {
+                    Ok(name) => EnvironmentFailure::Refused(InvalidDeclaration {
+                        declaration: name,
+                        cause,
+                    })
+                    .into(),
+                    Err(stop) => stop.into(),
+                }
             };
             if let CompositeShape::Record(fields) = &declaration.shape {
-                if let Some(name) = duplicate_name(fields, reserve)? {
-                    return Err(refuse(DeclarationCause::DuplicateMember(try_clone_str(
-                        name, reserve,
-                    )?))?);
+                if let Some(name) = duplicate_name(fields, scratch)? {
+                    return Err(refuse(DeclarationCause::DuplicateMember(
+                        scratch.text(name)?,
+                    )));
                 }
                 if let Some(target) = fields.iter().find_map(FieldDeclaration::redefines) {
                     return Err(refuse(DeclarationCause::RedefinitionTarget(
-                        try_clone_field_ref(target, reserve)?,
-                    ))?);
+                        try_clone_field_ref(target, scratch)?,
+                    )));
                 }
             }
             if let CompositeShape::Union(members) = &declaration.shape {
                 // This declaration's existing unit precedes registry growth;
                 // member/type validation does not debit it again.
-                budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                scratch.poll()?;
                 let mut names: OrderedIndex<&str, ()> = OrderedIndex::default();
                 let sealed = members
                     .first()
                     .is_some_and(|member| member.member().is_some());
                 for (position, member) in members.iter().enumerate() {
-                    budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                    scratch.poll()?;
                     if member.member().is_some() != sealed {
-                        return Err(refuse(DeclarationCause::Type(IllTypedCause::TypeMismatch))?);
+                        return Err(refuse(DeclarationCause::Type(IllTypedCause::TypeMismatch)));
                     }
                     if names
-                        .try_insert(member.identifier(), (), reserve)?
+                        .try_insert(member.identifier(), (), scratch)?
                         .is_some()
                     {
-                        return Err(refuse(DeclarationCause::DuplicateMember(try_clone_str(
-                            member.identifier(),
-                            reserve,
-                        )?))?);
+                        return Err(refuse(DeclarationCause::DuplicateMember(
+                            scratch.text(member.identifier())?,
+                        )));
                     }
                     if sealed {
                         let Some(binding) = member.member() else {
                             return Err(refuse(DeclarationCause::Type(
                                 IllTypedCause::TypeMismatch,
-                            ))?);
+                            )));
                         };
                         if binding.declaration() != &declaration.key
                             || binding.identifier() != member.identifier()
                         {
                             return Err(refuse(DeclarationCause::Type(
                                 IllTypedCause::TypeMismatch,
-                            ))?);
+                            )));
                         }
                         if environment
                             .union_members
                             .try_insert(
                                 (
-                                    try_clone_node(&declaration.key, reserve)?,
-                                    try_clone_variant(binding.variant(), reserve)?,
+                                    scratch.node(&declaration.key)?,
+                                    scratch.variant(binding.variant())?,
                                 ),
                                 position,
-                                reserve,
+                                scratch,
                             )?
                             .is_some()
                         {
-                            return Err(refuse(DeclarationCause::DuplicateKey)?);
+                            return Err(refuse(DeclarationCause::DuplicateKey));
                         }
                     }
                     for ty in &member.positions {
                         let mut link = ty;
                         loop {
-                            budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                            scratch.poll()?;
                             match link {
                                 ValueType::Option(child) => link = child,
                                 ValueType::Collection(child) => link = child.element(),
@@ -3472,81 +2164,77 @@ impl TypeEnvironment {
                 }
                 if sealed {
                     environment.union_keys.try_insert(
-                        try_clone_node(&declaration.key, reserve)?,
-                        try_clone_node(&declaration.key, reserve)?,
-                        reserve,
+                        scratch.node(&declaration.key)?,
+                        scratch.node(&declaration.key)?,
+                        scratch,
                     )?;
                     environment.union_handles.try_insert(
-                        try_clone_node(&declaration.key, reserve)?,
-                        try_clone_node(&declaration.key, reserve)?,
-                        reserve,
+                        scratch.node(&declaration.key)?,
+                        scratch.node(&declaration.key)?,
+                        scratch,
                     )?;
                 }
             }
             if environment.composites.contains_key(&declaration.key) {
-                return Err(refuse(DeclarationCause::DuplicateKey)?);
+                return Err(refuse(DeclarationCause::DuplicateKey));
             }
             environment.composites.try_insert(
-                try_clone_node(&declaration.key, reserve)?,
+                scratch.node(&declaration.key)?,
                 declaration,
-                reserve,
+                scratch,
             )?;
         }
         for declaration in object_types {
-            let refuse = |cause| -> Admission<EnvironmentFailure> {
-                Ok(EnvironmentFailure::Refused(InvalidDeclaration {
-                    declaration: try_clone_str(&declaration.name, reserve)?,
-                    cause,
-                }))
+            let refuse = |cause| -> EnvironmentError {
+                match scratch.text(&declaration.name) {
+                    Ok(name) => EnvironmentFailure::Refused(InvalidDeclaration {
+                        declaration: name,
+                        cause,
+                    })
+                    .into(),
+                    Err(stop) => stop.into(),
+                }
             };
-            if let Some(name) = duplicate_name(&declaration.attributes, reserve)? {
-                return Err(refuse(DeclarationCause::DuplicateMember(try_clone_str(
-                    name, reserve,
-                )?))?);
+            if let Some(name) = duplicate_name(&declaration.attributes, scratch)? {
+                return Err(refuse(DeclarationCause::DuplicateMember(
+                    scratch.text(name)?,
+                )));
             }
             if environment.object_types.contains_key(&declaration.key) {
-                return Err(refuse(DeclarationCause::DuplicateKey)?);
+                return Err(refuse(DeclarationCause::DuplicateKey));
             }
             environment.object_types.try_insert(
-                try_clone_effective(&declaration.key, reserve)?,
+                scratch.effective(&declaration.key)?,
                 declaration,
-                reserve,
+                scratch,
             )?;
         }
-        reserve.phase(StoragePhase::MemberTypes);
-        environment.check_member_types(&mut budget, reserve)?;
-        reserve.phase(StoragePhase::Traversal);
-        environment.check_recursion(RecursionEdges::Unnamed, &mut budget, reserve)?;
-        environment.check_recursion(RecursionEdges::NonEscaping, &mut budget, reserve)?;
-        environment.check_composite_supertypes(&mut budget, reserve)?;
-        environment.composite_ancestry =
-            environment.compute_composite_ancestors(&mut budget, reserve)?;
-        environment.check_supertypes(&mut budget, reserve)?;
-        reserve.phase(StoragePhase::Ancestors);
-        environment.ancestry = environment.compute_ancestors(&mut budget, reserve)?;
+        environment.check_member_types(scratch)?;
+        environment.check_recursion(RecursionEdges::Unnamed, scratch)?;
+        environment.check_recursion(RecursionEdges::NonEscaping, scratch)?;
+        environment.check_composite_supertypes(scratch)?;
+        environment.composite_ancestry = environment.compute_composite_ancestors(scratch)?;
+        environment.check_supertypes(scratch)?;
+        environment.ancestry = environment.compute_ancestors(scratch)?;
         environment
             .check_ancestor_steps(limits.ancestor_steps)
             .map_err(EnvironmentFailure::Limit)?;
         environment
             .check_composite_ancestor_steps(limits.ancestor_steps)
             .map_err(EnvironmentFailure::Limit)?;
-        reserve.phase(StoragePhase::FieldIndex);
-        let table = FieldTable::new(&environment.object_types, reserve)?;
-        environment.check_redefinitions(&table, reserve)?;
-        reserve.phase(StoragePhase::Sealing);
-        let storage =
-            environment.compute_effective(&table, &mut budget, reserve, check_widening)?;
-        reserve.phase(StoragePhase::KeyJoin);
-        reserve_elements(&mut environment.field_keys, table.fields.len(), reserve)?;
+        let table = FieldTable::new(&environment.object_types, scratch)?;
+        environment.check_redefinitions(&table, scratch)?;
+        let storage = environment.compute_effective(&table, scratch, check_widening)?;
+        scratch.reserve(&mut environment.field_keys, table.fields.len())?;
         for (owner, _, _, index) in &table.fields {
             environment
                 .field_keys
-                .push((try_clone_effective(owner, reserve)?, *index));
+                .push((scratch.effective(owner)?, *index));
         }
         Ok(PendingTypeEnvironment {
             environment,
             storage,
-            budget,
+            scratch: pending,
             needs_widening_check: !check_widening,
         })
     }
@@ -3559,21 +2247,14 @@ impl TypeEnvironment {
     /// that is no admitted object type.
     #[implements("FR-106-AC-16", "FR-106-AC-17")]
     pub fn attributes(&self, object_type: EffectiveId) -> Option<AttributeSet<'_>> {
-        match self
-            .attributes_with_work(&object_type, &mut || Ok::<_, core::convert::Infallible>(()))
-        {
+        match self.attributes_with_comparison(
+            &object_type,
+            &mut || Ok::<_, core::convert::Infallible>(()),
+            &mut |left, right| Ok(left.cmp(right)),
+        ) {
             Ok(attributes) => attributes,
             Err(never) => match never {},
         }
-    }
-
-    #[implements("FR-106-AC-17")]
-    pub(crate) fn attributes_with_work<E>(
-        &self,
-        object_type: &EffectiveId,
-        before: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<AttributeSet<'_>>, E> {
-        self.attributes_with_comparison(object_type, before, &mut |left, right| Ok(left.cmp(right)))
     }
 
     #[implements("FR-106-AC-17", "FR-137-AC-5")]
@@ -3592,86 +2273,17 @@ impl TypeEnvironment {
             }))
     }
 
+    /// The effective attribute set, polling cancellation at each comparison.
     #[implements("FR-106-AC-17", "FR-137-AC-5")]
-    pub(crate) fn attributes_with_funding<E>(
+    pub(crate) fn attributes_in(
         &self,
         object_type: &EffectiveId,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Option<AttributeSet<'_>>, FundingFailure<E>> {
-        funding.work(1)?;
-        self.attributes_with_comparison(object_type, &mut || funding.work(1), &mut |left, right| {
-            funding.compare(left, right)
+        scratch: &Scratch<'_>,
+    ) -> Result<Option<AttributeSet<'_>>, Stop> {
+        scratch.poll()?;
+        self.attributes_with_comparison(object_type, &mut || scratch.poll(), &mut |left, right| {
+            scratch.compare(left, right)
         })
-    }
-
-    /// Borrow an admitted object's declaration after its native comparisons
-    /// are funded by the original caller. No identity is cloned.
-    /// # Errors
-    /// Returns the first caller or native storage failure unchanged.
-    #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub fn object_type_with_funding<E>(
-        &self,
-        key: &EffectiveId,
-        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<Option<&ObjectTypeDeclaration>, AdmissionWorkError<E>> {
-        NativeFunding::new(before)
-            .get(&self.object_types, key)
-            .map_err(FundingFailure::into_admission)
-    }
-
-    /// Borrow the original composite descriptor through caller-funded comparisons.
-    /// # Errors
-    /// Returns the first caller or native storage failure unchanged.
-    #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub fn composite_with_funding<E>(
-        &self,
-        key: &NodeKey,
-        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<Option<&CompositeDeclaration>, AdmissionWorkError<E>> {
-        let funding = NativeFunding::new(before);
-        funding.work(1).map_err(FundingFailure::into_admission)?;
-        self.composite_with_comparison(key, &mut || funding.work(1), &mut |a, b| {
-            funding.compare(a, b)
-        })
-        .map_err(FundingFailure::into_admission)
-    }
-
-    /// Check original borrowed identities using the shared native conformance owner.
-    /// # Errors
-    /// Returns the first caller or native storage failure unchanged.
-    #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub fn conforms_with_funding_ref<E>(
-        &self,
-        sub: &EffectiveId,
-        sup: &EffectiveId,
-        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<bool, AdmissionWorkError<E>> {
-        let funding = NativeFunding::new(before);
-        self.conforms_ref_with_comparison(sub, sup, &mut || funding.work(1), &mut |a, b| {
-            funding.compare(a, b)
-        })
-        .map_err(FundingFailure::into_admission)
-    }
-
-    /// Compare retained type witnesses through the original union-handle join.
-    /// # Errors
-    /// Returns the first caller or native storage failure unchanged.
-    #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub fn same_type_with_funding<E>(
-        &self,
-        left: &ValueType,
-        right: &ValueType,
-        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<bool, AdmissionWorkError<E>> {
-        let funding = NativeFunding::new(before);
-        self.same_type_with_comparison(
-            left,
-            right,
-            &mut || funding.work(1),
-            &mut |a, b| funding.compare(a, b),
-            &mut |a, b| funding.same_type(a, b),
-        )
-        .map_err(FundingFailure::into_admission)
     }
 
     /// The attribute `name` resolves to in the object type's effective set.
@@ -3736,33 +2348,10 @@ impl TypeEnvironment {
     /// The admitted record or tuple declaration with this key.
     #[implements("FR-113-AC-14")]
     pub fn composite(&self, key: NodeKey) -> Option<&CompositeDeclaration> {
-        let mut no_work = || Ok::<(), core::convert::Infallible>(());
-        match self.composite_with_work(key, &mut no_work) {
+        match self.composite_with_work_ref(&key, &mut || Ok::<(), core::convert::Infallible>(())) {
             Ok(declaration) => declaration,
             Err(never) => match never {},
         }
-    }
-
-    /// Look up a composite declaration while charging the caller once before
-    /// every ordered-index key comparison. The caller's error is returned
-    /// unchanged and stops the lookup before that comparison.
-    ///
-    /// This preserves the native union-final-key lookup followed by the
-    /// composite registry lookup. Callers must charge through this path rather
-    /// than estimate or reproduce either lookup.
-    #[implements(
-        "FR-113-AC-9",
-        "FR-113-AC-11",
-        "FR-113-AC-12",
-        "FR-113-AC-13",
-        "FR-113-AC-15"
-    )]
-    pub fn composite_with_work<Error>(
-        &self,
-        key: NodeKey,
-        before_comparison: &mut impl FnMut() -> Result<(), Error>,
-    ) -> Result<Option<&CompositeDeclaration>, Error> {
-        self.composite_with_work_ref(&key, before_comparison)
     }
 
     /// Look up a composite by borrowed identity while charging the caller
@@ -3825,37 +2414,6 @@ impl TypeEnvironment {
     #[implements("FR-113-AC-14")]
     pub fn conforms(&self, sub: EffectiveId, sup: EffectiveId) -> bool {
         self.conforms_ref(&sub, &sup)
-    }
-
-    /// Check conformance while charging the caller before each identity or
-    /// ancestry-position comparison. The caller's error is returned unchanged
-    /// and stops the query before that comparison.
-    #[implements(
-        "FR-113-AC-10",
-        "FR-113-AC-11",
-        "FR-113-AC-12",
-        "FR-113-AC-13",
-        "FR-113-AC-15"
-    )]
-    pub fn conforms_with_work<Error>(
-        &self,
-        sub: EffectiveId,
-        sup: EffectiveId,
-        before_comparison: &mut impl FnMut() -> Result<(), Error>,
-    ) -> Result<bool, Error> {
-        self.conforms_ref_with_work(&sub, &sup, before_comparison)
-    }
-
-    /// Check conformance using borrowed identities, without cloning either
-    /// key before the caller permits the first native comparison.
-    #[implements("FR-113-AC-17")]
-    pub fn conforms_with_work_ref<Error>(
-        &self,
-        sub: &EffectiveId,
-        sup: &EffectiveId,
-        before_comparison: &mut impl FnMut() -> Result<(), Error>,
-    ) -> Result<bool, Error> {
-        self.conforms_ref_with_work(sub, sup, before_comparison)
     }
 
     fn conforms_ref(&self, sub: &EffectiveId, sup: &EffectiveId) -> bool {
@@ -3995,85 +2553,77 @@ impl TypeEnvironment {
         handle: NodeKey,
         final_key: NodeKey,
         bindings: Vec<UnionMember>,
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
     ) -> Admission<()> {
-        self.seal_union_with_reservations(handle, final_key, bindings, &GlobalReservations)
-    }
-
-    fn seal_union_with_reservations<R: ReservationPolicy>(
-        &mut self,
-        handle: NodeKey,
-        final_key: NodeKey,
-        bindings: Vec<UnionMember>,
-        reserve: &R,
-    ) -> Admission<()> {
+        let scratch = Scratch::new(bounds, storage);
         let Some(declaration) = self.composites.get(&handle) else {
             return Err(EnvironmentFailure::Refused(InvalidDeclaration {
                 declaration: String::new(),
                 cause: DeclarationCause::UnknownDeclaration(handle),
-            }));
+            })
+            .into());
         };
-        let refuse = |cause| -> Admission<EnvironmentFailure> {
-            Ok(EnvironmentFailure::Refused(InvalidDeclaration {
-                declaration: try_clone_str(&declaration.name, reserve)?,
-                cause,
-            }))
+        let refuse = |cause| -> EnvironmentError {
+            match scratch.text(&declaration.name) {
+                Ok(declaration) => {
+                    EnvironmentFailure::Refused(InvalidDeclaration { declaration, cause }).into()
+                }
+                Err(stop) => stop.into(),
+            }
         };
         let CompositeShape::Union(members) = &declaration.shape else {
-            return Err(refuse(DeclarationCause::Type(IllTypedCause::TypeMismatch))?);
+            return Err(refuse(DeclarationCause::Type(IllTypedCause::TypeMismatch)));
         };
         if self.union_keys.contains_key(&handle)
             || self.union_handles.contains_key(&final_key)
             || (final_key != handle && self.composites.contains_key(&final_key))
         {
-            return Err(refuse(DeclarationCause::DuplicateKey)?);
+            return Err(refuse(DeclarationCause::DuplicateKey));
         }
         if members.len() != bindings.len() {
-            return Err(refuse(DeclarationCause::Type(IllTypedCause::TypeMismatch))?);
+            return Err(refuse(DeclarationCause::Type(IllTypedCause::TypeMismatch)));
         }
-        reserve.phase(StoragePhase::Sealing);
         let mut keys: OrderedIndex<&VariantId, ()> = OrderedIndex::default();
         for (member, binding) in members.iter().zip(&bindings) {
             if member.member().is_some()
                 || binding.declaration() != &final_key
                 || binding.identifier() != member.identifier()
             {
-                return Err(refuse(DeclarationCause::Type(IllTypedCause::TypeMismatch))?);
+                return Err(refuse(DeclarationCause::Type(IllTypedCause::TypeMismatch)));
             }
             // A variant is `(final key, identifier)`; topology has already
             // refused duplicate identifiers. Keep the fallible index insert
             // for the admission reservation accounting.
-            let _ = keys.try_insert(binding.variant(), (), reserve)?;
+            let _ = keys.try_insert(binding.variant(), (), &scratch)?;
         }
         // All three destinations reserve their complete growth before a binding
         // is attached. Subsequent inserts fit these capacities and cannot deny a
         // reservation. A failed reserve changes no descriptor or logical join.
-        reserve.phase(StoragePhase::KeyJoin);
-        reserve_elements(&mut self.union_members.entries, bindings.len(), reserve)?;
-        reserve_elements(&mut self.union_keys.entries, 1, reserve)?;
-        reserve_elements(&mut self.union_handles.entries, 1, reserve)?;
-        let mut member_keys = Vec::new();
-        reserve_elements(&mut member_keys, bindings.len(), reserve)?;
+        scratch.reserve(&mut self.union_members.entries, bindings.len())?;
+        scratch.reserve(&mut self.union_keys.entries, 1)?;
+        scratch.reserve(&mut self.union_handles.entries, 1)?;
+        let mut member_keys = scratch.vector(bindings.len())?;
         for binding in &bindings {
-            member_keys.push((
-                try_clone_node(&handle, reserve)?,
-                try_clone_variant(binding.variant(), reserve)?,
-            ));
+            member_keys.push((scratch.node(&handle)?, scratch.variant(binding.variant())?));
         }
-        let handle_for_union_key = try_clone_node(&handle, reserve)?;
-        let final_for_union_key = try_clone_node(&final_key, reserve)?;
+        let handle_for_union_key = scratch.node(&handle)?;
+        let final_for_union_key = scratch.node(&final_key)?;
         // Validation completes before the first mutation. The exact same
         // declaration remains in this registry; only its verified attachment changes.
         let Some(declaration) = self.composites.get_mut(&handle) else {
             return Err(EnvironmentFailure::Refused(InvalidDeclaration {
                 declaration: String::new(),
                 cause: DeclarationCause::UnknownDeclaration(handle),
-            }));
+            })
+            .into());
         };
         let CompositeShape::Union(members) = &mut declaration.shape else {
             return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                declaration: try_clone_str(&declaration.name, reserve)?,
+                declaration: scratch.text(&declaration.name)?,
                 cause: DeclarationCause::Type(IllTypedCause::TypeMismatch),
-            }));
+            })
+            .into());
         };
         for (position, ((member, binding), key)) in members
             .iter_mut()
@@ -4081,12 +2631,12 @@ impl TypeEnvironment {
             .zip(member_keys)
             .enumerate()
         {
-            self.union_members.try_insert(key, position, reserve)?;
+            self.union_members.try_insert(key, position, &scratch)?;
             member.identity = UnionMemberIdentity::Verified(binding);
         }
         self.union_keys
-            .try_insert(handle_for_union_key, final_for_union_key, reserve)?;
-        self.union_handles.try_insert(final_key, handle, reserve)?;
+            .try_insert(handle_for_union_key, final_for_union_key, &scratch)?;
+        self.union_handles.try_insert(final_key, handle, &scratch)?;
         Ok(())
     }
 
@@ -4194,7 +2744,13 @@ impl TypeEnvironment {
     /// preserving its kind and bounds. An unsealed union leaf is `None`; other declaration
     /// keys stay unchanged.
     #[implements("FR-113-AC-18")]
-    pub fn runtime_type(&self, value_type: &ValueType) -> Option<ValueType> {
+    pub fn runtime_type(
+        &self,
+        value_type: &ValueType,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Option<ValueType>, Stop> {
+        let scratch = Scratch::new(bounds, storage);
         let mut link = value_type;
         let mut wrappers = Vec::new();
         loop {
@@ -4235,28 +2791,37 @@ impl TypeEnvironment {
         }
         let mut resolved = match link {
             ValueType::Composite(key) => {
-                let mut no_work = || Ok::<(), core::convert::Infallible>(());
-                let resolved_key = self
-                    .resolve_runtime_composite_with_work(key, &mut no_work)
-                    .ok()??;
-                ValueType::Composite(resolved_key.clone())
+                let Some(resolved_key) =
+                    self.resolve_runtime_composite_with_work(key, &mut || scratch.poll())?
+                else {
+                    return Ok(None);
+                };
+                ValueType::Composite(scratch.node(resolved_key)?)
             }
-            other => other.clone(),
+            other => other.checked_copy(bounds, storage)?,
         };
         while let Some(wrapper) = wrappers.pop() {
             resolved = match wrapper {
-                ValueType::Option(_) => ValueType::option(resolved),
-                ValueType::Collection(collection) => {
-                    ValueType::collection(filament_exact::CollectionType::new(
+                ValueType::Option(_) => ValueType::option(resolved, bounds, storage)?,
+                ValueType::Collection(collection) => ValueType::collection(
+                    filament_exact::CollectionType::new(
                         collection.kind(),
                         resolved,
                         collection.bound(),
-                    ))
-                }
+                    ),
+                    bounds,
+                    storage,
+                )?,
                 ValueType::Map(map) => ValueType::map(
-                    filament_exact::MapType::new(map.key().clone(), resolved, map.bound())
-                        .expect("a map key that was already valid stays valid"),
-                ),
+                    filament_exact::MapType::new(
+                        map.key().checked_copy(bounds, storage)?,
+                        resolved,
+                        map.bound(),
+                    )
+                    .expect("a map key that was already valid stays valid"),
+                    bounds,
+                    storage,
+                )?,
                 ValueType::Boolean
                 | ValueType::Integer
                 | ValueType::Int(_)
@@ -4276,62 +2841,44 @@ impl TypeEnvironment {
                 | ValueType::Composite(_)
                 | ValueType::Reference(_)
                 | ValueType::ClockReference
-                | ValueType::Population(_) => return None,
+                | ValueType::Population(_) => return Ok(None),
             };
         }
-        Some(resolved)
+        Ok(Some(resolved))
     }
 
-    /// Whether runtime type resolution succeeds, charging the caller before
-    /// each native key comparison without materializing a resolved type.
-    /// The ordered-index lookups are allocation-free, so this query requests
-    /// no storage and cannot fail due to allocation.
-    #[implements("FR-113-AC-18")]
-    pub fn runtime_type_is_representable_with_work<Error>(
-        &self,
-        value_type: &ValueType,
-        before_work: &mut impl FnMut() -> Result<(), Error>,
-    ) -> Result<bool, Error> {
-        let before = core::cell::RefCell::new(before_work);
-        Self::runtime_type_is_representable_with(
-            value_type,
-            &mut || (*before.borrow_mut())(),
-            &mut |key| {
-                self.resolve_runtime_composite_with_work(key, &mut || (*before.borrow_mut())())
-                    .map(|resolved| resolved.is_some())
-            },
-        )
-    }
-
-    /// Query the same wrapper/union resolution without materializing a type,
-    /// admitting variable identity comparisons through their actual owner.
-    /// # Errors
-    /// Returns the first original caller or native storage failure unchanged.
+    /// Whether runtime type resolution succeeds, without materializing a
+    /// resolved type. The lookups are allocation-free; cancellation is polled
+    /// before each key comparison.
     #[implements("FR-113-AC-18", "FR-137-AC-5", "FR-137-AC-6")]
-    pub fn runtime_type_is_representable_with_funding<E>(
+    pub fn runtime_type_is_representable(
         &self,
         value_type: &ValueType,
-        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<bool, AdmissionWorkError<E>> {
-        let funding = NativeFunding::new(before);
-        funding.work(1).map_err(FundingFailure::into_admission)?;
-        Self::runtime_type_is_representable_with(value_type, &mut || funding.work(1), &mut |key| {
-            let Some(declaration) = self.composite_with_comparison(
-                key,
-                &mut || funding.work(1),
-                &mut |left, right| funding.compare(left, right),
-            )?
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<bool, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        scratch.poll()?;
+        Self::runtime_type_is_representable_with(value_type, &mut || scratch.poll(), &mut |key| {
+            let Some(declaration) =
+                self.composite_with_comparison(key, &mut || scratch.poll(), &mut |left, right| {
+                    scratch.compare(left, right)
+                })?
             else {
                 return Ok(false);
             };
             match declaration.shape() {
-                CompositeShape::Union(_) => funding
-                    .get(&self.union_keys, declaration.key_ref())
-                    .map(|key| key.is_some()),
+                CompositeShape::Union(_) => Ok(self
+                    .union_keys
+                    .get_with_comparison(
+                        declaration.key_ref(),
+                        &mut || scratch.poll(),
+                        &mut |left, right| scratch.compare(left, right),
+                    )?
+                    .is_some()),
                 CompositeShape::Record(_) | CompositeShape::Tuple(_) => Ok(true),
             }
         })
-        .map_err(FundingFailure::into_admission)
     }
 
     #[implements("FR-113-AC-18", "FR-137-AC-5", "FR-137-AC-6")]
@@ -4509,39 +3056,23 @@ impl TypeEnvironment {
     /// when the reference's object type [`Self::conforms`] to `T`. Every other
     /// leaf and each recorded payload or element type uses exact kernel
     /// membership; carried quantities additionally check their unit and
-    /// carrier grid. Admission is never covariant over a type constructor. The answer carries no cause
-    /// and charges no work: the callers that hold the value own its
-    /// accounting. A refused reservation is an error, never `false`; the
-    /// cause-carrying, event-by-event form is `admits_walk`.
+    /// carrier grid. Admission is never covariant over a type constructor. The
+    /// answer carries no cause. The worklist is polled once per item, and a
+    /// stop (cancellation, a storage bound or an allocator denial) is an
+    /// error, never `false`; the cause-carrying, event-by-event form is
+    /// `admits_walk`.
     pub fn admits(
         &self,
         value_type: &ValueType,
         value: &Value,
-    ) -> Result<bool, EnvironmentFailure> {
-        Ok(self.admits_checked(value_type, value)?)
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
+    ) -> Result<bool, EnvironmentError> {
+        Ok(self.admits_checked(value_type, value, &Scratch::new(bounds, storage))?)
     }
 
-    /// [`Self::admits`] with a control at each actual membership reservation.
-    ///
-    /// The callback sees the native request made by the membership walk when
-    /// its worklist or retained path needs to grow. It can permit the request,
-    /// or classify that request as `Allocation` or `Capacity` through the
-    /// ordinary `EnvironmentFailure` result. The typed value is still walked
-    /// and checked; this method does not accept a caller-constructed failure.
-    /// Production callers use [`Self::admits`].
-    pub fn admits_with_reservation(
-        &self,
-        value_type: &ValueType,
-        value: &Value,
-        decide: &impl Fn(StorageRequest) -> ReservationDecision,
-    ) -> Result<bool, EnvironmentFailure> {
-        let reservations = InjectedReservations { decide };
-        self.admits_checked_with(value_type, value, &reservations)
-            .map_err(EnvironmentFailure::from)
-    }
-
-    /// Check one supplied value with the caller's cumulative admission budget
-    /// and original cancellation handle. Reuse `budget` and `arena` for later
+    /// Check one supplied value with the caller's cumulative admission stage
+    /// count and original bounds. Reuse `budget` and `arena` for later
     /// arguments in the same invocation, rooting each at its argument index.
     /// Successful membership is distinct from an invalid value or a stop.
     pub fn admit_supplied<Cause: From<InvalidMembershipCause>>(
@@ -4551,46 +3082,8 @@ impl TypeEnvironment {
         arena: &mut MembershipPathArena,
         at: MembershipLocus,
         budget: &mut SuppliedMembershipBudget,
-        cancel: &filament_exact::Cancel,
-    ) -> Result<(), SuppliedAdmissionError<Cause>> {
-        self.admit_supplied_with(
-            expected,
-            value,
-            arena,
-            at,
-            budget,
-            cancel,
-            &GlobalReservations,
-        )
-    }
-
-    /// Check a supplied value while observing and optionally denying each
-    /// actual worklist reservation. A false response reports the measured
-    /// request as an allocation failure at its membership locus. The callback
-    /// is invoked only when storage must grow; ordinary callers use
-    /// [`Self::admit_supplied`].
-    pub fn admit_supplied_with_reservation<Cause: From<InvalidMembershipCause>>(
-        &self,
-        expected: &ValueType,
-        value: &Value,
-        arena: &mut MembershipPathArena,
-        at: MembershipLocus,
-        budget: &mut SuppliedMembershipBudget,
-        cancel: &filament_exact::Cancel,
-        permit: &impl Fn(StorageRequest) -> bool,
-    ) -> Result<(), SuppliedAdmissionError<Cause>> {
-        self.admit_supplied_with(expected, value, arena, at, budget, cancel, permit)
-    }
-
-    fn admit_supplied_with<Cause: From<InvalidMembershipCause>>(
-        &self,
-        expected: &ValueType,
-        value: &Value,
-        arena: &mut MembershipPathArena,
-        at: MembershipLocus,
-        budget: &mut SuppliedMembershipBudget,
-        cancel: &filament_exact::Cancel,
-        reservation: &impl ReservationPolicy,
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
     ) -> Result<(), SuppliedAdmissionError<Cause>> {
         self.admits_walk_observed(
             expected,
@@ -4599,167 +3092,29 @@ impl TypeEnvironment {
             at,
             &mut |boundary| match boundary {
                 membership::MembershipBoundary::Event(event, locus) => {
-                    budget.charge(event, locus, cancel)
+                    budget.charge(event, locus, bounds)
                 }
                 membership::MembershipBoundary::AfterHelper(event, locus) => {
-                    budget.check_cancel(event, locus, cancel)
+                    budget.check_cancel(event, locus, bounds)
                 }
                 membership::MembershipBoundary::RequiresQualification(family, event, locus) => {
-                    budget.check_cancel(event, locus, cancel)?;
+                    budget.check_cancel(event, locus, bounds)?;
                     Err(SuppliedAdmissionError::UnsupportedHelper { family, locus })
                 }
-                membership::MembershipBoundary::NativeWork(_) => Ok(()),
             },
-            reservation,
+            &Scratch::new(bounds, storage),
             membership::SequenceOccurrences::Admit,
         )
     }
 
-    /// [`Self::admits`] for the evaluator callers, whose kernel `Stop` has no
-    /// storage-failure channel (a typed one needs a storage variant in
-    /// `filament-exact`'s `Stop` or `CheckedInvariantCause`). A failed worklist
-    /// reservation is a real allocator failure here, and it aborts as the
-    /// infallible worklist growth did before the seam. It is never reported as
-    /// a value that is not admitted.
-    fn admits_or_abort(&self, value_type: &ValueType, value: &Value) -> bool {
-        match self.admits_checked(value_type, value) {
-            Ok(admitted) => admitted,
-            Err(StorageFailure::Allocation(request) | StorageFailure::Capacity(request)) => {
-                let layout =
-                    Layout::array::<usize>(request.amount()).unwrap_or(Layout::new::<usize>());
-                alloc::alloc::handle_alloc_error(layout)
-            }
-        }
-    }
-
-    /// [`Self::admits`] reporting only the storage classifications its
-    /// reservations can produce, for callers that map them to their own
-    /// refusal.
+    /// [`Self::admits`] for callers that map a stop to their own refusal; a
+    /// stop is never reported as a value that is not admitted.
     fn admits_checked(
         &self,
         value_type: &ValueType,
         value: &Value,
-    ) -> Result<bool, StorageFailure> {
-        self.admits_checked_with(value_type, value, &GlobalReservations)
-    }
-
-    /// Check membership through the same native owner used by closure and
-    /// ordinary declaration admission, retaining original conformance policy.
-    /// # Errors
-    /// Returns the first caller or native storage failure; a semantic mismatch
-    /// is `Ok(false)` and never a manufactured resource refusal.
-    #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub fn admits_with_funding<E>(
-        &self,
-        expected: &ValueType,
-        value: &Value,
-        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<bool, AdmissionWorkError<E>> {
-        self.admits_native(expected, value, &NativeFunding::new(before))
-            .map_err(FundingFailure::into_admission)
-    }
-
-    #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    fn admits_native<E>(
-        &self,
-        expected: &ValueType,
-        value: &Value,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<bool, FundingFailure<E>> {
-        match self.admits_for_closure(expected, value, funding) {
-            Ok(()) => Ok(true),
-            Err(SlotFundingRefusal::Invalid(_)) => Ok(false),
-            Err(SlotFundingRefusal::Funding(error)) => Err(error),
-        }
-    }
-
-    #[implements("FR-106-AC-16", "FR-106-AC-17")]
-    fn admits_for_closure<E>(
-        &self,
-        expected: &ValueType,
-        value: &Value,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<(), SlotFundingRefusal<E>> {
-        struct Reservations<'f, 'a, E> {
-            funding: &'f NativeFunding<'a, E>,
-            refusal: core::cell::RefCell<Option<FundingFailure<E>>>,
-        }
-        impl<E> ReservationPolicy for Reservations<'_, '_, E> {
-            fn initialize(&self, bytes: usize) -> Result<(), StorageFailure> {
-                self.funding
-                    .initialize(filament_exact::ValueRetention::Kept, bytes)
-                    .map_err(|error| {
-                    *self.refusal.borrow_mut() = Some(error);
-                    StorageFailure::Allocation(StorageRequest::new(bytes, StorageUnit::Bytes))
-                })
-            }
-
-            fn initialize_payload(
-                &self,
-                retention: filament_exact::ValueRetention,
-                bytes: usize,
-            ) -> Result<(), StorageFailure> {
-                self.funding.initialize(retention, bytes).map_err(|error| {
-                    *self.refusal.borrow_mut() = Some(error);
-                    StorageFailure::Allocation(StorageRequest::new(bytes, StorageUnit::Bytes))
-                })
-            }
-
-            fn permit(&self, _: StorageRequest) -> bool {
-                true
-            }
-
-            #[implements("FR-106-AC-17")]
-            fn check_reservation(
-                &self,
-                request: StorageRequest,
-                bytes: usize,
-                moved: usize,
-            ) -> Result<(), StorageFailure> {
-                let admitted = self
-                    .funding
-                    .work(moved)
-                    .and_then(|()| self.funding.allocation(bytes));
-                match admitted {
-                    Ok(()) => Ok(()),
-                    Err(error) => {
-                        *self.refusal.borrow_mut() = Some(error);
-                        Err(StorageFailure::Allocation(request))
-                    }
-                }
-            }
-        }
-        let reservation = Reservations {
-            funding,
-            refusal: core::cell::RefCell::new(None),
-        };
-        funding.work(1)?;
-        let mut arena = MembershipPathArena::scoped();
-        let at = MembershipLocus {
-            path: arena.root(0),
-            part: MembershipPart::Value,
-        };
-        let result = self.admits_walk_with_closure_funding(
-            expected,
-            value,
-            &mut arena,
-            at,
-            funding,
-            &reservation,
-        );
-        let refusal = reservation.refusal.into_inner();
-        match refusal {
-            Some(error) => Err(SlotFundingRefusal::Funding(error)),
-            None => result,
-        }
-    }
-
-    fn admits_checked_with(
-        &self,
-        value_type: &ValueType,
-        value: &Value,
-        reservation: &impl ReservationPolicy,
-    ) -> Result<bool, StorageFailure> {
+        scratch: &Scratch<'_>,
+    ) -> Result<bool, Stop> {
         let mut arena = MembershipPathArena::scoped();
         let at = MembershipLocus {
             path: arena.root(0),
@@ -4771,30 +3126,38 @@ impl TypeEnvironment {
             &mut arena,
             at,
             &mut |_, _| Ok(()),
-            reservation,
+            scratch,
             membership::SequenceOccurrences::Refuse,
         ) {
             Ok(()) => Ok(true),
             Err(SuppliedAdmissionError::Invalid { .. }) => Ok(false),
-            Err(SuppliedAdmissionError::Allocation { request, .. }) => {
-                Err(StorageFailure::Allocation(request))
-            }
-            Err(SuppliedAdmissionError::Capacity { request, .. }) => {
-                Err(StorageFailure::Capacity(request))
-            }
-            // `admits_walk` invokes the callback only for event requests;
-            // this call passes `|_, _| Ok(())`, and its wrapper ignores every
-            // qualification boundary. It cannot construct any of these three
-            // supplied-only stops. This arm only exhausts the shared type.
+            Err(SuppliedAdmissionError::Stopped { stop, .. }) => Err(stop),
+            // The callback above never charges, and the wrapper ignores every
+            // qualification boundary: these two stage stops cannot occur.
             Err(
                 SuppliedAdmissionError::Limit { .. }
-                | SuppliedAdmissionError::Cancelled { .. }
                 | SuppliedAdmissionError::UnsupportedHelper { .. },
-            ) => Err(StorageFailure::Capacity(StorageRequest::new(
-                0,
-                StorageUnit::AdditionalElements,
-            ))),
+            ) => unreachable!("membership without a stage budget"),
         }
+    }
+
+    /// Membership of one attribute or field value for object-closure and
+    /// slot construction: a mismatch is a refusal of the component, a stop is
+    /// the kernel stop unchanged.
+    #[implements("FR-106-AC-16", "FR-106-AC-17")]
+    fn admits_for_closure(
+        &self,
+        expected: &ValueType,
+        value: &Value,
+        scratch: &Scratch<'_>,
+    ) -> Result<(), SlotRefusal> {
+        scratch.poll()?;
+        let mut arena = MembershipPathArena::scoped();
+        let at = MembershipLocus {
+            path: arena.root(0),
+            part: MembershipPart::Value,
+        };
+        self.admits_walk_for_closure(expected, value, &mut arena, at, scratch)
     }
 
     /// Check a type named outside a declaration (a parameter or result type):
@@ -4804,13 +3167,20 @@ impl TypeEnvironment {
     /// unless the element type also contains a `Map` at any depth.
     /// Enum declarations are checked against the filament-spec-language checker's
     /// admitted scope; this environment does not hold or check them.
-    /// Storage failures retain the native reservation request and allocate no
-    /// diagnostic payload. The environment and input remain unchanged.
-    pub fn try_check_type(&self, value_type: &ValueType) -> Result<(), TypeCheckError> {
+    /// A stop (cancellation, a storage bound or an allocator denial) is the
+    /// kernel stop and allocates no diagnostic payload. The environment and
+    /// input remain unchanged.
+    pub fn try_check_type(
+        &self,
+        value_type: &ValueType,
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
+    ) -> Result<(), TypeCheckError> {
+        let scratch = Scratch::new(bounds, storage);
         match self.walk_type_refusal(
             value_type,
-            &mut |_| Ok::<(), StorageFailure>(()),
-            &FallibleTypeStorage(&GlobalReservations),
+            &mut |_| scratch.poll(),
+            &FallibleTypeStorage(&scratch),
         )? {
             None => Ok(()),
             Some(refusal) => Err(TypeCheckError::Refused(IllTyped {
@@ -5034,15 +3404,16 @@ impl TypeEnvironment {
         Ok(false)
     }
 
-    fn type_refusal_admission<R: ReservationPolicy>(
+    fn type_refusal_admission(
         &self,
         value_type: &ValueType,
         charge: &mut impl FnMut(usize) -> Admission<()>,
-        reserve: &R,
+        scratch: &Scratch<'_>,
     ) -> Admission<Option<DeclarationCause>> {
-        self.walk_type_refusal(value_type, charge, &FallibleTypeStorage(reserve))?
-            .map(|refusal| refusal.into_declaration(reserve))
-            .transpose()
+        match self.walk_type_refusal(value_type, charge, &FallibleTypeStorage(scratch))? {
+            None => Ok(None),
+            Some(refusal) => Ok(Some(refusal.into_declaration(scratch)?)),
+        }
     }
 
     fn walk_type_refusal<'a, S: TypeWalkStorage<E>, E>(
@@ -5109,58 +3480,42 @@ impl TypeEnvironment {
         Ok(None)
     }
 
-    fn check_member_types<R: ReservationPolicy>(
-        &self,
-        budget: &mut WorkBudget,
-        reserve: &R,
-    ) -> Admission<()> {
-        for declaration in self.composites.values() {
-            let mut check = |ty: &ValueType, metered: bool| -> Admission<()> {
-                let mut charge = |units| {
-                    if metered {
-                        budget.charge(units).map_err(EnvironmentFailure::Limit)
-                    } else {
-                        Ok(())
-                    }
-                };
-                if let Some(cause) = self.type_refusal_admission(ty, &mut charge, reserve)? {
-                    return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        declaration: try_clone_str(&declaration.name, reserve)?,
-                        cause,
-                    }));
+    fn check_member_types(&self, scratch: &Scratch<'_>) -> Admission<()> {
+        let refuse = |declaration: &str, cause| -> EnvironmentError {
+            match scratch.text(declaration) {
+                Ok(declaration) => {
+                    EnvironmentFailure::Refused(InvalidDeclaration { declaration, cause }).into()
                 }
-                Ok(())
-            };
+                Err(stop) => stop.into(),
+            }
+        };
+        let mut poll = |_| -> Admission<()> { Ok(scratch.poll()?) };
+        for declaration in self.composites.values() {
             match &declaration.shape {
                 CompositeShape::Record(fields) => {
                     for field in fields {
-                        check(field.value_type(), false)?;
+                        if let Some(cause) =
+                            self.type_refusal_admission(field.value_type(), &mut poll, scratch)?
+                        {
+                            return Err(refuse(&declaration.name, cause));
+                        }
                     }
                 }
                 CompositeShape::Tuple(positions) => {
                     for ty in positions {
-                        check(ty, false)?;
+                        if let Some(cause) = self.type_refusal_admission(ty, &mut poll, scratch)? {
+                            return Err(refuse(&declaration.name, cause));
+                        }
                     }
                 }
                 CompositeShape::Union(members) => {
-                    // Charge the original declaration/member/position events before growth.
                     for member in members {
-                        budget.charge(1).map_err(EnvironmentFailure::Limit)?;
-                        budget
-                            .charge(member.positions.len())
-                            .map_err(EnvironmentFailure::Limit)?;
+                        scratch.poll()?;
                         for ty in &member.positions {
-                            if let Some(cause) = self.type_refusal_admission(
-                                ty,
-                                &mut |units| {
-                                    budget.charge(units).map_err(EnvironmentFailure::Limit)
-                                },
-                                reserve,
-                            )? {
-                                return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                                    declaration: try_clone_str(&declaration.name, reserve)?,
-                                    cause,
-                                }));
+                            if let Some(cause) =
+                                self.type_refusal_admission(ty, &mut poll, scratch)?
+                            {
+                                return Err(refuse(&declaration.name, cause));
                             }
                         }
                     }
@@ -5170,12 +3525,9 @@ impl TypeEnvironment {
         for declaration in self.object_types.values() {
             for field in &declaration.attributes {
                 if let Some(cause) =
-                    self.type_refusal_admission(field.value_type(), &mut |_| Ok(()), reserve)?
+                    self.type_refusal_admission(field.value_type(), &mut poll, scratch)?
                 {
-                    return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        declaration: try_clone_str(&declaration.name, reserve)?,
-                        cause,
-                    }));
+                    return Err(refuse(&declaration.name, cause));
                 }
             }
         }
@@ -5183,40 +3535,36 @@ impl TypeEnvironment {
     }
 
     /// The recursion-rule edges leaving one declaration.
-    fn edges<'a, R: ReservationPolicy>(
+    fn edges<'a>(
         declaration: &'a CompositeDeclaration,
-        budget: &mut WorkBudget,
-        reserve: &R,
+        scratch: &Scratch<'_>,
     ) -> Admission<Vec<Edge<'a>>> {
         let mut members: Vec<(&ValueType, bool, bool)> = Vec::new();
         match &declaration.shape {
             CompositeShape::Record(fields) => {
                 for field in fields {
-                    try_push(
+                    scratch.push(
                         &mut members,
                         (
                             field.value_type(),
                             true,
                             field.presence() == Presence::Optional,
                         ),
-                        reserve,
                     )?;
                 }
             }
             CompositeShape::Union(union_members) => {
                 for member in union_members {
-                    budget.charge(1).map_err(EnvironmentFailure::Limit)?;
-                    budget
-                        .charge(member.positions.len())
-                        .map_err(EnvironmentFailure::Limit)?;
+                    scratch.poll()?;
+                    scratch.poll()?;
                     for ty in &member.positions {
-                        try_push(&mut members, (ty, true, false), reserve)?;
+                        scratch.push(&mut members, (ty, true, false))?;
                     }
                 }
             }
             CompositeShape::Tuple(positions) => {
                 for ty in positions {
-                    try_push(&mut members, (ty, false, false), reserve)?;
+                    scratch.push(&mut members, (ty, false, false))?;
                 }
             }
         }
@@ -5224,42 +3572,39 @@ impl TypeEnvironment {
         for (value_type, named, escapes) in members {
             let union = matches!(declaration.shape, CompositeShape::Union(_));
             if union {
-                budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                scratch.poll()?;
             }
             let mut pending = Vec::new();
-            try_push(&mut pending, (value_type, escapes), reserve)?;
+            scratch.push(&mut pending, (value_type, escapes))?;
             let mut first = true;
             while let Some((value_type, escapes)) = pending.pop() {
                 if union && !first {
-                    budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                    scratch.poll()?;
                 }
                 first = false;
                 match value_type {
-                    ValueType::Composite(target) => try_push(
+                    ValueType::Composite(target) => scratch.push(
                         &mut edges,
                         Edge {
                             target,
                             named,
                             escapes,
                         },
-                        reserve,
                     )?,
-                    ValueType::Option(payload) => try_push(&mut pending, (payload, true), reserve)?,
-                    ValueType::Collection(collection) => try_push(
+                    ValueType::Option(payload) => scratch.push(&mut pending, (payload, true))?,
+                    ValueType::Collection(collection) => scratch.push(
                         &mut pending,
                         (
                             collection.element(),
                             escapes || collection.bound().is_none_or(|bound| bound.minimum() == 0),
                         ),
-                        reserve,
                     )?,
-                    ValueType::Map(map) => try_push(
+                    ValueType::Map(map) => scratch.push(
                         &mut pending,
                         (
                             map.values(),
                             escapes || map.bound().is_none_or(|bound| bound.minimum() == 0),
                         ),
-                        reserve,
                     )?,
                     ValueType::Boolean
                     | ValueType::Integer
@@ -5288,28 +3633,23 @@ impl TypeEnvironment {
 
     /// Refuse the first cycle, in declaration-key order, of one recursion-rule
     /// subgraph.
-    fn check_recursion<R: ReservationPolicy>(
-        &self,
-        subgraph: RecursionEdges,
-        budget: &mut WorkBudget,
-        reserve: &R,
-    ) -> Admission<()> {
+    fn check_recursion(&self, subgraph: RecursionEdges, scratch: &Scratch<'_>) -> Admission<()> {
         let mut graph: OrderedIndex<&NodeKey, Vec<&NodeKey>> = OrderedIndex::default();
         for declaration in self.composites.values() {
             if matches!(declaration.shape, CompositeShape::Union(_)) {
-                budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                scratch.poll()?;
             }
             let mut targets = Vec::new();
-            for edge in Self::edges(declaration, budget, reserve)? {
+            for edge in Self::edges(declaration, scratch)? {
                 let included = match subgraph {
                     RecursionEdges::Unnamed => !edge.named,
                     RecursionEdges::NonEscaping => !edge.escapes,
                 };
                 if included {
-                    try_push(&mut targets, edge.target, reserve)?;
+                    scratch.push(&mut targets, edge.target)?;
                 }
             }
-            graph.try_insert(&declaration.key, targets, reserve)?;
+            graph.try_insert(&declaration.key, targets, scratch)?;
         }
         let name = |key: &NodeKey| {
             self.composites
@@ -5324,19 +3664,19 @@ impl TypeEnvironment {
                 self.composites.get(*root).map(|d| &d.shape),
                 Some(CompositeShape::Union(_))
             ) {
-                budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                scratch.poll()?;
             }
             if finished.contains_key(root) {
                 continue;
             }
-            try_push(&mut path, (*root, 0), reserve)?;
-            active.try_insert(*root, 0, reserve)?;
+            scratch.push(&mut path, (*root, 0))?;
+            active.try_insert(*root, 0, scratch)?;
             while let Some((node, next)) = path.last_mut() {
                 if matches!(
                     self.composites.get(*node).map(|d| &d.shape),
                     Some(CompositeShape::Union(_))
                 ) {
-                    budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                    scratch.poll()?;
                 }
                 let node = *node;
                 let Some(target) = graph
@@ -5344,7 +3684,7 @@ impl TypeEnvironment {
                     .and_then(|targets| targets.get(*next))
                     .copied()
                 else {
-                    finished.try_insert(node, (), reserve)?;
+                    finished.try_insert(node, (), scratch)?;
                     active.remove(&node);
                     path.pop();
                     continue;
@@ -5355,26 +3695,25 @@ impl TypeEnvironment {
                         self.composites.get(target).map(|d| &d.shape),
                         Some(CompositeShape::Union(_))
                     ) {
-                        budget
-                            .charge(path.len() - start + 1)
-                            .map_err(EnvironmentFailure::Limit)?;
+                        scratch.poll()?;
                     }
                     let mut cycle = Vec::new();
                     for (key, _) in path.iter().skip(start) {
-                        try_push(&mut cycle, try_clone_str(name(key), reserve)?, reserve)?;
+                        scratch.push(&mut cycle, scratch.text(name(key))?)?;
                     }
-                    try_push(&mut cycle, try_clone_str(name(target), reserve)?, reserve)?;
+                    scratch.push(&mut cycle, scratch.text(name(target))?)?;
                     return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        declaration: try_clone_str(name(target), reserve)?,
+                        declaration: scratch.text(name(target))?,
                         cause: DeclarationCause::Recursion {
                             edges: subgraph,
                             cycle,
                         },
-                    }));
+                    })
+                    .into());
                 }
                 if !finished.contains_key(&target) {
-                    active.try_insert(target, path.len(), reserve)?;
-                    try_push(&mut path, (target, 0), reserve)?;
+                    active.try_insert(target, path.len(), scratch)?;
+                    scratch.push(&mut path, (target, 0))?;
                 }
             }
         }
@@ -5385,11 +3724,7 @@ impl TypeEnvironment {
     /// separate composite-generalization graph is acyclic. The explicit DFS
     /// stack keeps admission safe for arbitrarily deep authored chains; each
     /// followed edge consumes the same bounded work budget as object ancestry.
-    fn check_composite_supertypes<R: ReservationPolicy>(
-        &self,
-        budget: &mut WorkBudget,
-        reserve: &R,
-    ) -> Admission<()> {
+    fn check_composite_supertypes(&self, scratch: &Scratch<'_>) -> Admission<()> {
         let name = |key: &NodeKey| {
             self.composites
                 .get(key)
@@ -5400,19 +3735,19 @@ impl TypeEnvironment {
             for supertype in &declaration.supertypes {
                 let Some(target) = self.composites.get(supertype) else {
                     return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        declaration: try_clone_str(&declaration.name, reserve)?,
-                        cause: DeclarationCause::UnknownDeclaration(try_clone_node(
-                            supertype, reserve,
-                        )?),
-                    }));
+                        declaration: scratch.text(&declaration.name)?,
+                        cause: DeclarationCause::UnknownDeclaration(scratch.node(supertype)?),
+                    })
+                    .into());
                 };
                 // FR-115: a union takes no part in composite generalization,
                 // neither as a subtype nor as a supertype.
                 if is_union || matches!(target.shape, CompositeShape::Union(_)) {
                     return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        declaration: try_clone_str(&declaration.name, reserve)?,
+                        declaration: scratch.text(&declaration.name)?,
                         cause: DeclarationCause::Type(IllTypedCause::TypeMismatch),
-                    }));
+                    })
+                    .into());
                 }
             }
         }
@@ -5423,8 +3758,8 @@ impl TypeEnvironment {
             if finished.contains_key(&root) {
                 continue;
             }
-            try_push(&mut path, (root, 0), reserve)?;
-            on_path.try_insert(root, (), reserve)?;
+            scratch.push(&mut path, (root, 0))?;
+            on_path.try_insert(root, (), scratch)?;
             while let Some((node, next)) = path.last_mut() {
                 let node = *node;
                 let Some(target) = self
@@ -5432,13 +3767,13 @@ impl TypeEnvironment {
                     .get(node)
                     .and_then(|declaration| declaration.supertypes.get(*next))
                 else {
-                    finished.try_insert(node, (), reserve)?;
+                    finished.try_insert(node, (), scratch)?;
                     on_path.remove(&node);
                     path.pop();
                     continue;
                 };
                 *next += 1;
-                budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                scratch.poll()?;
                 if on_path.contains_key(&target) {
                     let start = path
                         .iter()
@@ -5446,17 +3781,18 @@ impl TypeEnvironment {
                         .unwrap_or_default();
                     let mut cycle = Vec::new();
                     for (key, _) in path.iter().skip(start) {
-                        try_push(&mut cycle, try_clone_str(name(key), reserve)?, reserve)?;
+                        scratch.push(&mut cycle, scratch.text(name(key))?)?;
                     }
-                    try_push(&mut cycle, try_clone_str(name(target), reserve)?, reserve)?;
+                    scratch.push(&mut cycle, scratch.text(name(target))?)?;
                     return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        declaration: try_clone_str(name(target), reserve)?,
+                        declaration: scratch.text(name(target))?,
                         cause: DeclarationCause::CompositeGeneralizationCycle { cycle },
-                    }));
+                    })
+                    .into());
                 }
                 if !finished.contains_key(&target) {
-                    on_path.try_insert(target, (), reserve)?;
-                    try_push(&mut path, (target, 0), reserve)?;
+                    on_path.try_insert(target, (), scratch)?;
+                    scratch.push(&mut path, (target, 0))?;
                 }
             }
         }
@@ -5466,10 +3802,9 @@ impl TypeEnvironment {
     /// Build the proper-ancestor closure for each admitted composite in
     /// post-order. The retained vectors are sorted so conformance is a bounded
     /// binary search and duplicate paths to one ancestor count only once.
-    fn compute_composite_ancestors<R: ReservationPolicy>(
+    fn compute_composite_ancestors(
         &self,
-        budget: &mut WorkBudget,
-        reserve: &R,
+        scratch: &Scratch<'_>,
     ) -> Admission<OrderedIndex<NodeKey, Vec<NodeKey>>> {
         let mut ancestry = OrderedIndex::default();
         let mut path: Vec<(&NodeKey, usize)> = Vec::new();
@@ -5477,14 +3812,14 @@ impl TypeEnvironment {
             if ancestry.contains_key(root) {
                 continue;
             }
-            try_push(&mut path, (root, 0), reserve)?;
+            scratch.push(&mut path, (root, 0))?;
             while let Some((node, next)) = path.last_mut() {
                 let node = *node;
                 let declaration = self.composites.get(node).expect("validated composite key");
                 if let Some(target) = declaration.supertypes.get(*next) {
                     *next += 1;
                     if !ancestry.contains_key(target) {
-                        try_push(&mut path, (target, 0), reserve)?;
+                        scratch.push(&mut path, (target, 0))?;
                     }
                     continue;
                 }
@@ -5492,27 +3827,19 @@ impl TypeEnvironment {
                 let mut ancestors = Vec::new();
                 for supertype in &declaration.supertypes {
                     let further = ancestry.get(supertype).map_or(&[][..], Vec::as_slice);
-                    budget
-                        .charge(further.len().saturating_add(1))
-                        .map_err(EnvironmentFailure::Limit)?;
-                    try_push(&mut ancestors, try_clone_node(supertype, reserve)?, reserve)?;
-                    reserve_elements(&mut ancestors, further.len(), reserve)?;
+                    scratch.poll()?;
+                    scratch.push(&mut ancestors, scratch.node(supertype)?)?;
+                    scratch.reserve(&mut ancestors, further.len())?;
                     for ancestor in further {
-                        ancestors.push(try_clone_node(ancestor, reserve)?);
+                        ancestors.push(scratch.node(ancestor)?);
                     }
                 }
                 if !ancestors.is_empty() {
-                    let gathered = ancestors.len();
-                    let doublings = usize::try_from(gathered.max(1).ilog2())
-                        .unwrap_or(usize::MAX)
-                        .saturating_add(1);
-                    budget
-                        .charge(gathered.saturating_mul(doublings))
-                        .map_err(EnvironmentFailure::Limit)?;
+                    scratch.poll()?;
                     ancestors.sort_unstable();
                     ancestors.dedup();
                 }
-                ancestry.try_insert(try_clone_node(node, reserve)?, ancestors, reserve)?;
+                ancestry.try_insert(scratch.node(node)?, ancestors, scratch)?;
             }
         }
         Ok(ancestry)
@@ -5556,11 +3883,7 @@ impl TypeEnvironment {
     /// Each type is marked while it is on the walk's path, so a back edge is
     /// found without scanning the path, and `budget` is charged each edge
     /// the walk follows.
-    fn check_supertypes<R: ReservationPolicy>(
-        &self,
-        budget: &mut WorkBudget,
-        reserve: &R,
-    ) -> Admission<()> {
+    fn check_supertypes(&self, scratch: &Scratch<'_>) -> Admission<()> {
         let name = |key: &EffectiveId| {
             self.object_types
                 .get(key)
@@ -5570,11 +3893,10 @@ impl TypeEnvironment {
             for supertype in &declaration.supertypes {
                 if !self.object_types.contains_key(supertype) {
                     return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        declaration: try_clone_str(&declaration.name, reserve)?,
-                        cause: DeclarationCause::UnknownObjectType(try_clone_effective(
-                            supertype, reserve,
-                        )?),
-                    }));
+                        declaration: scratch.text(&declaration.name)?,
+                        cause: DeclarationCause::UnknownObjectType(scratch.effective(supertype)?),
+                    })
+                    .into());
                 }
             }
         }
@@ -5585,8 +3907,8 @@ impl TypeEnvironment {
             if finished.contains_key(&root) {
                 continue;
             }
-            try_push(&mut path, (root, 0), reserve)?;
-            on_path.try_insert(root, (), reserve)?;
+            scratch.push(&mut path, (root, 0))?;
+            on_path.try_insert(root, (), scratch)?;
             while let Some((node, next)) = path.last_mut() {
                 let node = *node;
                 let Some(target) = self
@@ -5594,13 +3916,13 @@ impl TypeEnvironment {
                     .get(node)
                     .and_then(|declaration| declaration.supertypes.get(*next))
                 else {
-                    finished.try_insert(node, (), reserve)?;
+                    finished.try_insert(node, (), scratch)?;
                     on_path.remove(&node);
                     path.pop();
                     continue;
                 };
                 *next += 1;
-                budget.charge(1).map_err(EnvironmentFailure::Limit)?;
+                scratch.poll()?;
                 if on_path.contains_key(&target) {
                     // Found once, on the refusal path only.
                     let start = path
@@ -5609,17 +3931,18 @@ impl TypeEnvironment {
                         .unwrap_or_default();
                     let mut cycle = Vec::new();
                     for (key, _) in path.iter().skip(start) {
-                        try_push(&mut cycle, try_clone_str(name(key), reserve)?, reserve)?;
+                        scratch.push(&mut cycle, scratch.text(name(key))?)?;
                     }
-                    try_push(&mut cycle, try_clone_str(name(target), reserve)?, reserve)?;
+                    scratch.push(&mut cycle, scratch.text(name(target))?)?;
                     return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        declaration: try_clone_str(name(target), reserve)?,
+                        declaration: scratch.text(name(target))?,
                         cause: DeclarationCause::GeneralizationCycle { cycle },
-                    }));
+                    })
+                    .into());
                 }
                 if !finished.contains_key(&target) {
-                    on_path.try_insert(target, (), reserve)?;
-                    try_push(&mut path, (target, 0), reserve)?;
+                    on_path.try_insert(target, (), scratch)?;
+                    scratch.push(&mut path, (target, 0))?;
                 }
             }
         }
@@ -5645,29 +3968,21 @@ impl TypeEnvironment {
         "FR-110-AC-3",
         "FR-110-AC-6"
     )]
-    fn compute_ancestors<R: ReservationPolicy>(
-        &self,
-        budget: &mut WorkBudget,
-        reserve: &R,
-    ) -> Admission<Ancestry> {
+    fn compute_ancestors(&self, scratch: &Scratch<'_>) -> Admission<Ancestry> {
         // Positions are `u32`: a package with more object types than that
-        // could never be flattened within any budget either. Flattening
-        // charges at least one unit a type, so the count is the least the
-        // budget would have to reach.
+        // has no representation here.
         if u32::try_from(self.object_types.len()).is_err() {
-            let types = u128::try_from(self.object_types.len()).unwrap_or(u128::MAX);
-            return Err(EnvironmentFailure::Limit(EnvironmentLimit::new(
-                EnvironmentLimitKind::WorkUnits,
-                budget.limit,
-                types.max(u128::from(budget.limit) + 1),
-            )));
+            return Err(Stop::Physical(filament_exact::PhysicalStop::Capacity {
+                requested: filament_exact::Needed::Unrepresentable,
+            })
+            .into());
         }
         let mut positions = OrderedIndex::default();
         for (key, position) in self.object_types.keys().zip(0_u32..) {
-            positions.try_insert(try_clone_effective(key, reserve)?, position, reserve)?;
+            positions.try_insert(scratch.effective(key)?, position, scratch)?;
         }
         let mut ancestors: Vec<Option<Vec<u32>>> = Vec::new();
-        reserve_elements(&mut ancestors, self.object_types.len(), reserve)?;
+        scratch.reserve(&mut ancestors, self.object_types.len())?;
         ancestors.resize_with(self.object_types.len(), || None);
         let finished = |ancestors: &[Option<Vec<u32>>], position: u32| {
             ancestors
@@ -5684,14 +3999,13 @@ impl TypeEnvironment {
             if finished(&ancestors, position) {
                 continue;
             }
-            try_push(
+            scratch.push(
                 &mut path,
                 Frame {
                     position,
                     next: 0,
                     parents: Vec::new(),
                 },
-                reserve,
             )?;
             while let Some(frame) = path.last_mut() {
                 let target = self
@@ -5703,22 +4017,21 @@ impl TypeEnvironment {
                     let Some(position) = positions.get(target).copied() else {
                         continue;
                     };
-                    try_push(&mut frame.parents, position, reserve)?;
+                    scratch.push(&mut frame.parents, position)?;
                     if !finished(&ancestors, position) {
-                        try_push(
+                        scratch.push(
                             &mut path,
                             Frame {
                                 position,
                                 next: 0,
                                 parents: Vec::new(),
                             },
-                            reserve,
                         )?;
                     }
                     continue;
                 }
                 if let Some(frame) = path.pop() {
-                    let own = Self::own_ancestors(&frame.parents, &ancestors, budget, reserve)?;
+                    let own = Self::own_ancestors(&frame.parents, &ancestors, scratch)?;
                     if let Some(slot) = ancestors.get_mut(frame.position as usize) {
                         *slot = Some(own);
                     }
@@ -5726,7 +4039,7 @@ impl TypeEnvironment {
             }
         }
         let mut complete = Vec::new();
-        reserve_elements(&mut complete, ancestors.len(), reserve)?;
+        scratch.reserve(&mut complete, ancestors.len())?;
         complete.extend(ancestors.into_iter().map(Option::unwrap_or_default));
         Ok(Ancestry {
             positions,
@@ -5741,11 +4054,10 @@ impl TypeEnvironment {
     /// is charged too (`k` units a doubling of the `k` gathered).
     /// `parents` retains declared order and duplicate direct edges.
     #[implements("FR-108-AC-1", "FR-108-AC-4", "FR-110-AC-3", "FR-110-AC-6")]
-    fn own_ancestors<R: ReservationPolicy>(
+    fn own_ancestors(
         parents: &[u32],
         ancestors: &[Option<Vec<u32>>],
-        budget: &mut WorkBudget,
-        reserve: &R,
+        scratch: &Scratch<'_>,
     ) -> Admission<Vec<u32>> {
         let mut own: Vec<u32> = Vec::new();
         for position in parents.iter().copied() {
@@ -5753,11 +4065,9 @@ impl TypeEnvironment {
                 .get(position as usize)
                 .and_then(Option::as_deref)
                 .unwrap_or_default();
-            budget
-                .charge(further.len().saturating_add(1))
-                .map_err(EnvironmentFailure::Limit)?;
-            try_push(&mut own, position, reserve)?;
-            try_extend_clone(&mut own, further, reserve)?;
+            scratch.poll()?;
+            scratch.push(&mut own, position)?;
+            try_extend_clone(&mut own, further, scratch)?;
         }
         match parents.len() {
             // No supertype, or one: its set is already ascending, and only
@@ -5772,13 +4082,7 @@ impl TypeEnvironment {
                 }
             }
             _ => {
-                let gathered = own.len();
-                let doublings = usize::try_from(gathered.max(1).ilog2())
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(1);
-                budget
-                    .charge(gathered.saturating_mul(doublings))
-                    .map_err(EnvironmentFailure::Limit)?;
+                scratch.poll()?;
                 own.sort_unstable();
                 own.dedup();
             }
@@ -5827,11 +4131,7 @@ impl TypeEnvironment {
     /// Refuse the first object-type field, in key then declaration order,
     /// whose `redefines` names no field of a proper ancestor of its owner
     /// (QSpec FR-151: the target must be inherited by the owning type).
-    fn check_redefinitions<R: ReservationPolicy>(
-        &self,
-        table: &FieldTable<'_>,
-        reserve: &R,
-    ) -> Admission<()> {
+    fn check_redefinitions(&self, table: &FieldTable<'_>, scratch: &Scratch<'_>) -> Admission<()> {
         for declaration in self.object_types.values() {
             for target in declaration
                 .attributes
@@ -5842,11 +4142,12 @@ impl TypeEnvironment {
                     && table.position(target).is_some();
                 if !inherited {
                     return Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        declaration: try_clone_str(&declaration.name, reserve)?,
+                        declaration: scratch.text(&declaration.name)?,
                         cause: DeclarationCause::RedefinitionTarget(try_clone_field_ref(
-                            target, reserve,
+                            target, scratch,
                         )?),
-                    }));
+                    })
+                    .into());
                 }
             }
         }
@@ -5858,12 +4159,12 @@ impl TypeEnvironment {
     /// must be required where that field's is, and every value its type
     /// admits that field's type must admit ([`Self::narrows`]). Otherwise
     /// the read would yield a value its checked type does not describe.
-    fn widened<R: ReservationPolicy>(
+    fn widened(
         &self,
         index: usize,
         slots: &[AttributeSlot],
         table: &FieldTable<'_>,
-        reserve: &R,
+        scratch: &Scratch<'_>,
     ) -> Admission<Option<FieldRef>> {
         let Some(attribute) = slots.get(index) else {
             return Ok(None);
@@ -5878,7 +4179,7 @@ impl TypeEnvironment {
             })
         });
         match found {
-            Some(member) => table.reference(*member, reserve),
+            Some(member) => table.reference(*member, scratch),
             None => Ok(None),
         }
     }
@@ -5893,7 +4194,7 @@ impl TypeEnvironment {
             (narrower, wider) if narrower == wider => true,
             (ValueType::Int(_), ValueType::Integer) => true,
             (ValueType::Int(inner), ValueType::Int(outer)) => {
-                outer.contains(inner.lower()) && outer.contains(inner.upper())
+                outer.lower() <= inner.lower() && inner.upper() <= outer.upper()
             }
             (ValueType::Reference(sub), ValueType::Reference(sup)) => self.conforms_ref(sub, sup),
             _ => false,
@@ -5919,51 +4220,40 @@ impl TypeEnvironment {
     /// no type re-walks its ancestors and an inherited attribute is shared,
     /// not copied. `budget` is charged every attribute and lineage field a
     /// type's flattening reads.
-    fn compute_effective<R: ReservationPolicy>(
+    fn compute_effective(
         &self,
         table: &FieldTable<'_>,
-        budget: &mut WorkBudget,
-        reserve: &R,
+        scratch: &Scratch<'_>,
         check_widening: bool,
     ) -> Admission<EffectiveStorage> {
         let mut effective: OrderedIndex<EffectiveId, Vec<usize>> = OrderedIndex::default();
         let mut slots = Vec::new();
-        let mut scratch = Scratch::new(table.len(), table.name_count(), reserve, check_widening)?;
+        let mut marks =
+            FlattenMarks::new(table.len(), table.name_count(), scratch, check_widening)?;
         for (root, declaration) in &self.object_types {
             if effective.contains_key(root) {
                 continue;
             }
             let mut path: Vec<(&ObjectTypeDeclaration, usize)> = Vec::new();
-            try_push(&mut path, (declaration, 0), reserve)?;
+            scratch.push(&mut path, (declaration, 0))?;
             while let Some((node, next)) = path.last_mut() {
                 let node = *node;
                 if let Some(supertype) = node.supertypes.get(*next) {
                     *next += 1;
                     if !effective.contains_key(supertype) {
                         if let Some(general) = self.object_types.get(supertype) {
-                            try_push(&mut path, (general, 0), reserve)?;
+                            scratch.push(&mut path, (general, 0))?;
                         }
                     }
                     continue;
                 }
                 path.pop();
-                let attributes = match self.flatten(
-                    node,
-                    &effective,
-                    table,
-                    &mut scratch,
-                    budget,
-                    &mut slots,
-                    reserve,
-                ) {
-                    Ok(attributes) => attributes,
-                    Err(stopped) => return Err(stopped.at(&node.name, reserve)?),
-                };
-                effective.try_insert(
-                    try_clone_effective(&node.key, reserve)?,
-                    attributes,
-                    reserve,
-                )?;
+                let attributes =
+                    match self.flatten(node, &effective, table, &mut marks, &mut slots, scratch) {
+                        Ok(attributes) => attributes,
+                        Err(stopped) => return Err(stopped.at(&node.name, scratch)),
+                    };
+                effective.try_insert(scratch.effective(&node.key)?, attributes, scratch)?;
             }
         }
         Ok(EffectiveStorage {
@@ -5981,55 +4271,47 @@ impl TypeEnvironment {
     /// owner is a proper descendant of every other member's owner, with the
     /// members' lineages merged into it; a group with no such member is
     /// QSpec FR-151's conflict.
-    fn flatten<R: ReservationPolicy>(
+    fn flatten(
         &self,
         declaration: &ObjectTypeDeclaration,
         effective: &OrderedIndex<EffectiveId, Vec<usize>>,
         table: &FieldTable<'_>,
-        scratch: &mut Scratch,
-        budget: &mut WorkBudget,
+        marks: &mut FlattenMarks,
         slots: &mut Vec<AttributeSlot>,
-        reserve: &R,
+        scratch: &Scratch<'_>,
     ) -> Result<Vec<usize>, Stopped> {
-        scratch.next_type();
+        marks.next_type();
         let mut candidates: Vec<usize> = Vec::new();
         let mut fresh: Vec<bool> = Vec::new();
         for (field_index, field) in declaration.attributes.iter().enumerate() {
-            let attribute = own_attribute(
-                &declaration.key,
-                field_index,
-                field,
-                table,
-                budget,
-                slots,
-                reserve,
-            )?;
+            let attribute =
+                own_attribute(&declaration.key, field_index, field, table, slots, scratch)?;
             if let Some(slot) = slots.get(attribute) {
-                scratch.claim_identity(slot.identity, candidates.len());
+                marks.claim_identity(slot.identity, candidates.len());
             }
-            try_push(&mut candidates, attribute, reserve)?;
-            try_push(&mut fresh, true, reserve)?;
+            scratch.push(&mut candidates, attribute)?;
+            scratch.push(&mut fresh, true)?;
         }
         for supertype in &declaration.supertypes {
             let inherited = effective.get(supertype).map_or(&[][..], Vec::as_slice);
-            budget.charge(inherited.len())?;
+            scratch.poll()?;
             for &attribute in inherited {
                 // A diamond passes one field down two paths: keep it once,
                 // with both paths' lineages when they differ.
                 let Some(inherited_slot) = slots.get(attribute) else {
                     continue;
                 };
-                match scratch.identity(inherited_slot.identity) {
+                match marks.identity(inherited_slot.identity) {
                     None => {
-                        scratch.claim_identity(inherited_slot.identity, candidates.len());
-                        try_push(&mut candidates, attribute, reserve)?;
-                        try_push(&mut fresh, false, reserve)?;
+                        marks.claim_identity(inherited_slot.identity, candidates.len());
+                        scratch.push(&mut candidates, attribute)?;
+                        scratch.push(&mut fresh, false)?;
                     }
                     Some(kept) => {
                         let Some(&existing) = candidates.get(kept) else {
                             continue;
                         };
-                        budget.charge(inherited_slot.members.len())?;
+                        scratch.poll()?;
                         if existing == attribute
                             || slots
                                 .get(existing)
@@ -6037,8 +4319,7 @@ impl TypeEnvironment {
                         {
                             continue;
                         }
-                        let merged =
-                            merge(existing, [existing, attribute], slots, budget, reserve)?;
+                        let merged = merge(existing, [existing, attribute], slots, scratch)?;
                         if let (Some(slot), Some(flag)) =
                             (candidates.get_mut(kept), fresh.get_mut(kept))
                         {
@@ -6050,16 +4331,16 @@ impl TypeEnvironment {
             }
         }
 
-        let mut groups = UnionFind::new(candidates.len(), reserve)?;
+        let mut groups = UnionFind::new(candidates.len(), scratch)?;
         for (index, &attribute) in candidates.iter().enumerate() {
             let Some(slot) = slots.get(attribute) else {
                 continue;
             };
-            budget.charge(slot.members.len())?;
+            scratch.poll()?;
             for &member in &slot.members {
-                match scratch.holder(member) {
+                match marks.holder(member) {
                     Some(holder) => groups.union(holder, index, member),
-                    None => scratch.hold(member, index),
+                    None => marks.hold(member, index),
                 }
             }
         }
@@ -6068,21 +4349,21 @@ impl TypeEnvironment {
         let mut roots = Vec::new();
         for index in 0..candidates.len() {
             let root = groups.find(index);
-            try_push(&mut roots, root, reserve)?;
+            scratch.push(&mut roots, root)?;
             if groups.size(root) > 1 {
                 if let Some(members) = members_of.get_mut(&root) {
-                    try_push(members, index, reserve)?;
+                    scratch.push(members, index)?;
                 } else {
                     let mut members = Vec::new();
-                    try_push(&mut members, index, reserve)?;
-                    members_of.try_insert(root, members, reserve)?;
+                    scratch.push(&mut members, index)?;
+                    members_of.try_insert(root, members, scratch)?;
                 }
             }
         }
         // Each group's surviving position, and its (possibly merged) attribute.
         let mut survivors: OrderedIndex<usize, (usize, usize)> = OrderedIndex::default();
         for (root, members) in &members_of {
-            budget.charge(members.len())?;
+            scratch.poll()?;
             let owner = |index: usize| {
                 candidates
                     .get(index)
@@ -6110,12 +4391,12 @@ impl TypeEnvironment {
                 // `shared` is always set; the winner's own field is named
                 // otherwise, never an invented one.
                 let mut shared = match groups.shared(*root) {
-                    Some(position) => table.reference(position, reserve)?,
+                    Some(position) => table.reference(position, scratch)?,
                     None => None,
                 };
                 if shared.is_none() {
                     if let Some(slot) = slots.get(winner) {
-                        shared = table.reference(slot.identity, reserve)?;
+                        shared = table.reference(slot.identity, scratch)?;
                     }
                 }
                 let Some(shared) = shared else {
@@ -6129,13 +4410,12 @@ impl TypeEnvironment {
                     .iter()
                     .filter_map(|&member| candidates.get(member).copied()),
                 slots,
-                budget,
-                reserve,
+                scratch,
             )?;
             if let Some(flag) = fresh.get_mut(best) {
                 *flag |= merged != winner;
             }
-            survivors.try_insert(*root, (best, merged), reserve)?;
+            survivors.try_insert(*root, (best, merged), scratch)?;
         }
 
         let mut attributes = Vec::new();
@@ -6145,26 +4425,26 @@ impl TypeEnvironment {
             let is_fresh = fresh.get(index).copied().unwrap_or(true);
             match survivors.get(&root) {
                 Some((best, merged)) if *best == index => {
-                    try_push(&mut attributes, *merged, reserve)?;
-                    try_push(&mut checked, is_fresh, reserve)?;
+                    scratch.push(&mut attributes, *merged)?;
+                    scratch.push(&mut checked, is_fresh)?;
                 }
                 Some(_) => {}
                 None => {
-                    try_push(&mut attributes, attribute, reserve)?;
-                    try_push(&mut checked, is_fresh, reserve)?;
+                    scratch.push(&mut attributes, attribute)?;
+                    scratch.push(&mut checked, is_fresh)?;
                 }
             }
         }
         // An attribute a supertype already admitted unchanged was checked
         // there; only this type's own and merged attributes can widen.
         for (&attribute, &fresh) in attributes.iter().zip(&checked) {
-            if fresh && scratch.check_widening {
-                if let Some(widened) = self.widened(attribute, slots, table, reserve)? {
+            if fresh && marks.check_widening {
+                if let Some(widened) = self.widened(attribute, slots, table, scratch)? {
                     return Err(DeclarationCause::RedefinitionWidens(widened).into());
                 }
             }
         }
-        budget.charge(attributes.len())?;
+        scratch.poll()?;
         for &attribute in &attributes {
             let taken = table
                 .name_of(
@@ -6172,15 +4452,13 @@ impl TypeEnvironment {
                         .get(attribute)
                         .map_or(usize::MAX, |slot| slot.identity),
                 )
-                .is_some_and(|name| !scratch.claim_name(name));
+                .is_some_and(|name| !marks.claim_name(name));
             if taken {
                 let name = slots
                     .get(attribute)
                     .and_then(|slot| table.field(slot.identity))
                     .map_or("", FieldDeclaration::name);
-                return Err(
-                    DeclarationCause::DuplicateMember(try_clone_str(name, reserve)?).into(),
-                );
+                return Err(DeclarationCause::DuplicateMember(scratch.text(name)?).into());
             }
         }
         Ok(attributes)
@@ -6192,12 +4470,18 @@ impl TypeEnvironment {
         &self,
         declaration: NodeKey,
         fields: Vec<(&str, FieldValue)>,
-    ) -> Result<Value, ConstructionRefusal> {
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
+    ) -> Result<Value, ConstructionError> {
         let Some(CompositeShape::Record(declared)) = self.shape(declaration.clone()) else {
-            return refuse(Component::Value, ConstructionCause::UnknownDeclaration);
+            return refused(Component::Value, ConstructionCause::UnknownDeclaration);
         };
-        let slots = fill_slots(self, declared, fields)?;
-        Ok(composite(declaration, slots))
+        let slots = fill_slots(self, declared, fields, bounds, storage)?;
+        Ok(composite(
+            declaration,
+            slots,
+            &Scratch::new(bounds, storage),
+        )?)
     }
 
     /// Construct a tuple of exactly its declared arity.
@@ -6205,22 +4489,24 @@ impl TypeEnvironment {
         &self,
         declaration: NodeKey,
         positions: Vec<Value>,
-    ) -> Result<Value, ConstructionRefusal> {
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
+    ) -> Result<Value, ConstructionError> {
+        let scratch = Scratch::new(bounds, storage);
         let declared = self.tuple_positions(declaration.clone(), positions.len())?;
         for (position, (value_type, value)) in declared.iter().zip(&positions).enumerate() {
-            match self.admits_checked(value_type, value) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return refuse(
-                        Component::Position(position),
-                        ConstructionCause::TypeMismatch,
-                    )
-                }
-                Err(failure) => return refuse(Component::Position(position), failure.into()),
+            if !self.admits_checked(value_type, value, &scratch)? {
+                return refused(
+                    Component::Position(position),
+                    ConstructionCause::TypeMismatch,
+                );
             }
         }
-        let slots = positions.into_iter().map(FieldValue::Present).collect();
-        Ok(composite(declaration, slots))
+        let mut slots = scratch.vector(positions.len())?;
+        for value in positions {
+            scratch.push(&mut slots, FieldValue::Present(value))?;
+        }
+        Ok(composite(declaration, slots.into_boxed_slice(), &scratch)?)
     }
 
     /// Construct a sealed union value for a registry-resolved member, admitting
@@ -6231,24 +4517,26 @@ impl TypeEnvironment {
         declaration: NodeKey,
         variant: VariantId,
         payload: Vec<Value>,
-    ) -> Result<Value, ConstructionRefusal> {
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
+    ) -> Result<Value, ConstructionError> {
+        let scratch = Scratch::new(bounds, storage);
         let member = self.union_positions(declaration, variant, payload.len())?;
         for (position, (value_type, value)) in member.positions.iter().zip(&payload).enumerate() {
-            match self.admits_checked(value_type, value) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return refuse(
-                        Component::Position(position),
-                        ConstructionCause::TypeMismatch,
-                    )
-                }
-                Err(failure) => return refuse(Component::Position(position), failure.into()),
+            if !self.admits_checked(value_type, value, &scratch)? {
+                return refused(
+                    Component::Position(position),
+                    ConstructionCause::TypeMismatch,
+                );
             }
         }
         let Some(binding) = member.member() else {
-            return refuse(Component::Value, ConstructionCause::TypeMismatch);
+            return refused(Component::Value, ConstructionCause::TypeMismatch);
         };
-        Ok(UnionValue::from_admitted(binding.clone(), payload))
+        match retain_union(self, binding, &member.positions, payload, &scratch) {
+            Outcome::Completed(value) => Ok(value),
+            Outcome::Stopped(stop) => Err(stop.into()),
+        }
     }
 
     /// Evaluate payload positions in order, propagating the first stopped outcome,
@@ -6258,23 +4546,25 @@ impl TypeEnvironment {
         declaration: NodeKey,
         variant: VariantId,
         payload: Vec<Deferred<'_>>,
-        meter: &mut Meter,
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
     ) -> Result<Outcome<Value>, ConstructionRefusal> {
+        let scratch = Scratch::new(bounds, storage);
         let member = self.union_positions(declaration, variant, payload.len())?;
         let Some(binding) = member.member() else {
             return refuse(Component::Value, ConstructionCause::TypeMismatch);
         };
-        let mut values = Vec::with_capacity(member.positions.len());
-        for (value_type, expression) in member.positions.iter().zip(payload) {
-            match admitted(self, value_type, expression(meter)) {
-                Ok(value) => values.push(value),
-                Err(stop) => return Ok(outcome_from_stop(Err(stop))),
+        into_outcome((|| -> Result<Value, ConstructionError> {
+            let mut values = scratch.vector(member.positions.len())?;
+            for (value_type, expression) in member.positions.iter().zip(payload) {
+                let value = admitted(self, value_type, expression(bounds), &scratch)?;
+                scratch.push(&mut values, value)?;
             }
-        }
-        Ok(retain_composite(
-            UnionValue::from_admitted(binding.clone(), values),
-            meter,
-        ))
+            match retain_union(self, binding, &member.positions, values, &scratch) {
+                Outcome::Completed(value) => Ok(value),
+                Outcome::Stopped(stop) => Err(stop.into()),
+            }
+        })())
     }
 
     fn union_positions(
@@ -6301,74 +4591,74 @@ impl TypeEnvironment {
     /// Evaluate a record value expression. Every construction refusal is
     /// decided before any field expression runs. Field expressions then run in
     /// declaration order, whatever the source order; the first one that does
-    /// not complete becomes the outcome and no later one runs. A completed
-    /// record charges `composite.result-retain`.
+    /// not complete becomes the outcome and no later one runs.
     pub fn evaluate_record(
         &self,
         declaration: NodeKey,
         fields: Vec<(&str, FieldExpression<'_>)>,
-        meter: &mut Meter,
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
     ) -> Result<Outcome<Value>, ConstructionRefusal> {
+        let scratch = Scratch::new(bounds, storage);
         let Some(CompositeShape::Record(declared)) = self.shape(declaration.clone()) else {
             return refuse(Component::Value, ConstructionCause::UnknownDeclaration);
         };
-        let mut supplied = match_names(declared, fields)?;
-        let mut plan = Vec::with_capacity(declared.len());
-        for field in declared {
-            let expression = supplied.remove(&field.name());
-            let component = || Component::Field(field.name().to_owned());
-            match (&expression, field.presence()) {
-                (None, Presence::Required) => {
-                    return refuse(component(), ConstructionCause::MissingField)
-                }
-                (Some(FieldExpression::Null), Presence::Required) => {
-                    return refuse(component(), ConstructionCause::NullForRequiredField)
-                }
-                (None | Some(FieldExpression::Null | FieldExpression::Evaluate(_)), _) => {}
-            }
-            plan.push((field, expression));
-        }
-        let mut slots = Vec::with_capacity(plan.len());
-        for (field, expression) in plan {
-            let slot = match expression {
-                None => FieldValue::Absent,
-                Some(FieldExpression::Null) => FieldValue::Null,
-                Some(FieldExpression::Evaluate(expression)) => {
-                    match admitted(self, field.value_type(), expression(meter)) {
-                        Ok(value) => FieldValue::Present(value),
-                        Err(stop) => return Ok(outcome_from_stop(Err(stop))),
+        let mut supplied = match match_names(declared, fields, &scratch) {
+            Ok(supplied) => supplied,
+            Err(SlotRefusal::Invalid(refusal)) => return Err(refusal),
+            Err(SlotRefusal::Stopped(stop)) => return Ok(Outcome::Stopped(stop)),
+        };
+        into_outcome((|| -> Result<Value, ConstructionError> {
+            let mut plan = scratch.vector(declared.len())?;
+            for field in declared {
+                let expression = supplied.remove(&field.name());
+                let component = || Component::Field(field.name().to_owned());
+                match (&expression, field.presence()) {
+                    (None, Presence::Required) => {
+                        return refused(component(), ConstructionCause::MissingField)
                     }
+                    (Some(FieldExpression::Null), Presence::Required) => {
+                        return refused(component(), ConstructionCause::NullForRequiredField)
+                    }
+                    (None | Some(FieldExpression::Null | FieldExpression::Evaluate(_)), _) => {}
                 }
-            };
-            slots.push(slot);
-        }
-        Ok(retain_composite(
-            composite(declaration, slots.into_boxed_slice()),
-            meter,
-        ))
+                scratch.push(&mut plan, (field, expression))?;
+            }
+            let mut slots = scratch.vector(plan.len())?;
+            for (field, expression) in plan {
+                let slot =
+                    match expression {
+                        None => FieldValue::Absent,
+                        Some(FieldExpression::Null) => FieldValue::Null,
+                        Some(FieldExpression::Evaluate(expression)) => FieldValue::Present(
+                            admitted(self, field.value_type(), expression(bounds), &scratch)?,
+                        ),
+                    };
+                scratch.push(&mut slots, slot)?;
+            }
+            Ok(composite(declaration, slots.into_boxed_slice(), &scratch)?)
+        })())
     }
 
     /// Evaluate a tuple call `T(e, ...)`: the arity is checked first, then the
-    /// arguments run in position order under the first-stopped rule, then a
-    /// completed tuple charges `composite.result-retain`.
+    /// arguments run in position order under the first-stopped rule.
     pub fn evaluate_tuple(
         &self,
         declaration: NodeKey,
         positions: Vec<Deferred<'_>>,
-        meter: &mut Meter,
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
     ) -> Result<Outcome<Value>, ConstructionRefusal> {
+        let scratch = Scratch::new(bounds, storage);
         let declared = self.tuple_positions(declaration.clone(), positions.len())?;
-        let mut slots = Vec::with_capacity(declared.len());
-        for (value_type, expression) in declared.iter().zip(positions) {
-            match admitted(self, value_type, expression(meter)) {
-                Ok(value) => slots.push(FieldValue::Present(value)),
-                Err(stop) => return Ok(outcome_from_stop(Err(stop))),
+        into_outcome((|| -> Result<Value, ConstructionError> {
+            let mut slots = scratch.vector(declared.len())?;
+            for (value_type, expression) in declared.iter().zip(positions) {
+                let value = admitted(self, value_type, expression(bounds), &scratch)?;
+                scratch.push(&mut slots, FieldValue::Present(value))?;
             }
-        }
-        Ok(retain_composite(
-            composite(declaration, slots.into_boxed_slice()),
-            meter,
-        ))
+            Ok(composite(declaration, slots.into_boxed_slice(), &scratch)?)
+        })())
     }
 
     fn tuple_positions(
@@ -6468,94 +4758,90 @@ impl Ancestry {
 /// every field it redefines, transitively. [`TypeEnvironment::check_redefinitions`]
 /// has admitted every link, and each one moves to a proper ancestor of an
 /// acyclic graph; `budget` is charged each link all the same.
-fn own_attribute<R: ReservationPolicy>(
+fn own_attribute(
     owner: &EffectiveId,
     field_index: usize,
     field: &FieldDeclaration,
     table: &FieldTable<'_>,
-    budget: &mut WorkBudget,
     slots: &mut Vec<AttributeSlot>,
-    reserve: &R,
+    scratch: &Scratch<'_>,
 ) -> Result<usize, Stopped> {
     let identity = match table.position_parts(owner, field.name()) {
         Some(identity) => identity,
         None => {
             return Err(DeclarationCause::RedefinitionTarget(FieldRef {
-                owner: try_clone_effective(owner, reserve)?,
-                name: try_clone_str(field.name(), reserve)?,
+                owner: scratch.effective(owner)?,
+                name: scratch.text(field.name())?,
             })
             .into())
         }
     };
     let mut members = Vec::new();
-    try_push(&mut members, identity, reserve)?;
+    scratch.push(&mut members, identity)?;
     let mut next = field.redefines();
     while let Some(target) = next {
-        budget.charge(1)?;
+        scratch.poll()?;
         let position = match table.position(target) {
             Some(position) => position,
             None => {
                 return Err(DeclarationCause::RedefinitionTarget(try_clone_field_ref(
-                    target, reserve,
+                    target, scratch,
                 )?)
                 .into())
             }
         };
-        try_push(&mut members, position, reserve)?;
+        scratch.push(&mut members, position)?;
         next = table.field(position).and_then(FieldDeclaration::redefines);
     }
     members.sort_unstable();
     members.dedup();
     let index = slots.len();
-    try_push(
+    scratch.push(
         slots,
         AttributeSlot {
-            owner: try_clone_effective(owner, reserve)?,
+            owner: scratch.effective(owner)?,
             field_index,
             members,
             identity,
         },
-        reserve,
     )?;
     Ok(index)
 }
 
 /// `winner` standing for every field any of `group` stands for. `winner`
 /// itself, shared, when it already does.
-fn merge<R: ReservationPolicy>(
+fn merge(
     winner: usize,
     group: impl IntoIterator<Item = usize>,
     slots: &mut Vec<AttributeSlot>,
-    budget: &mut WorkBudget,
-    reserve: &R,
+    scratch: &Scratch<'_>,
 ) -> Result<usize, Stopped> {
     let mut members: Vec<usize> = Vec::new();
     for index in group {
         if let Some(attribute) = slots.get(index) {
-            budget.charge(attribute.members.len())?;
-            try_extend_clone(&mut members, &attribute.members, reserve)?;
+            scratch.poll()?;
+            try_extend_clone(&mut members, &attribute.members, scratch)?;
         }
     }
     let Some(winner_slot) = slots.get(winner) else {
         return Ok(winner);
     };
-    budget.charge(winner_slot.members.len())?;
-    try_extend_clone(&mut members, &winner_slot.members, reserve)?;
+    scratch.poll()?;
+    try_extend_clone(&mut members, &winner_slot.members, scratch)?;
     members.sort_unstable();
     members.dedup();
     if members == winner_slot.members {
         return Ok(winner);
     }
     let index = slots.len();
-    try_push(
+    scratch.push(
         slots,
         AttributeSlot {
-            owner: try_clone_effective(&winner_slot.owner, reserve)?,
+            owner: scratch.effective(&winner_slot.owner)?,
             field_index: winner_slot.field_index,
             members,
             identity: winner_slot.identity,
         },
-        reserve,
     )?;
     Ok(index)
 }
@@ -6571,18 +4857,14 @@ struct FieldTable<'e> {
 }
 
 impl<'e> FieldTable<'e> {
-    fn new<R: ReservationPolicy>(
+    fn new(
         object_types: &'e OrderedIndex<EffectiveId, ObjectTypeDeclaration>,
-        reserve: &R,
+        scratch: &Scratch<'_>,
     ) -> Admission<Self> {
         let mut fields = Vec::new();
         for declaration in object_types.values() {
             for (field_index, field) in declaration.attributes.iter().enumerate() {
-                try_push(
-                    &mut fields,
-                    (&declaration.key, field, 0, field_index),
-                    reserve,
-                )?;
+                scratch.push(&mut fields, (&declaration.key, field, 0, field_index))?;
             }
         }
         fields.sort_unstable_by(
@@ -6591,7 +4873,7 @@ impl<'e> FieldTable<'e> {
             },
         );
         let mut names: Vec<&str> = Vec::new();
-        reserve_elements(&mut names, fields.len(), reserve)?;
+        scratch.reserve(&mut names, fields.len())?;
         names.extend(fields.iter().map(|(_, field, _, _)| field.name()));
         names.sort_unstable();
         names.dedup();
@@ -6634,17 +4916,13 @@ impl<'e> FieldTable<'e> {
         self.fields.get(position).map(|(_, _, name, _)| *name)
     }
 
-    fn reference<R: ReservationPolicy>(
-        &self,
-        position: usize,
-        reserve: &R,
-    ) -> Admission<Option<FieldRef>> {
+    fn reference(&self, position: usize, scratch: &Scratch<'_>) -> Admission<Option<FieldRef>> {
         self.fields
             .get(position)
             .map(|(owner, field, _, _)| {
                 Ok(FieldRef {
-                    owner: try_clone_effective(owner, reserve)?,
-                    name: try_clone_str(field.name(), reserve)?,
+                    owner: scratch.effective(owner)?,
+                    name: scratch.text(field.name())?,
                 })
             })
             .transpose()
@@ -6654,7 +4932,7 @@ impl<'e> FieldTable<'e> {
 /// Per-type marks for [`TypeEnvironment::flatten`], reused across types:
 /// a mark counts only when it carries the current type's epoch, so moving
 /// to the next type clears every mark at once.
-struct Scratch {
+struct FlattenMarks {
     epoch: u64,
     check_widening: bool,
     /// By field position: the candidate holding that field as its identity.
@@ -6665,21 +4943,21 @@ struct Scratch {
     names: Vec<u64>,
 }
 
-impl Scratch {
-    fn new<R: ReservationPolicy>(
+impl FlattenMarks {
+    fn new(
         fields: usize,
         names: usize,
-        reserve: &R,
+        scratch: &Scratch<'_>,
         check_widening: bool,
     ) -> Admission<Self> {
         let mut identities = Vec::new();
-        reserve_elements(&mut identities, fields, reserve)?;
+        scratch.reserve(&mut identities, fields)?;
         identities.resize(fields, (0, 0));
         let mut holders = Vec::new();
-        reserve_elements(&mut holders, fields, reserve)?;
+        scratch.reserve(&mut holders, fields)?;
         holders.resize(fields, (0, 0));
         let mut marks = Vec::new();
-        reserve_elements(&mut marks, names, reserve)?;
+        scratch.reserve(&mut marks, names)?;
         marks.resize(names, 0);
         Ok(Self {
             epoch: 0,
@@ -6744,15 +5022,15 @@ struct UnionFind {
 }
 
 impl UnionFind {
-    fn new<R: ReservationPolicy>(len: usize, reserve: &R) -> Admission<Self> {
+    fn new(len: usize, scratch: &Scratch<'_>) -> Admission<Self> {
         let mut parent = Vec::new();
-        reserve_elements(&mut parent, len, reserve)?;
+        scratch.reserve(&mut parent, len)?;
         parent.extend(0..len);
         let mut size = Vec::new();
-        reserve_elements(&mut size, len, reserve)?;
+        scratch.reserve(&mut size, len)?;
         size.resize(len, 1);
         let mut shared = Vec::new();
-        reserve_elements(&mut shared, len, reserve)?;
+        scratch.reserve(&mut shared, len)?;
         shared.resize(len, None);
         Ok(Self {
             parent,
@@ -6808,13 +5086,13 @@ impl UnionFind {
     }
 }
 
-fn duplicate_name<'a, R: ReservationPolicy>(
+fn duplicate_name<'a>(
     fields: &'a [FieldDeclaration],
-    reserve: &R,
+    scratch: &Scratch<'_>,
 ) -> Admission<Option<&'a str>> {
     let mut seen: OrderedIndex<&str, ()> = OrderedIndex::default();
     for field in fields {
-        if seen.try_insert(field.name(), (), reserve)?.is_some() {
+        if seen.try_insert(field.name(), (), scratch)?.is_some() {
             return Ok(Some(field.name()));
         }
     }
@@ -6822,19 +5100,89 @@ fn duplicate_name<'a, R: ReservationPolicy>(
 }
 
 /// The completed value of a deferred expression, which a checked program
-/// guarantees is a member of `value_type`. Its only callers are
-/// `evaluate_record`/`evaluate_tuple` below.
+/// guarantees is a member of `value_type`. Its callers are the `evaluate_*`
+/// constructors above.
 fn admitted(
     types: &TypeEnvironment,
     value_type: &ValueType,
     outcome: Outcome<Value>,
+    scratch: &Scratch<'_>,
 ) -> Result<Value, Stop> {
-    let value = outcome_into_stop(outcome)?;
-    if types.admits_or_abort(value_type, &value) {
+    let value = match outcome {
+        Outcome::Completed(value) => value,
+        Outcome::Stopped(stop) => return Err(stop),
+    };
+    if types.admits_checked(value_type, &value, scratch)? {
         Ok(value)
     } else {
         Err(invariant(CheckedInvariantCause::DeferredResultNotAdmitted))
     }
+}
+
+/// Refuse construction of `component` with `cause`, as a construction error.
+fn refused<T>(component: Component, cause: ConstructionCause) -> Result<T, ConstructionError> {
+    refuse(component, cause).map_err(ConstructionError::from)
+}
+
+/// A construction result as the evaluator's outcome: a stop is the outcome,
+/// a refusal is the error.
+fn into_outcome(
+    result: Result<Value, ConstructionError>,
+) -> Result<Outcome<Value>, ConstructionRefusal> {
+    match result {
+        Ok(value) => Ok(Outcome::Completed(value)),
+        Err(ConstructionError::Refused(refusal)) => Err(refusal),
+        Err(ConstructionError::Stopped(stop)) => Ok(Outcome::Stopped(stop)),
+    }
+}
+
+/// Retain a union whose payload this layer already admitted.
+fn retain_union(
+    types: &TypeEnvironment,
+    binding: &UnionMember,
+    positions: &[ValueType],
+    values: Vec<Value>,
+    scratch: &Scratch<'_>,
+) -> Outcome<Value> {
+    let mut payload: Vec<Deferred<'static>> = match scratch.vector(values.len()) {
+        Ok(payload) => payload,
+        Err(stop) => return Outcome::Stopped(stop),
+    };
+    for value in values {
+        let expression: Deferred<'static> =
+            match scratch.boxed(move |_: &filament_exact::Bounds| Outcome::Completed(value)) {
+                Ok(expression) => expression,
+                Err(stop) => return Outcome::Stopped(stop),
+            };
+        if let Err(stop) = scratch.push(&mut payload, expression) {
+            return Outcome::Stopped(stop);
+        }
+    }
+    // The registry keys a recursive position by its handle; the payload
+    // carries the final-key declaration, so the kernel admits against the
+    // resolved runtime types.
+    let mut resolved = match scratch.vector(positions.len()) {
+        Ok(resolved) => resolved,
+        Err(stop) => return Outcome::Stopped(stop),
+    };
+    for position in positions {
+        let runtime = match types.runtime_type(position, scratch.bounds(), scratch.storage()) {
+            Ok(Some(runtime)) => Ok(runtime),
+            Ok(None) => position.checked_copy(scratch.bounds(), scratch.storage()),
+            Err(stop) => Err(stop),
+        };
+        match runtime.and_then(|runtime| scratch.push(&mut resolved, runtime)) {
+            Ok(()) => {}
+            Err(stop) => return Outcome::Stopped(stop),
+        }
+    }
+    filament_exact::evaluate_union(
+        &resolved,
+        binding.clone(),
+        payload,
+        scratch.bounds(),
+        scratch.storage(),
+    )
 }
 
 /// The grammar's equality operators.
@@ -6862,7 +5210,7 @@ impl EqualityOperator {
 }
 
 /// The static type of one equality operand.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct EqualityOperand {
     source: ValueType,
     target: Option<ValueType>,
@@ -6911,8 +5259,29 @@ pub enum EqualitySchedule {
     Plan,
 }
 
-/// A type-checked equality expression.
+/// Why checking an equality produced no [`CheckedEquality`].
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EqualityCheckError {
+    /// The operands are not comparable.
+    IllTyped(IllTyped),
+    /// Checking stopped: cancellation, a value limit or a storage stop.
+    Stopped(Stop),
+}
+
+impl From<IllTyped> for EqualityCheckError {
+    fn from(refusal: IllTyped) -> Self {
+        Self::IllTyped(refusal)
+    }
+}
+
+impl From<Stop> for EqualityCheckError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
+/// A type-checked equality expression.
+#[derive(Debug, Eq, PartialEq)]
 pub struct CheckedEquality {
     operator: EqualityOperator,
     left: EqualityOperand,
@@ -6948,13 +5317,17 @@ impl TypeEnvironment {
         left: EqualityOperand,
         right: EqualityOperand,
         enum_members: &EnumMemberIndex,
-    ) -> Result<CheckedEquality, IllTyped> {
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<CheckedEquality, EqualityCheckError> {
         self.check_equality_in(
             &UnitScope::new(&self.units),
             operator,
             left,
             right,
             &|shape: &EnumShape| enum_members.filtered(shape.variants().cloned()),
+            bounds,
+            storage,
         )
     }
 
@@ -6970,8 +5343,13 @@ impl TypeEnvironment {
         left: EqualityOperand,
         right: EqualityOperand,
         enum_members: &dyn Fn(&EnumShape) -> EnumMemberIndex,
-    ) -> Result<CheckedEquality, IllTyped> {
-        let ill_typed = |cause| Err(IllTyped { cause });
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<CheckedEquality, EqualityCheckError> {
+        let scratch = Scratch::new(bounds, storage);
+        let ill_typed = |cause| -> Result<CheckedEquality, EqualityCheckError> {
+            Err(IllTyped { cause }.into())
+        };
         for operand in [&left, &right] {
             for value_type in core::iter::once(&operand.source).chain(operand.target.iter()) {
                 let refusal = match self.walk_type_refusal(
@@ -6987,21 +5365,27 @@ impl TypeEnvironment {
                 }
             }
         }
-        let resolve = |operand: EqualityOperand| -> Option<EqualityOperand> {
-            Some(EqualityOperand {
-                source: self.runtime_type(&operand.source)?,
-                target: match operand.target {
-                    Some(target) => Some(self.runtime_type(&target)?),
-                    None => None,
-                },
-            })
+        let resolve = |operand: EqualityOperand| -> Result<Option<EqualityOperand>, Stop> {
+            let Some(source) = self.runtime_type(&operand.source, bounds, storage)? else {
+                return Ok(None);
+            };
+            let target = match operand.target {
+                Some(target) => {
+                    let Some(target) = self.runtime_type(&target, bounds, storage)? else {
+                        return Ok(None);
+                    };
+                    Some(target)
+                }
+                None => None,
+            };
+            Ok(Some(EqualityOperand { source, target }))
         };
-        let (Some(left), Some(right)) = (resolve(left), resolve(right)) else {
+        let (Some(left), Some(right)) = (resolve(left)?, resolve(right)?) else {
             return ill_typed(IllTypedCause::TypeMismatch);
         };
         for operand in [&left, &right] {
             if let Some(target) = &operand.target {
-                if !admits_equality_conversion(&operand.source, target, units) {
+                if !admits_equality_conversion(&operand.source, target, units, bounds, storage)? {
                     return ill_typed(IllTypedCause::TypeMismatch);
                 }
             }
@@ -7019,7 +5403,7 @@ impl TypeEnvironment {
                 let Some(unit) = units.get(id.clone()) else {
                     return ill_typed(IllTypedCause::TypeMismatch);
                 };
-                resolved.insert_held(id, unit.clone());
+                resolved.insert_held(id, unit.copy(&scratch)?, &scratch)?;
             }
         }
         let (left_type, right_type) = (left.comparison_type(), right.comparison_type());
@@ -7122,111 +5506,81 @@ impl CheckedEquality {
     /// ordered/case data through the `enum_members` index captured at
     /// checking before calling [`crate::enumeration::compare_enum`],
     /// which needs none of the other schedules' declaration or unit data.
-    #[implements("FR-137-AC-1", "FR-137-AC-6")]
+    /// Cancellation, a storage bound or an allocator denial is the kernel
+    /// stop, unchanged.
+    #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
     pub fn evaluate(
         &self,
         types: &TypeEnvironment,
         left: &Value,
         right: &Value,
-        meter: &mut Meter,
+        bounds: &filament_exact::Bounds,
+        storage: &filament_exact::StorageBudget,
     ) -> Outcome<bool> {
-        outcome_from_stop(crate::native_funding::semantic_permitting(|funding| {
-            self.run_native(types, left, right, meter, funding)
-        }))
+        match self.run(types, left, right, &Scratch::new(bounds, storage)) {
+            Ok(equal) => Outcome::Completed(equal),
+            Err(stop) => Outcome::Stopped(stop),
+        }
     }
 
-    /// Evaluate the selected schedule through the original native owners,
-    /// retaining the supplied semantic Meter and caller admission prefix.
-    /// # Errors
-    /// Caller denial/cancellation and native capacity/allocation errors are
-    /// distinct from the original semantic Outcome and invariant refusals.
     #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-    pub fn evaluate_with_funding<E>(
+    fn run(
         &self,
         types: &TypeEnvironment,
         left: &Value,
         right: &Value,
-        meter: &mut Meter,
-        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<Outcome<bool>, filament_exact::ValueFundingError<E>> {
-        FundedStop::split(self.run_native(types, left, right, meter, &NativeFunding::new(before)))
-            .map(outcome_from_stop)
-            .map_err(FundingFailure::into_value)
-    }
-
-    #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-    fn run_native<E>(
-        &self,
-        types: &TypeEnvironment,
-        left: &Value,
-        right: &Value,
-        meter: &mut Meter,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<bool, FundedStop<E>> {
-        funding.work(1)?;
+        scratch: &Scratch<'_>,
+    ) -> Result<bool, Stop> {
+        let (bounds, storage) = (scratch.bounds(), scratch.storage());
+        scratch.poll()?;
         let units = UnitScope::new(&self.units);
-        let left = operand_value_native(types, &self.left, left, &units, meter, funding)?;
-        let right = operand_value_native(types, &self.right, right, &units, meter, funding)?;
-        funding.work(1)?;
+        let left = operand_value_in(types, &self.left, left, &units, scratch)?;
+        let right = operand_value_in(types, &self.right, right, &units, scratch)?;
+        scratch.poll()?;
         let operator = self.operator.comparison();
-        let scheduled = match (self.schedule, left.as_ref(), right.as_ref()) {
+        let scheduled = match (self.schedule, left.as_value(), right.as_value()) {
             (EqualitySchedule::Float, Value::Float(left), Value::Float(right)) => {
-                let numeric = filament_exact::compare_ieee_with_funding(
+                let numeric = filament_exact::compare_ieee(
                     filament_exact::IeeeComparison::NumericEqual,
                     *left,
                     *right,
-                    meter,
-                    &mut |request| funding.request(request),
+                    bounds,
+                    storage,
                 )
-                .map_err(NativeFunding::native_failure)?
                 .map_err(|error| {
                     invariant(CheckedInvariantCause::ScheduledComparisonRefused {
                         cause: error.cause,
                     })
                 })?;
-                return Ok(
-                    outcome_into_stop(numeric)? == (self.operator == EqualityOperator::Equal)
-                );
+                return Ok(outcome_result(numeric)? == (self.operator == EqualityOperator::Equal));
             }
             (EqualitySchedule::Text, Value::Text(left), Value::Text(right)) => {
-                filament_exact::compare_text_with_funding(
-                    operator,
-                    left,
-                    right,
-                    meter,
-                    &mut |request| funding.request(request),
-                )
-                .map_err(NativeFunding::native_failure)?
+                filament_exact::compare_text(operator, left, right, bounds, storage)
             }
             (EqualitySchedule::Enum, Value::Enum(left), Value::Enum(right)) => {
                 let (Some(left), Some(right)) = (
-                    self.enum_members.resolve_native(left.variant(), funding)?,
-                    self.enum_members.resolve_native(right.variant(), funding)?,
+                    self.enum_members.resolve_in(left.variant(), scratch)?,
+                    self.enum_members.resolve_in(right.variant(), scratch)?,
                 ) else {
-                    return Err(
-                        invariant(CheckedInvariantCause::EqualityEnumVariantUnresolved).into(),
-                    );
+                    return Err(invariant(
+                        CheckedInvariantCause::EqualityEnumVariantUnresolved,
+                    ));
                 };
-                crate::enumeration::compare_enum_native(operator, left, right, meter, funding)?
+                crate::enumeration::compare_enum(operator, left, right, bounds, storage)
             }
             (EqualitySchedule::Quantity, Value::Quantity(left), Value::Quantity(right)) => {
-                let (Some(left), Some(right)) = (
-                    units.resolve_native(left, funding)?,
-                    units.resolve_native(right, funding)?,
-                ) else {
-                    return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved).into());
+                let (Some(left), Some(right)) = (units.resolve(left), units.resolve(right)) else {
+                    return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved));
                 };
-                crate::quantity::compare_quantity_native(operator, left, right, meter, funding)?
+                crate::quantity::compare_quantity(operator, left, right, bounds, storage)
             }
             (EqualitySchedule::Plan, _, _) => {
-                let outcome = filament_exact::planned_equality_with_plan_with_funding(
-                    &left,
-                    &right,
-                    meter,
-                    &mut |request| funding.request(request),
-                )
-                .map_err(NativeFunding::native_failure)?;
-                let equal = outcome_into_stop(outcome)?.equal();
+                let equal = outcome_result(filament_exact::planned_equality(
+                    left.as_value(),
+                    right.as_value(),
+                    bounds,
+                    storage,
+                ))?;
                 return Ok(self.operator.apply_to_equality(equal));
             }
             (
@@ -7236,17 +5590,27 @@ impl CheckedEquality {
                 | EqualitySchedule::Quantity,
                 _,
                 _,
-            ) => return Err(invariant(CheckedInvariantCause::EqualityScheduleMismatch).into()),
+            ) => return Err(invariant(CheckedInvariantCause::EqualityScheduleMismatch)),
         };
         let outcome = scheduled.map_err(|error| {
             invariant(CheckedInvariantCause::ScheduledComparisonRefused { cause: error.cause })
         })?;
-        outcome_into_stop(outcome).map_err(FundedStop::Semantic)
+        outcome_result(outcome)
+    }
+}
+
+/// A kernel outcome as a result, a stop being the error.
+fn outcome_result<T>(outcome: Outcome<T>) -> Result<T, Stop> {
+    match outcome {
+        Outcome::Completed(value) => Ok(value),
+        Outcome::Stopped(stop) => Err(stop),
     }
 }
 
 fn invariant(cause: CheckedInvariantCause) -> Stop {
-    Stop::Refused(Refusal::CheckedInvariant { cause })
+    Stop::Semantic(filament_exact::SemanticStop::Refused(
+        Refusal::CheckedInvariant { cause },
+    ))
 }
 
 /// The unit a top-level quantity type names, bounded or not.
@@ -7312,21 +5676,34 @@ fn bounded_read(value_type: &ValueType) -> Option<ValueType> {
 /// Whether (`source`, `target`) is a row of the closed QSpec FR-149
 /// equality-conversion table, decided from declared bounds alone and, for a
 /// quantity pair, from the units `units` resolves; an unresolved unit admits
-/// no conversion.
+/// no conversion. Cancellation, a value limit or a storage stop is the
+/// kernel stop.
 pub fn admits_equality_conversion(
     source: &ValueType,
     target: &ValueType,
     units: &UnitScope<'_>,
-) -> bool {
+    bounds: &Bounds,
+    storage: &StorageBudget,
+) -> Result<bool, Stop> {
+    equality_conversion(source, target, units, &Scratch::new(bounds, storage))
+}
+
+fn equality_conversion(
+    source: &ValueType,
+    target: &ValueType,
+    units: &UnitScope<'_>,
+    scratch: &Scratch<'_>,
+) -> Result<bool, Stop> {
+    scratch.poll()?;
     // Equal intervals already satisfy inclusion. Keep the other target
     // families behind the general identity and conversion checks.
     match (source, target) {
-        (ValueType::Integer, ValueType::Integer) => true,
-        (ValueType::Integer, ValueType::Int(_)) => false,
+        (ValueType::Integer, ValueType::Integer) => Ok(true),
+        (ValueType::Integer, ValueType::Int(_)) => Ok(false),
         (ValueType::Int(from), ValueType::Integer) | (ValueType::Int(from), ValueType::Int(_)) => {
-            integer_source_admits(from.lower(), from.upper(), target)
+            integer_source_admits(from.lower(), from.upper(), target, scratch)
         }
-        _ => general_equality_conversion(source, target, units),
+        _ => general_equality_conversion(source, target, units, scratch),
     }
 }
 
@@ -7334,19 +5711,24 @@ fn general_equality_conversion(
     source: &ValueType,
     target: &ValueType,
     units: &UnitScope<'_>,
-) -> bool {
-    match (source, target) {
+    scratch: &Scratch<'_>,
+) -> Result<bool, Stop> {
+    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    Ok(match (source, target) {
         (source, target) if source == target => true,
         // QSpec FR-154: a bounded quantity is read as `Quantity<u>`; its
         // bounds are a run-time invariant, not a conversion precondition.
-        (ValueType::BoundedQuantity(from), target) => {
-            admits_equality_conversion(&ValueType::Quantity(from.unit().clone()), target, units)
-        }
+        (ValueType::BoundedQuantity(from), target) => equality_conversion(
+            &ValueType::Quantity(scratch.unit_id(from.unit())?),
+            target,
+            units,
+            scratch,
+        )?,
         // No row converts into a bounded type or a map, or out of a map,
         // except identity above.
         (ValueType::Map(_), _) | (_, ValueType::Map(_) | ValueType::BoundedQuantity(_)) => false,
         (ValueType::Int(interval), target) => {
-            integer_source_admits(interval.lower(), interval.upper(), target)
+            integer_source_admits(interval.lower(), interval.upper(), target, scratch)?
         }
         (ValueType::Rational(from), ValueType::Rational(to)) => {
             to.numerator().lower() <= from.numerator().lower()
@@ -7357,9 +5739,12 @@ fn general_equality_conversion(
         (
             ValueType::Rational(from),
             target @ (ValueType::Integer | ValueType::Int(_) | ValueType::Decimal(_)),
-        ) if from.denominator().upper() == &Integer::one() => {
-            integer_source_admits(from.numerator().lower(), from.numerator().upper(), target)
-        }
+        ) if from.denominator().upper() == &Integer::one() => integer_source_admits(
+            from.numerator().lower(),
+            from.numerator().upper(),
+            target,
+            scratch,
+        )?,
         (ValueType::Decimal(from), ValueType::Rational(to)) => {
             let zero = Integer::zero();
             to.numerator().lower() <= from.lower().min(&zero)
@@ -7369,7 +5754,9 @@ fn general_equality_conversion(
                     &Integer::one(),
                     u64::from(from.max_scale()),
                     to.denominator().upper(),
-                )
+                    bounds,
+                    storage,
+                )?
                 .is_le()
         }
         (ValueType::Decimal(from), ValueType::Decimal(to)) => {
@@ -7385,19 +5772,27 @@ fn general_equality_conversion(
         (ValueType::Decimal(from), target @ (ValueType::Integer | ValueType::Int(_)))
             if from.max_scale() == 0 =>
         {
-            integer_source_admits(from.lower(), from.upper(), target)
+            integer_source_admits(from.lower(), from.upper(), target, scratch)?
         }
-        (ValueType::Quantity(from), ValueType::Quantity(to)) => units
-            .get(from.clone())
-            .zip(units.get(to.clone()))
-            .is_some_and(|(from, to)| from.converts_to(to)),
+        (ValueType::Quantity(from), ValueType::Quantity(to)) => {
+            match units.get(from.clone()).zip(units.get(to.clone())) {
+                Some((from, to)) => from.converts_to(to, bounds, storage)?,
+                None => false,
+            }
+        }
         _ => false,
-    }
+    })
 }
 
 /// The rows for a source `Int[lo, hi]`.
-fn integer_source_admits(lower: &Integer, upper: &Integer, target: &ValueType) -> bool {
-    match target {
+fn integer_source_admits(
+    lower: &Integer,
+    upper: &Integer,
+    target: &ValueType,
+    scratch: &Scratch<'_>,
+) -> Result<bool, Stop> {
+    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    Ok(match target {
         ValueType::Integer => true,
         ValueType::Int(to) => to.lower() <= lower && upper <= to.upper(),
         ValueType::Rational(to) => {
@@ -7409,8 +5804,8 @@ fn integer_source_admits(lower: &Integer, upper: &Integer, target: &ValueType) -
         }
         ValueType::Decimal(to) => {
             let shift = u64::from(to.min_scale());
-            compare_shifted(lower, shift, to.lower()).is_ge()
-                && compare_shifted(upper, shift, to.upper()).is_le()
+            compare_shifted(lower, shift, to.lower(), bounds, storage)?.is_ge()
+                && compare_shifted(upper, shift, to.upper(), bounds, storage)?.is_le()
         }
         ValueType::Boolean
         | ValueType::Float(_)
@@ -7431,494 +5826,42 @@ fn integer_source_admits(lower: &Integer, upper: &Integer, target: &ValueType) -
         | ValueType::Reference(_)
         | ValueType::ClockReference
         | ValueType::Population(_) => false,
+    })
+}
+
+/// A comparison value: the supplied value itself, or the converted one.
+pub enum OperandValue<'a> {
+    /// The supplied value, unchanged.
+    Borrowed(&'a Value),
+    /// The converted value.
+    Owned(Value),
+}
+
+impl OperandValue<'_> {
+    /// The value to compare.
+    pub fn as_value(&self) -> &Value {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value,
+        }
     }
 }
 
-#[cfg(test)]
-mod native_type_tests {
-    use super::*;
-    use filament_exact::{Timestamp, Uuid};
-    use ix_trace_rs::trace;
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a read is short-lived and either form is built once"
+)]
+/// A type read: the declared type itself, or its unbounded reading.
+enum TypeRead<'a> {
+    Borrowed(&'a ValueType),
+    Owned(ValueType),
+}
 
-    /// Native kinds are valid declared leaves and admit only their own values.
-    #[trace("TC-910", "FR-111-AC-1", "FR-370-AC-1")]
-    #[test]
-    fn native_type_admission_preserves_distinct_kinds() {
-        let types = TypeEnvironment::new([], []).expect("empty environment");
-        let uuid = Value::Uuid(
-            Uuid::from_canonical_text("00112233-4455-6677-8899-aabbccddeeff")
-                .expect("canonical UUID"),
-        );
-        let timestamp =
-            Value::Timestamp(Timestamp::from_canonical_text("1").expect("canonical timestamp"));
-
-        let bounded_integer = ValueType::Int(filament_exact::IntegerInterval::spanning(
-            Integer::zero(),
-            Integer::one(),
-        ));
-        for value_type in [ValueType::Uuid, ValueType::Timestamp] {
-            assert_eq!(types.try_check_type(&value_type), Ok(()));
-            assert!(!types.contains_ieee(&value_type));
-            assert!(!admits_equality_conversion(
-                &bounded_integer,
-                &value_type,
-                &UnitScope::new(types.units()),
-            ));
-        }
-        assert!(types
-            .admits(&ValueType::Uuid, &uuid)
-            .expect("admission reserves storage"));
-        assert!(types
-            .admits(&ValueType::Timestamp, &timestamp)
-            .expect("admission reserves storage"));
-        assert!(!types
-            .admits(&ValueType::Uuid, &timestamp)
-            .expect("admission reserves storage"));
-        assert!(!types
-            .admits(&ValueType::Timestamp, &uuid)
-            .expect("admission reserves storage"));
-        assert!(!types
-            .admits(&ValueType::Uuid, &Value::Integer(Integer::one()))
-            .expect("admission reserves storage"));
-        assert!(!types
-            .admits(&ValueType::Timestamp, &Value::Integer(Integer::one()))
-            .expect("admission reserves storage"));
-    }
-
-    /// Native String has exact scalar-sequence equality and never inherits Text normalization.
-    #[trace("FR-112-AC-1")]
-    #[test]
-    fn native_string_admission_and_equality_preserve_scalar_identity() {
-        let types = TypeEnvironment::new([], []).expect("empty environment");
-        let composed = Value::String("é".into());
-        let decomposed = Value::String("e\u{301}".into());
-        let equal_copy = Value::String("e\u{301}".into());
-
-        assert_eq!(types.try_check_type(&ValueType::String), Ok(()));
-        assert!(!types.contains_ieee(&ValueType::String));
-        assert!(types
-            .admits(&ValueType::String, &decomposed)
-            .expect("admission reserves storage"));
-        assert!(!types
-            .admits(&ValueType::String, &composed_as_text())
-            .expect("admission reserves storage"));
-        assert!(!types
-            .admits(&ValueType::Text(text_type()), &decomposed)
-            .expect("admission reserves storage"));
-        assert!(types
-            .admits(&ValueType::String, &equal_copy)
-            .expect("admission reserves storage"));
-
-        let enum_members = EnumMemberIndex::default();
-        let equality = types
-            .check_equality(
-                EqualityOperator::Equal,
-                EqualityOperand::typed(ValueType::String),
-                EqualityOperand::typed(ValueType::String),
-                &enum_members,
-            )
-            .expect("native String has kernel equality");
-        assert_eq!(equality.schedule(), EqualitySchedule::Plan);
-
-        let mut meter = Meter::new(filament_exact::ScalarLimits {
-            integer_bits: u64::MAX,
-            decimal_digits: u64::MAX,
-            scale_expansion: u64::MAX,
-            text_input_bytes: u64::MAX,
-            text_scalars: u64::MAX,
-            normalized_scalars: u64::MAX,
-            unit_edges: u64::MAX,
-            value_occurrences: u64::MAX,
-            work_units: u64::MAX,
-            result_units: u64::MAX,
-            projection_bytes: 0,
-        });
-        assert!(matches!(
-            equality.evaluate(
-                &TypeEnvironment::default(),
-                &composed,
-                &decomposed,
-                &mut meter
-            ),
-            Outcome::Completed(false)
-        ));
-        assert!(matches!(
-            equality.evaluate(
-                &TypeEnvironment::default(),
-                &decomposed,
-                &equal_copy,
-                &mut meter
-            ),
-            Outcome::Completed(true)
-        ));
-    }
-
-    /// String and Text are distinct types with no common equality type.
-    #[trace("FR-149-AC-22")]
-    #[test]
-    fn string_text_equality_refuses_with_type_mismatch() {
-        let types = TypeEnvironment::new([], []).expect("empty environment");
-        let enum_members = EnumMemberIndex::default();
-        let pairs = [
-            (ValueType::String, ValueType::Text(text_type())),
-            (ValueType::Text(text_type()), ValueType::String),
-        ];
-
-        for (left, right) in pairs {
-            for operator in [EqualityOperator::Equal, EqualityOperator::NotEqual] {
-                let refusal = types
-                    .check_equality(
-                        operator,
-                        EqualityOperand::typed(left.clone()),
-                        EqualityOperand::typed(right.clone()),
-                        &enum_members,
-                    )
-                    .expect_err("String and Text have no common equality type");
-                assert_eq!(refusal.cause, IllTypedCause::TypeMismatch);
-            }
-        }
-    }
-
-    /// A String member is admitted recursively and can be constructed in its declared record.
-    #[trace("FR-112-AC-2")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies a checked composite identity without minting one in production"
-    )]
-    #[test]
-    fn native_string_member_is_admitted_and_constructible_in_a_record() {
-        let record = crate::test_identity::node(23);
-        let types = TypeEnvironment::new(
-            [CompositeDeclaration::new(
-                record.clone(),
-                "StringRecord",
-                CompositeShape::Record(vec![FieldDeclaration::new(
-                    "label",
-                    ValueType::String,
-                    Presence::Required,
-                )]),
-            )],
-            [],
-        )
-        .expect("record with a native String member is admitted");
-
-        let value = types
-            .record(
-                record.clone(),
-                vec![("label", FieldValue::Present(Value::String("hello".into())))],
-            )
-            .expect("native String field value is admitted");
-
-        let Value::Composite(composite) = &value else {
-            panic!("record construction returns a composite value");
-        };
-        assert!(matches!(
-            composite.slots(),
-            [FieldValue::Present(Value::String(text))] if text.as_str() == "hello"
-        ));
-        assert!(types
-            .admits(&ValueType::Composite(record.clone()), &value)
-            .expect("admission reserves storage"));
-    }
-
-    /// A union value is never admitted at a record or tuple composite type,
-    /// even when it carries that record's or tuple's key.
-    #[trace("TC-913", "FR-113-AC-8")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies checked composite identities without minting them in production"
-    )]
-    #[test]
-    fn union_value_is_refused_at_record_and_tuple_slots() {
-        let record = crate::test_identity::node(31);
-        let tuple = crate::test_identity::node(32);
-        let holder = crate::test_identity::node(34);
-        let pair = crate::test_identity::node(35);
-        let types = TypeEnvironment::new(
-            [
-                CompositeDeclaration::new(
-                    record.clone(),
-                    "Plain",
-                    CompositeShape::Record(vec![FieldDeclaration::new(
-                        "label",
-                        ValueType::String,
-                        Presence::Required,
-                    )]),
-                ),
-                CompositeDeclaration::new(
-                    tuple.clone(),
-                    "Pair",
-                    CompositeShape::Tuple(vec![ValueType::Integer]),
-                ),
-                CompositeDeclaration::new(
-                    holder.clone(),
-                    "Holder",
-                    CompositeShape::Record(vec![FieldDeclaration::new(
-                        "member",
-                        ValueType::Composite(record.clone()),
-                        Presence::Required,
-                    )]),
-                ),
-                CompositeDeclaration::new(
-                    pair.clone(),
-                    "Holds",
-                    CompositeShape::Tuple(vec![ValueType::Composite(tuple.clone())]),
-                ),
-            ],
-            [],
-        )
-        .expect("record and tuple admit");
-        let union_at = |key| {
-            filament_exact::UnionValue::from_admitted(
-                filament_exact::UnionMember::from_admitted(key, "m").expect("fixture union member"),
-                vec![Value::Integer(Integer::one())],
-            )
-        };
-        for key in [record.clone(), tuple.clone()] {
-            let value = union_at(key.clone());
-            assert!(!types
-                .admits(&ValueType::Composite(key.clone()), &value)
-                .expect("admission reserves storage"));
-            assert!(!types
-                .admits(
-                    &ValueType::option(ValueType::Composite(key.clone())),
-                    &filament_exact::OptionValue::present(
-                        ValueType::Composite(key.clone()),
-                        value.clone()
-                    )
-                    .expect("option payload type matches")
-                )
-                .expect("admission reserves storage"));
-        }
-        let refusal = types
-            .record(
-                holder.clone(),
-                vec![("member", FieldValue::Present(union_at(record.clone())))],
-            )
-            .expect_err("a union is not a Plain record");
-        assert_eq!(refusal.cause, ConstructionCause::TypeMismatch);
-        assert_eq!(refusal.component, Component::Field("member".into()));
-        let refusal = types
-            .tuple(pair.clone(), vec![union_at(tuple.clone())])
-            .expect_err("a union is not a Pair tuple");
-        assert_eq!(refusal.cause, ConstructionCause::TypeMismatch);
-        assert_eq!(refusal.component, Component::Position(0));
-    }
-
-    /// A composite value keeps its child identity while admitting at an ancestor boundary.
-    #[trace("TC-912", "FR-113-AC-1")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies checked composite identities without minting them in production"
-    )]
-    #[test]
-    fn composite_child_admits_at_parent_boundary_without_identity_widening() {
-        let parent = crate::test_identity::node(31);
-        let intermediate = crate::test_identity::node(32);
-        let child = crate::test_identity::node(33);
-        let unrelated = crate::test_identity::node(34);
-        let types = TypeEnvironment::new(
-            [
-                CompositeDeclaration::new(
-                    parent.clone(),
-                    "Parent",
-                    CompositeShape::Record(vec![FieldDeclaration::new(
-                        "label",
-                        ValueType::String,
-                        Presence::Required,
-                    )]),
-                ),
-                CompositeDeclaration::new(
-                    intermediate.clone(),
-                    "Intermediate",
-                    CompositeShape::Record(vec![FieldDeclaration::new(
-                        "label",
-                        ValueType::String,
-                        Presence::Required,
-                    )]),
-                )
-                .with_supertypes(vec![parent.clone()]),
-                CompositeDeclaration::new(
-                    child.clone(),
-                    "Child",
-                    CompositeShape::Record(vec![FieldDeclaration::new(
-                        "label",
-                        ValueType::String,
-                        Presence::Required,
-                    )]),
-                )
-                .with_supertypes(vec![intermediate.clone()]),
-                CompositeDeclaration::new(
-                    unrelated.clone(),
-                    "Unrelated",
-                    CompositeShape::Record(vec![FieldDeclaration::new(
-                        "label",
-                        ValueType::String,
-                        Presence::Required,
-                    )]),
-                ),
-            ],
-            [],
-        )
-        .expect("acyclic composite ancestry admits");
-        let value = types
-            .record(
-                child.clone(),
-                vec![("label", FieldValue::Present(Value::String("child".into())))],
-            )
-            .expect("child record construction succeeds");
-
-        assert!(types.composite_conforms(intermediate.clone(), parent.clone()));
-        assert!(types.composite_conforms(child.clone(), intermediate));
-        assert!(types.composite_conforms(child.clone(), parent.clone()));
-        assert!(!types.composite_conforms(parent.clone(), child.clone()));
-        assert!(types
-            .admits(&ValueType::Composite(parent.clone()), &value)
-            .expect("admission reserves storage"));
-        assert!(types
-            .admits(&ValueType::Composite(child.clone()), &value)
-            .expect("admission reserves storage"));
-        assert!(!types
-            .admits(
-                &ValueType::Composite(child.clone()),
-                &record_value(&types, parent.clone())
-            )
-            .expect("admission reserves storage"));
-        assert!(!types
-            .admits(
-                &ValueType::Composite(parent.clone()),
-                &record_value(&types, unrelated)
-            )
-            .expect("admission reserves storage"));
-        let Value::Composite(composite) = &value else {
-            panic!("record construction returns a composite value");
-        };
-        assert_eq!(composite.declaration(), &child);
-        assert!(!admits_equality_conversion(
-            &ValueType::Composite(child),
-            &ValueType::Composite(parent),
-            &UnitScope::new(types.units()),
-        ));
-    }
-
-    /// Composite ancestry rejects cycles and enforces the configured walk ceiling.
-    #[trace("TC-912", "FR-113-AC-2")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the fixture supplies checked composite identities without minting them in production"
-    )]
-    #[test]
-    fn composite_ancestry_cycles_and_walks_are_bounded() {
-        let a = crate::test_identity::node(34);
-        let b = crate::test_identity::node(35);
-        let declarations = || {
-            [
-                CompositeDeclaration::new(a.clone(), "A", CompositeShape::Tuple(vec![]))
-                    .with_supertypes(vec![b.clone()]),
-                CompositeDeclaration::new(b.clone(), "B", CompositeShape::Tuple(vec![]))
-                    .with_supertypes(vec![a.clone()]),
-            ]
-        };
-        let Err(EnvironmentFailure::Refused(refusal)) = TypeEnvironment::new(declarations(), [])
-        else {
-            panic!("a composite supertype cycle must be refused");
-        };
-        let DeclarationCause::CompositeGeneralizationCycle { cycle } = &refusal.cause else {
-            panic!(
-                "expected CompositeGeneralizationCycle, got {:?}",
-                refusal.cause
-            );
-        };
-        assert_eq!(cycle.len(), 3);
-        assert_eq!(cycle.first(), cycle.last());
-        assert_eq!(refusal.code(), IllTyped::CODE);
-
-        let missing = crate::test_identity::node(36);
-        assert!(matches!(
-            TypeEnvironment::new(
-                [CompositeDeclaration::new(
-                    a.clone(),
-                    "A",
-                    CompositeShape::Tuple(vec![]),
-                )
-                .with_supertypes(vec![missing.clone()])],
-                []
-            ),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::UnknownDeclaration(key),
-                ..
-            })) if key == missing.clone()
-        ));
-
-        let types = TypeEnvironment::bounded(
-            [
-                CompositeDeclaration::new(a.clone(), "A", CompositeShape::Tuple(vec![])),
-                CompositeDeclaration::new(b.clone(), "B", CompositeShape::Tuple(vec![]))
-                    .with_supertypes(vec![a.clone()]),
-            ],
-            [],
-            TypeEnvironmentLimits {
-                ancestor_steps: 0,
-                ..TypeEnvironmentLimits::default()
-            },
-        );
-        assert!(matches!(
-            types,
-            Err(EnvironmentFailure::Limit(limit))
-                if limit.kind() == EnvironmentLimitKind::AncestorSteps
-        ));
-
-        let types = TypeEnvironment::bounded(
-            [
-                CompositeDeclaration::new(a.clone(), "A", CompositeShape::Tuple(vec![])),
-                CompositeDeclaration::new(b.clone(), "B", CompositeShape::Tuple(vec![]))
-                    .with_supertypes(vec![a.clone()]),
-            ],
-            [],
-            TypeEnvironmentLimits {
-                work_units: 1,
-                ..TypeEnvironmentLimits::default()
-            },
-        );
-        assert!(matches!(
-            types,
-            Err(EnvironmentFailure::Limit(limit))
-                if limit.kind() == EnvironmentLimitKind::WorkUnits
-        ));
-    }
-
-    fn record_value(types: &TypeEnvironment, declaration: NodeKey) -> Value {
-        types
-            .record(
-                declaration,
-                vec![("label", FieldValue::Present(Value::String("same".into())))],
-            )
-            .expect("record fixture matches its declared shape")
-    }
-
-    fn text_type() -> filament_exact::TextType {
-        filament_exact::TextType::new(0, 4, filament_exact::TextProfile::Nfc)
-            .expect("valid Text type")
-    }
-
-    fn composed_as_text() -> Value {
-        let payload = filament_exact::TextPayload::from_utf8("é".as_bytes()).expect("UTF-8");
-        let mut meter = Meter::new(filament_exact::ScalarLimits {
-            integer_bits: u64::MAX,
-            decimal_digits: u64::MAX,
-            scale_expansion: u64::MAX,
-            text_input_bytes: u64::MAX,
-            text_scalars: u64::MAX,
-            normalized_scalars: u64::MAX,
-            unit_edges: u64::MAX,
-            value_occurrences: u64::MAX,
-            work_units: u64::MAX,
-            result_units: u64::MAX,
-            projection_bytes: 0,
-        });
-        match filament_exact::admit_text(&payload, &text_type(), &mut meter) {
-            Outcome::Completed(text) => Value::Text(text),
-            _ => panic!("valid Text admission"),
+impl TypeRead<'_> {
+    fn as_type(&self) -> &ValueType {
+        match self {
+            Self::Borrowed(value_type) => value_type,
+            Self::Owned(value_type) => value_type,
         }
     }
 }
@@ -7929,50 +5872,64 @@ mod native_type_tests {
 /// under it, so another environment (including `TypeEnvironment::default()`)
 /// refuses a conforming child with `EqualityOperandSourceNotAdmitted`.
 #[implements("FR-137-AC-1", "FR-137-AC-6")]
-pub fn operand_value(
+pub fn operand_value<'a>(
     types: &TypeEnvironment,
     operand: &EqualityOperand,
-    value: &Value,
+    value: &'a Value,
     units: &UnitScope<'_>,
-    meter: &mut Meter,
-) -> Result<Value, Stop> {
-    if let Some(result) = integer_operand(operand, value) {
-        return result.map(Value::Integer).map_err(invariant);
+    bounds: &filament_exact::Bounds,
+    storage: &filament_exact::StorageBudget,
+) -> Result<OperandValue<'a>, Stop> {
+    if let Some(result) = integer_operand(operand, value, &Scratch::new(bounds, storage))? {
+        return result
+            .map(|()| OperandValue::Borrowed(value))
+            .map_err(invariant);
     }
-    general_operand_value(types, operand, value, units, meter)
+    general_operand_value(types, operand, value, units, bounds, storage)
 }
 
-// The three consumers of standalone conversions share this decision. Neither
-// admission charges the semantic meter. The independently caller-funded
-// equality walk continues to use operand_value_native and its original grants.
+// The consumers of standalone integer conversions share this decision; the
+// equality walk reads every other conversion through `operand_value_in`.
 #[implements("FR-137-AC-1", "FR-137-AC-6")]
 fn integer_operand(
     operand: &EqualityOperand,
     value: &Value,
-) -> Option<Result<Integer, CheckedInvariantCause>> {
+    scratch: &Scratch<'_>,
+) -> Result<Option<Result<(), CheckedInvariantCause>>, Stop> {
     let (Value::Integer(integer), Some(target)) = (value, operand.target()) else {
-        return None;
+        return Ok(None);
     };
     let integer_type = |ty: &ValueType| matches!(ty, ValueType::Integer | ValueType::Int(_));
     if !integer_type(&operand.source) || !integer_type(target) {
-        return None;
+        return Ok(None);
     }
     if let ValueType::Int(source) = &operand.source {
-        if !integer_admitted(source, integer) {
-            return Some(Err(CheckedInvariantCause::EqualityOperandSourceNotAdmitted));
+        if !integer_admitted(source, integer, scratch)? {
+            return Ok(Some(Err(
+                CheckedInvariantCause::EqualityOperandSourceNotAdmitted,
+            )));
         }
     }
     if let ValueType::Int(bound) = target {
-        if !integer_admitted(bound, integer) {
-            return Some(Err(CheckedInvariantCause::EqualityOperandTargetNotAdmitted));
+        if !integer_admitted(bound, integer, scratch)? {
+            return Ok(Some(Err(
+                CheckedInvariantCause::EqualityOperandTargetNotAdmitted,
+            )));
         }
     }
-    Some(Ok(integer.clone()))
+    Ok(Some(Ok(())))
 }
 
 #[implements("FR-137-AC-1", "FR-137-AC-6")]
-fn integer_admitted(interval: &filament_exact::IntegerInterval, value: &Integer) -> bool {
-    interval.admit(value.clone()).is_ok()
+fn integer_admitted(
+    interval: &filament_exact::IntegerInterval,
+    value: &Integer,
+    scratch: &Scratch<'_>,
+) -> Result<bool, Stop> {
+    let bounds = scratch.bounds();
+    interval
+        .try_contains_bounded(value, bounds.limits().integer_bits, bounds.cancel())
+        .map_err(membership::numeric_stop)
 }
 
 #[cfg(any(test, kani))]
@@ -7982,1930 +5939,221 @@ mod integer_conversion;
 mod scalar_equality;
 
 #[implements("FR-137-AC-1", "FR-137-AC-6")]
-fn general_operand_value(
-    types: &TypeEnvironment,
-    operand: &EqualityOperand,
-    value: &Value,
-    units: &UnitScope<'_>,
-    meter: &mut Meter,
-) -> Result<Value, Stop> {
-    crate::native_funding::semantic_permitting(|funding| {
-        operand_value_native(types, operand, value, units, meter, funding)
-    })
-    .map(Cow::into_owned)
-}
-
-#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn bounded_read_native<'a, E>(
-    value_type: &'a ValueType,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Cow<'a, ValueType>, FundingFailure<E>> {
-    funding.work(1)?;
-    match value_type {
-        ValueType::BoundedQuantity(bounded) => funding
-            .unit_id(bounded.unit())
-            .map(ValueType::Quantity)
-            .map(Cow::Owned),
-        _ => Ok(Cow::Borrowed(value_type)),
-    }
-}
-
-#[implements("FR-137-AC-1", "FR-137-AC-5", "FR-137-AC-6")]
-fn integral_rational_native<E>(
-    value: &Rational,
-    funding: &NativeFunding<'_, E>,
-) -> Result<bool, FundingFailure<E>> {
-    // to_u64 reads only the native tag: every LargeDigits integer is outside
-    // i128 and cannot fit. No descendant/limb walk or temporary one is made.
-    funding.work(1)?;
-    Ok(value.denominator().to_u64() == Some(1))
-}
-
-#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn operand_value_native<'a, E>(
+fn general_operand_value<'a>(
     types: &TypeEnvironment,
     operand: &EqualityOperand,
     value: &'a Value,
     units: &UnitScope<'_>,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Cow<'a, Value>, FundedStop<E>> {
-    let source_read = bounded_read_native(&operand.source, funding)?;
-    let source = source_read.as_ref();
+    bounds: &filament_exact::Bounds,
+    storage: &filament_exact::StorageBudget,
+) -> Result<OperandValue<'a>, Stop> {
+    operand_value_in(types, operand, value, units, &Scratch::new(bounds, storage))
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn bounded_read_in<'a>(
+    value_type: &'a ValueType,
+    scratch: &Scratch<'_>,
+) -> Result<TypeRead<'a>, Stop> {
+    scratch.poll()?;
+    match value_type {
+        ValueType::BoundedQuantity(bounded) => Ok(TypeRead::Owned(ValueType::Quantity(
+            scratch.unit_id(bounded.unit())?,
+        ))),
+        _ => Ok(TypeRead::Borrowed(value_type)),
+    }
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-5", "FR-137-AC-6")]
+fn integral_rational(value: &Rational, scratch: &Scratch<'_>) -> Result<bool, Stop> {
+    // to_u64 reads only the native tag: every LargeDigits integer is outside
+    // i128 and cannot fit. No descendant/limb walk or temporary one is made.
+    scratch.poll()?;
+    Ok(value.denominator().to_u64() == Some(1))
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn operand_value_in<'a>(
+    types: &TypeEnvironment,
+    operand: &EqualityOperand,
+    value: &'a Value,
+    units: &UnitScope<'_>,
+    scratch: &Scratch<'_>,
+) -> Result<OperandValue<'a>, Stop> {
+    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    let source_read = bounded_read_in(&operand.source, scratch)?;
+    let source = source_read.as_type();
     let target_read = operand
         .target
         .as_ref()
-        .map(|target| bounded_read_native(target, funding))
+        .map(|target| bounded_read_in(target, scratch))
         .transpose()?;
-    funding.work(1)?;
+    scratch.poll()?;
     // Preserve the original Reference kind-only policy; the checked static
     // relation, rather than exact retained object type, admits this read.
     let admitted = match source {
         ValueType::Reference(_) => matches!(value, Value::Reference(_)),
-        source => types.admits_native(source, value, funding)?,
+        source => types.admits_checked(source, value, scratch)?,
     };
     if !admitted {
-        return Err(invariant(CheckedInvariantCause::EqualityOperandSourceNotAdmitted).into());
+        return Err(invariant(
+            CheckedInvariantCause::EqualityOperandSourceNotAdmitted,
+        ));
     }
-    let Some(target) = target_read.as_ref().map(Cow::as_ref) else {
-        return Ok(Cow::Borrowed(value));
+    let Some(target) = target_read.as_ref().map(TypeRead::as_type) else {
+        return Ok(OperandValue::Borrowed(value));
     };
-    let same_type = source
-        .same_with_funding(target, &mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?;
-    let converted = if same_type {
-        Cow::Borrowed(value)
+    let converted = if scratch.same_type(source, target)? {
+        OperandValue::Borrowed(value)
     } else {
         match (target, value) {
             (ValueType::Integer | ValueType::Int(_), Value::Integer(_))
-            | (ValueType::Rational(_), Value::Rational(_)) => Cow::Borrowed(value),
+            | (ValueType::Rational(_), Value::Rational(_)) => OperandValue::Borrowed(value),
             (ValueType::Rational(_), Value::Integer(integer)) => {
-                let integer = funding.integer(integer)?;
-                Cow::Owned(Value::Rational(funding.integer_rational(integer)?))
+                let integer = scratch.integer(integer)?;
+                OperandValue::Owned(Value::Rational(scratch.integer_rational(integer)?))
             }
             (ValueType::Integer | ValueType::Int(_), Value::Rational(rational))
-                if integral_rational_native(rational, funding)? =>
+                if integral_rational(rational, scratch)? =>
             {
-                Cow::Owned(Value::Integer(funding.integer(rational.numerator())?))
+                OperandValue::Owned(Value::Integer(scratch.integer(rational.numerator())?))
             }
             (ValueType::Decimal(target), Value::Integer(integer)) => {
-                Cow::Owned(integer_to_decimal_native(integer, target, meter, funding)?)
+                OperandValue::Owned(integer_to_decimal(integer, target, scratch)?)
             }
             (ValueType::Decimal(target), Value::Rational(rational))
-                if integral_rational_native(rational, funding)? =>
+                if integral_rational(rational, scratch)? =>
             {
-                Cow::Owned(integer_to_decimal_native(
-                    rational.numerator(),
-                    target,
-                    meter,
-                    funding,
-                )?)
+                OperandValue::Owned(integer_to_decimal(rational.numerator(), target, scratch)?)
             }
             (ValueType::Rational(_), Value::Decimal(decimal)) => {
-                Cow::Owned(decimal_to_rational_native(decimal, meter, funding)?)
+                scratch.poll()?;
+                OperandValue::Owned(Value::Rational(
+                    decimal.representation().to_rational(bounds, storage)?,
+                ))
             }
             (ValueType::Decimal(target), Value::Decimal(decimal)) => {
-                let outcome = filament_exact::evaluate_decimal_with_funding(
+                let result = outcome_result(filament_exact::evaluate_decimal(
                     DecimalOperation::Round(decimal),
                     target,
-                    meter,
-                    &mut |request| funding.request(request),
-                )
-                .map_err(NativeFunding::native_failure)?;
-                let result = outcome_into_stop(outcome)?;
-                Cow::Owned(Value::Decimal(
-                    funding.numeric(|budget| result.value().try_clone_with_budget(budget))?,
+                    bounds,
+                    storage,
+                ))?;
+                OperandValue::Owned(Value::Decimal(
+                    result.value().checked_copy(bounds, storage)?,
                 ))
             }
             (ValueType::Integer | ValueType::Int(_), Value::Decimal(decimal)) => {
-                funding.work(1)?;
-                let normalized = decimal.normalized();
-                if normalized.scale() != 0 {
+                scratch.poll()?;
+                let rational = decimal.representation().to_rational(bounds, storage)?;
+                if rational.denominator().to_u64() != Some(1) {
                     return Err(invariant(
                         CheckedInvariantCause::EqualityOperandNonIntegralDecimal,
-                    )
-                    .into());
+                    ));
                 }
-                Cow::Owned(Value::Integer(funding.integer(normalized.coefficient())?))
+                OperandValue::Owned(Value::Integer(scratch.integer(rational.numerator())?))
             }
             (ValueType::Quantity(id), Value::Quantity(quantity)) => {
-                let (Some(source), Some(target)) = (
-                    units.resolve_native(quantity, funding)?,
-                    units.get_native(id, funding)?,
-                ) else {
-                    return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved).into());
+                let (Some(source), Some(target)) = (units.resolve(quantity), units.get(id.clone()))
+                else {
+                    return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved));
                 };
-                let outcome = crate::quantity::convert_quantity_native(
+                let outcome = crate::quantity::convert_quantity(
                     source,
                     target,
                     &QuantityTarget::Exact,
-                    meter,
-                    funding,
-                )?
+                    bounds,
+                    storage,
+                )
                 .map_err(|error| {
                     invariant(CheckedInvariantCause::EqualityQuantityConversionRejected {
                         cause: error.cause,
                     })
                 })?;
-                let conversion = outcome_into_stop(outcome)?;
+                let conversion = outcome_result(outcome)?;
                 let ConvertedValue::Exact(exact) = conversion.value() else {
                     return Err(invariant(
                         CheckedInvariantCause::EqualityQuantityNonExactPlacement,
-                    )
-                    .into());
+                    ));
                 };
-                Cow::Owned(Value::Quantity(Quantity::new(
-                    funding.rational(exact)?,
-                    funding.unit_id(id)?,
+                OperandValue::Owned(Value::Quantity(Quantity::new(
+                    scratch.rational(exact)?,
+                    scratch.unit_id(id)?,
                 )))
             }
             _ => {
-                return Err(
-                    invariant(CheckedInvariantCause::EqualityConversionShapeMismatch).into(),
-                )
+                return Err(invariant(
+                    CheckedInvariantCause::EqualityConversionShapeMismatch,
+                ))
             }
         }
     };
     let admitted = if matches!(target, ValueType::CarriedQuantity(_)) {
-        types.admits_native(target, &converted, funding)?
+        types.admits_checked(target, converted.as_value(), scratch)?
     } else {
-        target
-            .admits_with_funding(&converted, &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?
+        target.admits(converted.as_value(), bounds, storage)?
     };
     if admitted {
         Ok(converted)
     } else {
-        Err(invariant(CheckedInvariantCause::EqualityOperandTargetNotAdmitted).into())
+        Err(invariant(
+            CheckedInvariantCause::EqualityOperandTargetNotAdmitted,
+        ))
     }
 }
 
 /// `Int[..]` or `Rational[..;d,1]` integer `n` into `Decimal[c1,c2;s1,s2]`,
-/// retained as `(n × 10^s1, s1)`.
+/// retained as `(n × 10^s1, s1)`. The kernel admits the scale expansion, the
+/// product and the retained decimal against the caller's limits.
 #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn integer_to_decimal_native<E>(
+fn integer_to_decimal(
     value: &Integer,
     target: &DecimalType,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Value, FundedStop<E>> {
-    let scale = u64::from(target.min_scale());
-    let digits =
-        filament_exact::sdigits_with_funding(value, 0, &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?;
-    let charge = Charge::new(ChargePoint::DecimalOperands)
-        .size(LimitKind::IntegerBits, value.magnitude_bits());
-    let charge = charge
-        .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .size_with_funding(LimitKind::ValueOccurrences, 1, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let bits =
-        filament_exact::sbits_with_funding(value, scale, &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?;
-    let digits =
-        filament_exact::sdigits_with_funding(value, scale, &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?;
-    let charge =
-        Charge::new(ChargePoint::DecimalScaleExpansion).size(LimitKind::ScaleExpansion, scale);
-    let charge = charge
-        .exact_size_with_funding(
-            LimitKind::IntegerBits,
-            funding.integer(&bits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .exact_size_with_funding(
-            LimitKind::DecimalDigits,
-            funding.integer(&digits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let charge = Charge::new(ChargePoint::DecimalArithmetic)
-        .exact_size_with_funding(
-            LimitKind::IntegerBits,
-            funding.integer(&bits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .exact_size_with_funding(
-            LimitKind::DecimalDigits,
-            funding.integer(&digits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let charge =
-        Charge::new(ChargePoint::DecimalResultRetain).size(LimitKind::ScaleExpansion, scale);
-    let charge = charge
-        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .size_with_funding(LimitKind::ValueOccurrences, 1, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?
-        .results(1);
-    funding.charge(meter, charge)?;
-    let ten = funding.constant_integer(10)?;
-    let exponent = funding.constant_integer(i128::from(scale))?;
-    let power = funding.numeric(|reservation| ten.pow_reserved(&exponent, reservation))?;
-    let coefficient = funding.numeric(|reservation| value.mul_reserved(&power, reservation))?;
-    Decimal::new_with_funding(coefficient, target.min_scale(), &mut |request| {
-        funding.request(request)
-    })
-    .map(Value::Decimal)
-    .map_err(NativeFunding::native_failure)
-    .map_err(FundedStop::Funding)
-}
-
-#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn decimal_to_rational_native<E>(
-    value: &Decimal,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Value, FundedStop<E>> {
-    funding.work(1)?;
-    let representation = value.representation();
-    let coefficient = representation.coefficient();
-    let scale = u64::from(representation.scale());
-    let digits = filament_exact::sdigits_with_funding(coefficient, 0, &mut |request| {
-        funding.request(request)
-    })
-    .map_err(NativeFunding::native_failure)?;
-    let charge = Charge::new(ChargePoint::DecimalOperands)
-        .size(LimitKind::IntegerBits, coefficient.magnitude_bits());
-    let charge = charge
-        .exact_size_with_funding(
-            LimitKind::DecimalDigits,
-            funding.integer(&digits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .size_with_funding(LimitKind::ValueOccurrences, 1, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let power_bits = filament_exact::power_of_ten_bits_with_funding(scale, &mut |request| {
-        funding.request(request)
-    })
-    .map_err(NativeFunding::native_failure)?;
-    let charge = Charge::new(ChargePoint::DecimalScaleExpansion)
-        .size(LimitKind::ScaleExpansion, scale)
-        .exact_size_with_funding(LimitKind::IntegerBits, power_bits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let bits = funding.constant_integer(i128::from(coefficient.magnitude_bits()))?;
-    let power_bits = filament_exact::power_of_ten_bits_with_funding(scale, &mut |request| {
-        funding.request(request)
-    })
-    .map_err(NativeFunding::native_failure)?;
-    let bits = if bits
-        .compare_with_funding(&power_bits, &mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?
-        .is_lt()
-    {
-        power_bits
-    } else {
-        bits
-    };
-    let scale_integer = funding.constant_integer(i128::from(scale))?;
-    let one = funding.constant_integer(1)?;
-    let scale_digits =
-        funding.numeric(|reservation| scale_integer.add_reserved(&one, reservation))?;
-    let digits = if digits
-        .compare_with_funding(&scale_digits, &mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?
-        .is_lt()
-    {
-        scale_digits
-    } else {
-        digits
-    };
-    let charge = Charge::new(ChargePoint::DecimalArithmetic)
-        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let rational = representation
-        .to_rational_with_funding(&mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(
-        meter,
-        Charge::new(ChargePoint::DecimalResultRetain)
-            .size(LimitKind::IntegerBits, rational.max_part_bits())
-            .size(LimitKind::ValueOccurrences, 1)
-            .results(1),
-    )?;
-    Ok(Value::Rational(rational))
+    scratch: &Scratch<'_>,
+) -> Result<Value, Stop> {
+    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    let scale = target.min_scale();
+    let power = Integer::power_of_ten(u64::from(scale), bounds, storage)?;
+    let coefficient = outcome_result(filament_exact::evaluate_integer_arithmetic(
+        filament_exact::IntegerArithmetic::Multiply(value, &power),
+        None,
+        bounds,
+        storage,
+    ))?;
+    Decimal::from_coefficient(coefficient, scale, bounds, storage).map(Value::Decimal)
 }
 
 #[cfg(test)]
-mod checked_invariant_tests {
-    use super::*;
-    use crate::enumeration::EnumDeclaration;
-    use crate::unit::{DimensionNode, NominalDeclaration, UnitGraph, UnitNode};
-    use filament_exact::{EnumMember, ScalarLimits, UnitId};
-    use ix_trace_rs::trace;
-
-    fn meter() -> Meter {
-        Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 1024,
-            projection_bytes: 0,
-        })
-    }
-
-    fn checked(
-        schedule: EqualitySchedule,
-        left: EqualityOperand,
-        right: EqualityOperand,
-    ) -> CheckedEquality {
-        CheckedEquality {
-            operator: EqualityOperator::Equal,
-            left,
-            right,
-            schedule,
-            units: UnitTable::default(),
-            enum_members: EnumMemberIndex::default(),
-        }
-    }
-
-    fn refusal<T>(result: Result<T, Stop>, expected: CheckedInvariantCause) {
-        assert!(matches!(
-            result,
-            Err(Stop::Refused(Refusal::CheckedInvariant { cause })) if cause == expected
-        ));
-    }
-
-    #[trace("TC-906", "FR-122-AC-1", "FR-369-AC-5")]
-    #[test]
-    fn deferred_result_names_failed_admission_and_preserves_prior_stop() {
-        refusal(
-            admitted(
-                &TypeEnvironment::default(),
-                &ValueType::Boolean,
-                Outcome::Completed(Value::Integer(Integer::one())),
-            ),
-            CheckedInvariantCause::DeferredResultNotAdmitted,
-        );
-        let Err(Stop::Refused(fault)) = admitted(
-            &TypeEnvironment::default(),
-            &ValueType::Boolean,
-            Outcome::Completed(Value::Integer(Integer::one())),
-        ) else {
-            panic!("failed admission must return the checked-invariant refusal");
-        };
-        assert_eq!(fault.code(), None);
-        assert_eq!(fault.cause(), None);
-        let ordinary = Refusal::IntegerOutOfDomain {
-            target: Box::new(filament_exact::IntegerInterval::spanning(
-                Integer::zero(),
-                Integer::one(),
-            )),
-        };
-        assert_eq!(ordinary.code(), Some("integer_out_of_domain"));
-        assert_eq!(ordinary.cause(), Some("outside-domain"));
-        assert!(matches!(
-            admitted(
-                &TypeEnvironment::default(),
-                &ValueType::Boolean,
-                Outcome::Undefined(filament_exact::Undefined::DivisionByZero)
-            ),
-            Err(Stop::Undefined(filament_exact::Undefined::DivisionByZero))
-        ));
-        let mut exhausted = Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 0,
-            projection_bytes: 0,
-        });
-        let prior_stop = exhausted
-            .charge(Charge::new(ChargePoint::CompositeResultRetain).results(1))
-            .expect_err("zero result budget must deny retention");
-        let Err(Stop::Incomplete(actual)) = admitted(
-            &TypeEnvironment::default(),
-            &ValueType::Boolean,
-            Outcome::Incomplete(prior_stop.clone()),
-        ) else {
-            panic!("a prior charge stop must survive admission");
-        };
-        assert_eq!(actual, prior_stop);
-    }
-
-    #[trace("TC-906", "FR-122-AC-1")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test supplies checked declaration identities without minting them in production"
-    )]
-    #[test]
-    fn deferred_record_and_tuple_evaluation_preserve_admission_and_prior_refusal() {
-        let record = crate::test_identity::node(21);
-        let tuple = crate::test_identity::node(22);
-        let environment = TypeEnvironment::new(
-            [
-                CompositeDeclaration::new(
-                    record.clone(),
-                    "R",
-                    CompositeShape::Record(vec![FieldDeclaration::new(
-                        "flag",
-                        ValueType::Boolean,
-                        Presence::Required,
-                    )]),
-                ),
-                CompositeDeclaration::new(
-                    tuple.clone(),
-                    "T",
-                    CompositeShape::Tuple(vec![ValueType::Boolean]),
-                ),
-            ],
-            [],
-        )
-        .unwrap();
-
-        let good =
-            FieldExpression::Evaluate(Box::new(|_| Outcome::Completed(Value::Boolean(true))));
-        let result = environment
-            .evaluate_record(record.clone(), vec![("flag", good)], &mut meter())
-            .unwrap();
-        assert!(matches!(
-            result,
-            Outcome::Completed(Value::Composite(composite))
-                if composite.declaration() == &record
-                    && matches!(composite.slots(), [FieldValue::Present(Value::Boolean(true))])
-        ));
-        let bad = FieldExpression::Evaluate(Box::new(|_| {
-            Outcome::Completed(Value::Integer(Integer::one()))
-        }));
-        assert!(matches!(
-            environment.evaluate_record(record, vec![("flag", bad)], &mut meter()),
-            Ok(Outcome::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::DeferredResultNotAdmitted
-            }))
-        ));
-
-        let result = environment
-            .evaluate_tuple(
-                tuple.clone(),
-                vec![Box::new(|_| Outcome::Completed(Value::Boolean(true)))],
-                &mut meter(),
-            )
-            .unwrap();
-        assert!(matches!(
-            result,
-            Outcome::Completed(Value::Composite(composite))
-                if composite.declaration() == &tuple
-                    && matches!(composite.slots(), [FieldValue::Present(Value::Boolean(true))])
-        ));
-        let result = environment
-            .evaluate_tuple(
-                tuple.clone(),
-                vec![Box::new(|_| {
-                    Outcome::Completed(Value::Integer(Integer::one()))
-                })],
-                &mut meter(),
-            )
-            .unwrap();
-        assert!(matches!(
-            result,
-            Outcome::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::DeferredResultNotAdmitted
-            })
-        ));
-        let prior = Refusal::IntegerOutOfDomain {
-            target: Box::new(filament_exact::IntegerInterval::spanning(
-                Integer::zero(),
-                Integer::one(),
-            )),
-        };
-        let result = environment
-            .evaluate_tuple(
-                tuple,
-                vec![Box::new(|_| Outcome::Refused(prior.clone()))],
-                &mut meter(),
-            )
-            .unwrap();
-        assert!(matches!(result, Outcome::Refused(actual) if actual == prior));
-    }
-
-    #[trace("TC-906", "FR-122-AC-1")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test supplies a checked unit identity without minting one in production"
-    )]
-    #[test]
-    fn equality_operand_failures_name_their_distinct_conditions() {
-        let units = UnitTable::default();
-        let scope = UnitScope::new(&units);
-        let mut meter = meter();
-        refusal(
-            operand_value(
-                &TypeEnvironment::default(),
-                &EqualityOperand::typed(ValueType::Boolean),
-                &Value::Integer(Integer::one()),
-                &scope,
-                &mut meter,
-            ),
-            CheckedInvariantCause::EqualityOperandSourceNotAdmitted,
-        );
-        refusal(
-            operand_value(
-                &TypeEnvironment::default(),
-                &EqualityOperand::converted(ValueType::Boolean, ValueType::Integer),
-                &Value::Boolean(true),
-                &scope,
-                &mut meter,
-            ),
-            CheckedInvariantCause::EqualityConversionShapeMismatch,
-        );
-        refusal(
-            operand_value(
-                &TypeEnvironment::default(),
-                &EqualityOperand::converted(
-                    ValueType::Integer,
-                    ValueType::Int(filament_exact::IntegerInterval::spanning(
-                        Integer::zero(),
-                        Integer::zero(),
-                    )),
-                ),
-                &Value::Integer(Integer::one()),
-                &scope,
-                &mut meter,
-            ),
-            CheckedInvariantCause::EqualityOperandTargetNotAdmitted,
-        );
-        let decimal_type = ValueType::Decimal(
-            DecimalType::new(
-                Integer::zero(),
-                Integer::from(10_i64),
-                1,
-                1,
-                filament_exact::RoundingMode::Exact,
-            )
-            .unwrap(),
-        );
-        refusal(
-            operand_value(
-                &TypeEnvironment::default(),
-                &EqualityOperand::converted(decimal_type, ValueType::Integer),
-                &Value::Decimal(Decimal::new(Integer::from(5_i64), 1)),
-                &scope,
-                &mut meter,
-            ),
-            CheckedInvariantCause::EqualityOperandNonIntegralDecimal,
-        );
-        let unresolved = filament_exact::UnitId::declared(crate::test_identity::node(9));
-        refusal(
-            operand_value(
-                &TypeEnvironment::default(),
-                &EqualityOperand::converted(
-                    ValueType::Quantity(unresolved.clone()),
-                    ValueType::Quantity(filament_exact::UnitId::declared(
-                        crate::test_identity::node(10),
-                    )),
-                ),
-                &Value::Quantity(Quantity::new(
-                    Rational::from_integer(Integer::one()),
-                    unresolved.clone(),
-                )),
-                &scope,
-                &mut meter,
-            ),
-            CheckedInvariantCause::EqualityUnitUnresolved,
-        );
-    }
-
-    #[trace("TC-906", "FR-122-AC-1")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test supplies a checked node identity without minting one in production"
-    )]
-    #[test]
-    fn equality_schedule_distinguishes_shape_and_missing_identity() {
-        let mut meter = meter();
-        let mismatch = checked(
-            EqualitySchedule::Text,
-            EqualityOperand::typed(ValueType::Boolean),
-            EqualityOperand::typed(ValueType::Boolean),
-        );
-        assert!(matches!(
-            mismatch.evaluate(
-                &TypeEnvironment::default(),
-                &Value::Boolean(true),
-                &Value::Boolean(true),
-                &mut meter
-            ),
-            Outcome::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::EqualityScheduleMismatch
-            })
-        ));
-
-        let unit = UnitId::declared(crate::test_identity::node(1));
-        let unresolved_unit = checked(
-            EqualitySchedule::Quantity,
-            EqualityOperand::typed(ValueType::Quantity(unit.clone())),
-            EqualityOperand::typed(ValueType::Quantity(unit.clone())),
-        );
-        let quantity = Value::Quantity(Quantity::new(
-            Rational::from_integer(Integer::one()),
-            unit.clone(),
-        ));
-        assert!(matches!(
-            unresolved_unit.evaluate(
-                &TypeEnvironment::default(),
-                &quantity,
-                &quantity,
-                &mut meter
-            ),
-            Outcome::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::EqualityUnitUnresolved
-            })
-        ));
-
-        let variant = crate::test_identity::variant(2);
-        let enum_type = ValueType::Enum(EnumShape::new(true, [variant.clone()]));
-        let unresolved_variant = checked(
-            EqualitySchedule::Enum,
-            EqualityOperand::typed(enum_type.clone()),
-            EqualityOperand::typed(enum_type),
-        );
-        let member = Value::Enum(EnumMember::new(variant.clone(), 0));
-        assert!(matches!(
-            unresolved_variant.evaluate(&TypeEnvironment::default(), &member, &member, &mut meter),
-            Outcome::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::EqualityEnumVariantUnresolved
-            })
-        ));
-    }
-
-    #[trace("TC-906", "FR-122-AC-1")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test supplies checked enum identities without minting them in production"
-    )]
-    #[test]
-    fn scheduled_comparator_preserves_its_ill_typed_cause() {
-        let left = EnumDeclaration::new(crate::test_identity::node(1), true, vec!["A".into()])
-            .unwrap()
-            .member("A", crate::test_identity::node(3))
-            .unwrap();
-        let right = EnumDeclaration::new(crate::test_identity::node(2), true, vec!["B".into()])
-            .unwrap()
-            .member("B", crate::test_identity::node(4))
-            .unwrap();
-        let mut equality = checked(
-            EqualitySchedule::Enum,
-            EqualityOperand::typed(ValueType::Enum(EnumShape::new(true, [left.variant()]))),
-            EqualityOperand::typed(ValueType::Enum(EnumShape::new(true, [right.variant()]))),
-        );
-        equality.enum_members.record(left.clone());
-        equality.enum_members.record(right.clone());
-        let mut meter = meter();
-        assert!(matches!(
-            equality.evaluate(
-                &TypeEnvironment::default(),
-                &Value::Enum(EnumMember::new(left.variant(), 0)),
-                &Value::Enum(EnumMember::new(right.variant(), 0)),
-                &mut meter,
-            ),
-            Outcome::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::ScheduledComparisonRefused {
-                    cause: IllTypedCause::DistinctEnumDeclarations
-                }
-            })
-        ));
-    }
-
-    #[trace("TC-906", "FR-122-AC-1")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test supplies a checked enum identity without minting it in production"
-    )]
-    #[test]
-    fn scheduled_comparison_keeps_an_earlier_charge_stop() {
-        let member = EnumDeclaration::new(crate::test_identity::node(31), true, vec!["A".into()])
-            .unwrap()
-            .member("A", crate::test_identity::node(32))
-            .unwrap();
-        let mut equality = checked(
-            EqualitySchedule::Enum,
-            EqualityOperand::typed(ValueType::Enum(EnumShape::new(true, [member.variant()]))),
-            EqualityOperand::typed(ValueType::Enum(EnumShape::new(true, [member.variant()]))),
-        );
-        equality.enum_members.record(member.clone());
-        let value = Value::Enum(EnumMember::new(member.variant(), 0));
-        let mut meter = meter().with_injected_denial(filament_exact::InjectedDenial {
-            point: ChargePoint::EnumIdentityRead,
-            occurrence: core::num::NonZeroU64::new(1).unwrap(),
-        });
-        assert!(matches!(
-            equality.evaluate(&TypeEnvironment::default(), &value, &value, &mut meter),
-            Outcome::Incomplete(record) if record.charge_point == ChargePoint::EnumIdentityRead
-        ));
-    }
-
-    #[trace("TC-906", "FR-122-AC-1")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test supplies checked unit identities without minting them in production"
-    )]
-    #[test]
-    fn equality_quantity_conversion_preserves_its_ill_typed_cause() {
-        let dimensions = BTreeMap::from([
-            (
-                crate::test_identity::node(1),
-                DimensionNode::checked(vec![], NominalDeclaration::default()).unwrap(),
-            ),
-            (
-                crate::test_identity::node(2),
-                DimensionNode::checked(vec![], NominalDeclaration::default()).unwrap(),
-            ),
-        ]);
-        let units = BTreeMap::from([
-            (
-                crate::test_identity::node(3),
-                UnitNode::checked(
-                    crate::test_identity::node(1),
-                    None,
-                    Rational::from_integer(Integer::one()),
-                    Rational::from_integer(Integer::zero()),
-                    NominalDeclaration::default(),
-                )
-                .unwrap(),
-            ),
-            (
-                crate::test_identity::node(4),
-                UnitNode::checked(
-                    crate::test_identity::node(2),
-                    None,
-                    Rational::from_integer(Integer::one()),
-                    Rational::from_integer(Integer::zero()),
-                    NominalDeclaration::default(),
-                )
-                .unwrap(),
-            ),
-        ]);
-        let graph = UnitGraph::from_checked_nodes(&dimensions, &units).unwrap();
-        let table = UnitTable::declared(&graph);
-        let scope = UnitScope::new(&table);
-        let source = UnitId::declared(crate::test_identity::node(3));
-        let target = UnitId::declared(crate::test_identity::node(4));
-        refusal(
-            operand_value(
-                &TypeEnvironment::default(),
-                &EqualityOperand::converted(
-                    ValueType::Quantity(source.clone()),
-                    ValueType::Quantity(target),
-                ),
-                &Value::Quantity(Quantity::new(
-                    Rational::from_integer(Integer::one()),
-                    source.clone(),
-                )),
-                &scope,
-                &mut meter(),
-            ),
-            CheckedInvariantCause::EqualityQuantityConversionRejected {
-                cause: IllTypedCause::IncompatibleDimensions,
-            },
-        );
-    }
-
-    #[trace("TC-906", "FR-122-AC-1")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test supplies checked unit identities without minting them in production"
-    )]
-    #[test]
-    fn quantity_conversion_keeps_charge_stop_and_places_integer_successfully() {
-        let dimension = crate::test_identity::node(41);
-        let source = UnitId::declared(crate::test_identity::node(42));
-        let target = UnitId::declared(crate::test_identity::node(43));
-        let dimensions = BTreeMap::from([(
-            dimension,
-            DimensionNode::checked(vec![], NominalDeclaration::default()).unwrap(),
-        )]);
-        let units = BTreeMap::from([
-            (
-                crate::test_identity::node(42),
-                UnitNode::checked(
-                    crate::test_identity::node(41),
-                    None,
-                    Rational::from_integer(Integer::one()),
-                    Rational::from_integer(Integer::zero()),
-                    NominalDeclaration::default(),
-                )
-                .unwrap(),
-            ),
-            (
-                crate::test_identity::node(43),
-                UnitNode::checked(
-                    crate::test_identity::node(41),
-                    Some(crate::test_identity::node(42)),
-                    Rational::from_integer(Integer::one()),
-                    Rational::from_integer(Integer::zero()),
-                    NominalDeclaration::default(),
-                )
-                .unwrap(),
-            ),
-        ]);
-        let graph = UnitGraph::from_checked_nodes(&dimensions, &units).unwrap();
-        let table = UnitTable::declared(&graph);
-        let scope = UnitScope::new(&table);
-        let quantity = Quantity::new(Rational::from_integer(Integer::one()), source.clone());
-        let mut denied = meter().with_injected_denial(filament_exact::InjectedDenial {
-            point: ChargePoint::UnitIdentityRead,
-            occurrence: core::num::NonZeroU64::new(1).unwrap(),
-        });
-        assert!(matches!(
-            operand_value(
-                &TypeEnvironment::default(),
-                &EqualityOperand::converted(
-                    ValueType::Quantity(source.clone()),
-                    ValueType::Quantity(target.clone()),
-                ),
-                &Value::Quantity(quantity.clone()),
-                &scope,
-                &mut denied,
-            ),
-            Err(Stop::Incomplete(record)) if record.charge_point == ChargePoint::UnitIdentityRead
-        ));
-
-        let conversion = convert_quantity(
-            scope.resolve(&quantity).unwrap(),
-            scope.get(target.clone()).unwrap(),
-            &QuantityTarget::Integer {
-                domain: filament_exact::IntegerInterval::spanning(
-                    Integer::zero(),
-                    Integer::from(10_i64),
-                ),
-                rounding: filament_exact::RoundingMode::Exact,
-            },
-            &mut meter(),
-        )
-        .unwrap();
-        assert!(matches!(
-            conversion,
-            Outcome::Completed(value)
-                if matches!(value.value(), ConvertedValue::Integer { value, loss: None }
-                    if value.value() == &Integer::one())
-        ));
-    }
-}
-
-#[cfg(test)]
-mod work_budget_tests {
-    use super::WorkBudget;
-    use super::{EnvironmentLimit, EnvironmentLimitKind};
-
-    /// FSL FR-082: a denied charge names the cumulative total it would have
-    /// reached: 3 spent, a budget of 4 and a charge of 2 report 5. The
-    /// admitted spend is unchanged.
-    #[test]
-    fn a_denied_charge_reports_the_total_it_would_have_reached() {
-        let cancel = filament_exact::Cancel::new();
-        let mut budget = WorkBudget::new(4, Some(&cancel));
-        assert_eq!(budget.charge(3), Ok(()));
-        assert_eq!(
-            budget.charge(2),
-            Err(EnvironmentLimit::new(EnvironmentLimitKind::WorkUnits, 4, 5))
-        );
-        assert_eq!(budget.spent, 3);
-        assert_eq!(budget.charge(1), Ok(()));
-    }
-}
-
-#[cfg(test)]
-mod staged_admission_tests {
-    use super::*;
-    use filament_exact::{ObjectId, ObjectReference};
-    use ix_trace_rs::trace;
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "fixtures supply model-minted effective identities"
-    )]
-    fn id(n: u8) -> EffectiveId {
-        crate::test_identity::effective(u64::from(n))
-    }
-
-    fn parent_child(child_type: ValueType, parent_type: ValueType) -> Vec<ObjectTypeDeclaration> {
-        vec![
-            ObjectTypeDeclaration::new(
-                id(1),
-                "Parent",
-                vec![FieldDeclaration::new("f", parent_type, Presence::Required)],
-            ),
-            ObjectTypeDeclaration::new(
-                id(2),
-                "Child",
-                vec![FieldDeclaration::new("f", child_type, Presence::Required)
-                    .with_redefines(FieldRef::new(id(1), "f"))],
-            )
-            .with_supertypes(vec![id(1)]),
-        ]
-    }
-
-    /// A FSL refusal can abandon a structurally valid widening without FSV
-    /// reporting it; completion still refuses the same unsafe field.
-    #[trace("TC-909", "FR-110-AC-1", "FR-110-AC-4")]
-    #[test]
-    fn pending_widening_is_private_until_completion() {
-        let cancel = filament_exact::Cancel::new();
-        let declarations = || parent_child(ValueType::Boolean, ValueType::Integer);
-        let pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            declarations(),
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("structure admits");
-        drop(pending);
-        assert!(matches!(
-            TypeEnvironment::new([], declarations()),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::RedefinitionWidens(_),
-                ..
-            }))
-        ));
-        let pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            declarations(),
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("structure admits");
-        assert!(matches!(
-            pending.complete(),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::RedefinitionWidens(_),
-                ..
-            }))
-        ));
-    }
-
-    /// All direct entry points retain the same safety checks and completed
-    /// effective view while the staged entry point is available.
-    #[trace("TC-909", "FR-110-AC-4")]
-    #[test]
-    fn direct_admission_entry_points_retain_refusals_and_effective_fields() {
-        type Entry =
-            fn(Vec<ObjectTypeDeclaration>, &filament_exact::Cancel) -> Admission<TypeEnvironment>;
-        let entries: [(&str, Entry); 3] = [
-            ("new", |types, _| TypeEnvironment::new([], types)),
-            ("bounded", |types, _| {
-                TypeEnvironment::bounded([], types, TypeEnvironmentLimits::default())
-            }),
-            ("bounded_with_cancel", |types, cancel| {
-                TypeEnvironment::bounded_with_cancel(
-                    [],
-                    types,
-                    TypeEnvironmentLimits::default(),
-                    cancel,
-                )
-            }),
-        ];
-        let cancel = filament_exact::Cancel::new();
-        let invalid_target = || {
-            vec![
-                ObjectTypeDeclaration::new(id(1), "Parent", vec![]),
-                ObjectTypeDeclaration::new(
-                    id(2),
-                    "Child",
-                    vec![
-                        FieldDeclaration::new("f", ValueType::Integer, Presence::Required)
-                            .with_redefines(FieldRef::new(id(1), "missing")),
-                    ],
-                )
-                .with_supertypes(vec![id(1)]),
-            ]
-        };
-        let conflict = || {
-            vec![
-                ObjectTypeDeclaration::new(
-                    id(1),
-                    "Root",
-                    vec![FieldDeclaration::new(
-                        "f",
-                        ValueType::Integer,
-                        Presence::Required,
-                    )],
-                ),
-                ObjectTypeDeclaration::new(
-                    id(2),
-                    "Left",
-                    vec![
-                        FieldDeclaration::new("f", ValueType::Integer, Presence::Required)
-                            .with_redefines(FieldRef::new(id(1), "f")),
-                    ],
-                )
-                .with_supertypes(vec![id(1)]),
-                ObjectTypeDeclaration::new(
-                    id(3),
-                    "Right",
-                    vec![
-                        FieldDeclaration::new("f", ValueType::Integer, Presence::Required)
-                            .with_redefines(FieldRef::new(id(1), "f")),
-                    ],
-                )
-                .with_supertypes(vec![id(1)]),
-                ObjectTypeDeclaration::new(id(4), "Join", vec![])
-                    .with_supertypes(vec![id(2), id(3)]),
-            ]
-        };
-        let duplicate = || {
-            vec![
-                ObjectTypeDeclaration::new(
-                    id(1),
-                    "Left",
-                    vec![FieldDeclaration::new(
-                        "f",
-                        ValueType::Integer,
-                        Presence::Required,
-                    )],
-                ),
-                ObjectTypeDeclaration::new(
-                    id(2),
-                    "Right",
-                    vec![FieldDeclaration::new(
-                        "f",
-                        ValueType::Integer,
-                        Presence::Required,
-                    )],
-                ),
-                ObjectTypeDeclaration::new(id(3), "Join", vec![])
-                    .with_supertypes(vec![id(1), id(2)]),
-            ]
-        };
-        for (name, entry) in entries {
-            assert!(
-                matches!(
-                    entry(invalid_target(), &cancel),
-                    Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        cause: DeclarationCause::RedefinitionTarget(_),
-                        ..
-                    }))
-                ),
-                "{name} must reject an invalid target"
-            );
-            assert!(
-                matches!(
-                    entry(conflict(), &cancel),
-                    Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        cause: DeclarationCause::RedefinitionConflict(_),
-                        ..
-                    }))
-                ),
-                "{name} must reject an undominated conflict"
-            );
-            assert!(
-                matches!(
-                    entry(duplicate(), &cancel),
-                    Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        cause: DeclarationCause::DuplicateMember(member), ..
-                    })) if member == "f"
-                ),
-                "{name} must reject a duplicate effective name"
-            );
-            assert!(
-                matches!(
-                    entry(
-                        parent_child(ValueType::Boolean, ValueType::Integer),
-                        &cancel
-                    ),
-                    Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                        cause: DeclarationCause::RedefinitionWidens(_),
-                        ..
-                    }))
-                ),
-                "{name} must reject widening"
-            );
-            let admitted = entry(
-                parent_child(ValueType::Integer, ValueType::Integer),
-                &cancel,
-            )
-            .expect("valid redefinition admits");
-            let field = admitted.attribute(id(2), "f").expect("effective field");
-            assert_eq!(field.identity(), FieldRef::new(id(2), "f"), "{name}");
-            assert!(field.stands_for(&FieldRef::new(id(1), "f")), "{name}");
-        }
-    }
-
-    /// The pending view keeps the parent's type and the caller's child source.
-    #[trace("TC-909", "FR-110-AC-3", "FR-110-AC-5")]
-    #[test]
-    fn pending_parent_projection_preserves_source_and_charges_budget() {
-        let cancel = filament_exact::Cancel::new();
-        let declarations = parent_child(ValueType::Integer, ValueType::Integer);
-        let direct = TypeEnvironment::new([], declarations.clone()).expect("strict admits");
-        let mut pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            declarations,
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("structure admits");
-        assert_eq!(pending.spent(), direct.spent());
-        assert_eq!(
-            pending
-                .object_types()
-                .expect("budget permits iteration")
-                .count(),
-            2
-        );
-        assert!(pending
-            .object_type(id(2))
-            .expect("budget permits lookup")
-            .is_some());
-        assert!(pending
-            .conforms(id(2), id(1))
-            .expect("budget permits ancestry read"));
-        let declared = pending.declared_field(id(2), "f").expect("own field");
-        assert_eq!(declared.field, FieldRef::new(id(2), "f"));
-        assert_eq!(declared.value_type, &ValueType::Integer);
-        assert_eq!(declared.presence, Presence::Required);
-        assert!(matches!(
-            pending.declared_field(id(2), "missing"),
-            Err(PendingFieldFailure::UnknownField)
-        ));
-        let spent = pending.spent();
-        let projected = pending
-            .parent_field(
-                id(2),
-                id(1),
-                &FieldRef::new(id(1), "f"),
-                "child.self.f",
-                17_u32,
-            )
-            .expect("parent field resolves");
-        assert_eq!(projected.field, FieldRef::new(id(1), "f"));
-        assert_eq!(projected.value_type, &ValueType::Integer);
-        assert_eq!(projected.presence, Presence::Required);
-        assert_eq!(projected.source, "child.self.f");
-        assert_eq!(projected.observation, 17);
-        assert!(pending.spent() > spent);
-        assert!(matches!(
-            pending.parent_field(id(9), id(1), &FieldRef::new(id(1), "f"), "bad.child", 19),
-            Err(PendingFieldFailure::UnknownChild(key)) if key == id(9)
-        ));
-        assert!(matches!(
-            pending.parent_field(id(2), id(2), &FieldRef::new(id(1), "f"), "bad.parent", 20),
-            Err(PendingFieldFailure::NotImmediateParent { child, parent })
-                if child == id(2) && parent == id(2)
-        ));
-        assert!(matches!(
-            pending.parent_field(id(2), id(1), &FieldRef::new(id(1), "missing"), "child.self.missing", 18),
-            Err(PendingFieldFailure::UnknownTarget(target)) if target == FieldRef::new(id(1), "missing")
-        ));
-        let completed = pending.complete().expect("completion admits");
-        assert!(completed.spent() > direct.spent());
-        assert_eq!(completed, direct);
-        let expected = direct.attribute(id(2), "f").expect("direct slot");
-        let actual = completed.attribute(id(2), "f").expect("staged slot");
-        assert_eq!(actual.identity(), expected.identity());
-        assert_eq!(actual.field().value_type(), expected.field().value_type());
-        assert!(actual.stands_for(&FieldRef::new(id(1), "f")));
-        let other_cancel = filament_exact::Cancel::new();
-        let pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            parent_child(ValueType::Integer, ValueType::Integer),
-            TypeEnvironmentLimits::default(),
-            &other_cancel,
-        )
-        .expect("structure admits before cancellation");
-        other_cancel.cancel(filament_exact::CancelCause::Requested);
-        assert!(matches!(
-            pending.complete(),
-            Err(EnvironmentFailure::Limit(found)) if found.kind() == EnvironmentLimitKind::WorkUnits
-        ));
-        assert_eq!(
-            other_cancel.tripped(),
-            Some(filament_exact::CancelCause::Requested)
-        );
-        let original = filament_exact::Cancel::new();
-        let shared = original.clone();
-        let mut pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            parent_child(ValueType::Integer, ValueType::Integer),
-            TypeEnvironmentLimits::default(),
-            &original,
-        )
-        .expect("structure admits");
-        drop(original);
-        shared.cancel(filament_exact::CancelCause::Requested);
-        assert!(matches!(
-            pending.declared_field(id(2), "f"),
-            Err(PendingFieldFailure::Limit(found)) if found.kind() == EnvironmentLimitKind::WorkUnits
-        ));
-        assert_eq!(
-            shared.tripped(),
-            Some(filament_exact::CancelCause::Requested)
-        );
-    }
-
-    /// Pending declaration reads expose only a type's own field, not an
-    /// inherited effective attribute or an evaluator entry point.
-    #[trace("TC-909", "FR-110-AC-5", "FR-110-AC-6")]
-    #[test]
-    fn pending_declared_field_does_not_resolve_inheritance() {
-        let cancel = filament_exact::Cancel::new();
-        let mut pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            [
-                ObjectTypeDeclaration::new(
-                    id(1),
-                    "Parent",
-                    vec![FieldDeclaration::new(
-                        "inherited",
-                        ValueType::Boolean,
-                        Presence::Required,
-                    )],
-                ),
-                ObjectTypeDeclaration::new(
-                    id(2),
-                    "Child",
-                    vec![FieldDeclaration::new(
-                        "own",
-                        ValueType::Integer,
-                        Presence::Optional,
-                    )],
-                )
-                .with_supertypes(vec![id(1)]),
-            ],
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("declarations admit");
-        let own = pending
-            .declared_field(id(2), "own")
-            .expect("own declaration");
-        assert_eq!(own.field, FieldRef::new(id(2), "own"));
-        assert_eq!(own.presence, Presence::Optional);
-        assert!(matches!(
-            pending.declared_field(id(2), "inherited"),
-            Err(PendingFieldFailure::UnknownField)
-        ));
-        assert!(matches!(
-            pending.declared_field(id(9), "own"),
-            Err(PendingFieldFailure::UnknownObjectType(key)) if key == id(9)
-        ));
-        assert_eq!(
-            pending
-                .object_type(id(2))
-                .expect("budget permits lookup")
-                .expect("child")
-                .attributes()
-                .len(),
-            1
-        );
-    }
-
-    /// Every restricted declaration read shares the admission meter and
-    /// observes cancellation, including reads that expose an iterator.
-    #[trace("TC-909", "FR-110-AC-2", "FR-110-AC-3", "FR-110-AC-5")]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "test supplies a checked composite identity"
-    )]
-    #[test]
-    fn pending_declaration_reads_charge_and_observe_cancellation() {
-        let cancel = filament_exact::Cancel::new();
-        let declarations = parent_child(ValueType::Integer, ValueType::Integer);
-        let baseline = TypeEnvironment::stage_model_with_cancel(
-            [],
-            declarations.clone(),
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("structure admits")
-        .spent();
-        let limits = TypeEnvironmentLimits {
-            work_units: baseline + 1,
-            ..TypeEnvironmentLimits::default()
-        };
-        let mut pending =
-            TypeEnvironment::stage_model_with_cancel([], declarations, limits, &cancel)
-                .expect("structure fits exactly before pending reads");
-        assert!(pending
-            .object_type(id(2))
-            .expect("first read fits")
-            .is_some());
-        assert_eq!(pending.spent(), baseline + 1);
-        assert!(matches!(
-            pending.conforms(id(2), id(1)),
-            Err(PendingFieldFailure::Limit(limit))
-                if limit.kind() == EnvironmentLimitKind::WorkUnits
-                    && limit.configured_bound() == baseline + 1
-                    && limit.actual() == u128::from(baseline + 2)
-        ));
-        assert_eq!(pending.spent(), baseline + 1);
-
-        let mut pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            parent_child(ValueType::Integer, ValueType::Integer),
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("structure admits");
-        let before = pending.spent();
-        assert_eq!(pending.object_types().expect("iteration fits").count(), 2);
-        assert_eq!(pending.spent(), before + 3);
-        cancel.cancel(filament_exact::CancelCause::Requested);
-        assert!(matches!(
-            pending.composite(crate::test_identity::node(1)),
-            Err(PendingFieldFailure::Limit(_))
-        ));
-        assert!(matches!(
-            pending.composites(),
-            Err(PendingFieldFailure::Limit(_))
-        ));
-        assert!(matches!(
-            pending.object_type(id(2)),
-            Err(PendingFieldFailure::Limit(_))
-        ));
-        assert!(matches!(
-            pending.object_types(),
-            Err(PendingFieldFailure::Limit(_))
-        ));
-        assert!(matches!(
-            pending.conforms(id(2), id(1)),
-            Err(PendingFieldFailure::Limit(_))
-        ));
-        assert_eq!(pending.spent(), before + 3);
-    }
-
-    /// A pending lineage lookup spends for the traversal, so repeated lookups
-    /// cannot scan a large field table under a one-unit allowance.
-    #[trace("TC-909", "FR-110-AC-2", "FR-110-AC-5")]
-    #[test]
-    fn pending_parent_field_charges_each_scanned_entry() {
-        let cancel = filament_exact::Cancel::new();
-        let declarations = parent_child(ValueType::Integer, ValueType::Integer);
-        let baseline = TypeEnvironment::stage_model_with_cancel(
-            [],
-            declarations.clone(),
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("structure admits")
-        .spent();
-        let mut pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            declarations,
-            TypeEnvironmentLimits {
-                work_units: baseline + 2,
-                ..TypeEnvironmentLimits::default()
-            },
-            &cancel,
-        )
-        .expect("staging leaves two units");
-        assert!(matches!(
-            pending.parent_field(id(2), id(1), &FieldRef::new(id(1), "f"), "source", 1_u8),
-            Err(PendingFieldFailure::Limit(limit))
-                if limit.kind() == EnvironmentLimitKind::WorkUnits
-                    && limit.configured_bound() == baseline + 2
-                    && limit.actual() == u128::from(baseline + 3)
-        ));
-        assert_eq!(pending.spent(), baseline + 2);
-    }
-
-    /// Each selected immediate parent resolves one proper-ancestor target
-    /// through its own private slot lineage.
-    #[trace("TC-909", "FR-110-AC-3", "FR-110-AC-5")]
-    #[test]
-    fn proper_ancestor_target_uses_selected_immediate_parent_slot() {
-        let cancel = filament_exact::Cancel::new();
-        let target = FieldRef::new(id(1), "x");
-        let types = vec![
-            ObjectTypeDeclaration::new(
-                id(1),
-                "A",
-                vec![FieldDeclaration::new(
-                    "x",
-                    ValueType::Integer,
-                    Presence::Required,
-                )],
-            ),
-            ObjectTypeDeclaration::new(
-                id(2),
-                "B1",
-                vec![
-                    FieldDeclaration::new("y", ValueType::Integer, Presence::Required)
-                        .with_redefines(target.clone()),
-                ],
-            )
-            .with_supertypes(vec![id(1)]),
-            ObjectTypeDeclaration::new(
-                id(3),
-                "B2",
-                vec![
-                    FieldDeclaration::new("z", ValueType::Integer, Presence::Required)
-                        .with_redefines(target.clone()),
-                ],
-            )
-            .with_supertypes(vec![id(1)]),
-            ObjectTypeDeclaration::new(
-                id(4),
-                "C",
-                vec![
-                    FieldDeclaration::new("w", ValueType::Integer, Presence::Required)
-                        .with_redefines(target.clone()),
-                ],
-            )
-            .with_supertypes(vec![id(2), id(3)]),
-        ];
-        let mut pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            types,
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("C dominates both parent redefinitions");
-        let initial = pending.spent();
-        let left = pending
-            .parent_field(id(4), id(2), &target, "C.self.w", 1_u8)
-            .expect("B1 lineage resolves");
-        assert_eq!(left.field, FieldRef::new(id(2), "y"));
-        assert_eq!(left.value_type, &ValueType::Integer);
-        assert_eq!(left.presence, Presence::Required);
-        assert_eq!(left.source, "C.self.w");
-        assert_eq!(left.observation, 1);
-        let right = pending
-            .parent_field(id(4), id(3), &target, "C.self.w", 2_u8)
-            .expect("B2 lineage resolves");
-        assert_eq!(right.field, FieldRef::new(id(3), "z"));
-        assert_eq!(right.source, "C.self.w");
-        assert_eq!(right.observation, 2);
-        assert!(pending.spent() > initial + 2);
-        assert!(matches!(
-            pending.parent_field(id(4), id(1), &target, "C.self.w", 3_u8),
-            Err(PendingFieldFailure::NotImmediateParent { child, parent })
-                if child == id(4) && parent == id(1)
-        ));
-        assert!(matches!(
-            pending.parent_field(id(4), id(2), &FieldRef::new(id(3), "z"), "C.self.w", 4_u8),
-            Err(PendingFieldFailure::UnknownTarget(missing)) if missing == FieldRef::new(id(3), "z")
-        ));
-        let completed = pending.complete().expect("safe slots complete");
-        assert_eq!(
-            completed.attribute(id(4), "w").expect("C slot").identity(),
-            FieldRef::new(id(4), "w")
-        );
-    }
-
-    /// The parent projection must not substitute the child's narrowed type
-    /// or required presence for the selected parent's declaration.
-    #[trace("TC-909", "FR-110-AC-5")]
-    #[test]
-    fn pending_parent_projection_retains_distinct_parent_type_and_presence() {
-        let cancel = filament_exact::Cancel::new();
-        let target = FieldRef::new(id(1), "f");
-        let declarations = [
-            ObjectTypeDeclaration::new(
-                id(1),
-                "Parent",
-                vec![FieldDeclaration::new(
-                    "f",
-                    ValueType::Reference(id(3)),
-                    Presence::Optional,
-                )],
-            ),
-            ObjectTypeDeclaration::new(
-                id(2),
-                "Child",
-                vec![
-                    FieldDeclaration::new("f", ValueType::Reference(id(4)), Presence::Required)
-                        .with_redefines(target.clone()),
-                ],
-            )
-            .with_supertypes(vec![id(1)]),
-            ObjectTypeDeclaration::new(id(3), "Target", vec![]),
-            ObjectTypeDeclaration::new(id(4), "Subtype", vec![]).with_supertypes(vec![id(3)]),
-        ];
-        let mut pending = TypeEnvironment::stage_model_with_cancel(
-            [],
-            declarations,
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("narrowed declaration is structurally valid");
-        let child = pending
-            .declared_field(id(2), "f")
-            .expect("child declaration");
-        assert_eq!(child.value_type, &ValueType::Reference(id(4)));
-        assert_eq!(child.presence, Presence::Required);
-        let projected = pending
-            .parent_field(id(2), id(1), &target, "C.self.f", 41_u8)
-            .expect("parent lineage resolves");
-        assert_eq!(projected.field, target);
-        assert_eq!(projected.value_type, &ValueType::Reference(id(3)));
-        assert_eq!(projected.presence, Presence::Optional);
-        assert_eq!(projected.source, "C.self.f");
-        assert_eq!(projected.observation, 41);
-    }
-
-    /// The same structural and resource refusals precede the caller verdict.
-    #[trace("TC-909", "FR-110-AC-2", "FR-110-AC-6")]
-    #[test]
-    fn staged_structural_and_resource_failures_keep_typed_causes() {
-        let cancel = filament_exact::Cancel::new();
-        let unknown_member = [ObjectTypeDeclaration::new(
-            id(1),
-            "UnknownMember",
-            vec![FieldDeclaration::new(
-                "f",
-                ValueType::Reference(id(9)),
-                Presence::Required,
-            )],
-        )];
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel(
-                [],
-                unknown_member,
-                TypeEnvironmentLimits::default(),
-                &cancel
-            ),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::Type(IllTypedCause::TypeMismatch),
-                ..
-            }))
-        ));
-        let missing_supertype =
-            [ObjectTypeDeclaration::new(id(1), "Missing", vec![]).with_supertypes(vec![id(9)])];
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel(
-                [], missing_supertype, TypeEnvironmentLimits::default(), &cancel
-            ),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::UnknownObjectType(key), ..
-            })) if key == id(9)
-        ));
-        let supertype_cycle = [
-            ObjectTypeDeclaration::new(id(1), "A", vec![]).with_supertypes(vec![id(2)]),
-            ObjectTypeDeclaration::new(id(2), "B", vec![]).with_supertypes(vec![id(1)]),
-        ];
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel(
-                [], supertype_cycle, TypeEnvironmentLimits::default(), &cancel
-            ),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::GeneralizationCycle { cycle }, ..
-            })) if cycle.len() == 3 && cycle.first() == cycle.last()
-        ));
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "test supplies checked composite identities"
-        )]
-        let composite_key = crate::test_identity::node(17);
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "test supplies checked composite identities"
-        )]
-        let other_composite_key = crate::test_identity::node(18);
-        let composite_cycle = [
-            CompositeDeclaration::new(composite_key.clone(), "A", CompositeShape::Tuple(vec![]))
-                .with_supertypes(vec![other_composite_key.clone()]),
-            CompositeDeclaration::new(
-                other_composite_key.clone(),
-                "B",
-                CompositeShape::Tuple(vec![]),
-            )
-            .with_supertypes(vec![composite_key.clone()]),
-        ];
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel(
-                composite_cycle, [], TypeEnvironmentLimits::default(), &cancel
-            ),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::CompositeGeneralizationCycle { cycle }, ..
-            })) if cycle.len() == 3 && cycle.first() == cycle.last()
-        ));
-        let bad_target = vec![
-            ObjectTypeDeclaration::new(
-                id(2),
-                "Child",
-                vec![
-                    FieldDeclaration::new("f", ValueType::Integer, Presence::Required)
-                        .with_redefines(FieldRef::new(id(1), "missing")),
-                ],
-            )
-            .with_supertypes(vec![id(1)]),
-            ObjectTypeDeclaration::new(id(1), "Parent", vec![]),
-        ];
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel(
-                [],
-                bad_target,
-                TypeEnvironmentLimits::default(),
-                &cancel
-            ),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::RedefinitionTarget(_),
-                ..
-            }))
-        ));
-        let mut unrelated = parent_child(ValueType::Reference(id(5)), ValueType::Reference(id(3)));
-        unrelated.push(ObjectTypeDeclaration::new(id(3), "Target", vec![]));
-        unrelated.push(ObjectTypeDeclaration::new(id(5), "Other", vec![]));
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel(
-                [],
-                unrelated,
-                TypeEnvironmentLimits::default(),
-                &cancel
-            )
-            .expect("unrelated structure admits")
-            .complete(),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::RedefinitionWidens(_),
-                ..
-            }))
-        ));
-        let limit = TypeEnvironmentLimits {
-            ancestor_steps: 0,
-            ..TypeEnvironmentLimits::default()
-        };
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel([], parent_child(ValueType::Integer, ValueType::Integer), limit, &cancel),
-            Err(EnvironmentFailure::Limit(found)) if found.kind() == EnvironmentLimitKind::AncestorSteps
-        ));
-        let one_edge = TypeEnvironmentLimits {
-            ancestor_steps: 1,
-            ..TypeEnvironmentLimits::default()
-        };
-        assert!(TypeEnvironment::stage_model_with_cancel(
-            [],
-            parent_child(ValueType::Integer, ValueType::Integer),
-            one_edge,
-            &cancel
-        )
-        .is_ok());
-        let conflict = vec![
-            ObjectTypeDeclaration::new(
-                id(1),
-                "Root",
-                vec![FieldDeclaration::new(
-                    "f",
-                    ValueType::Integer,
-                    Presence::Required,
-                )],
-            ),
-            ObjectTypeDeclaration::new(
-                id(2),
-                "Left",
-                vec![
-                    FieldDeclaration::new("f", ValueType::Integer, Presence::Required)
-                        .with_redefines(FieldRef::new(id(1), "f")),
-                ],
-            )
-            .with_supertypes(vec![id(1)]),
-            ObjectTypeDeclaration::new(
-                id(3),
-                "Right",
-                vec![
-                    FieldDeclaration::new("f", ValueType::Integer, Presence::Required)
-                        .with_redefines(FieldRef::new(id(1), "f")),
-                ],
-            )
-            .with_supertypes(vec![id(1)]),
-            ObjectTypeDeclaration::new(id(4), "Join", vec![]).with_supertypes(vec![id(2), id(3)]),
-        ];
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel(
-                [],
-                conflict,
-                TypeEnvironmentLimits::default(),
-                &cancel
-            ),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::RedefinitionConflict(_),
-                ..
-            }))
-        ));
-        let duplicate = vec![
-            ObjectTypeDeclaration::new(
-                id(1),
-                "Left",
-                vec![FieldDeclaration::new(
-                    "f",
-                    ValueType::Integer,
-                    Presence::Required,
-                )],
-            ),
-            ObjectTypeDeclaration::new(
-                id(2),
-                "Right",
-                vec![FieldDeclaration::new(
-                    "f",
-                    ValueType::Integer,
-                    Presence::Required,
-                )],
-            ),
-            ObjectTypeDeclaration::new(id(3), "Join", vec![]).with_supertypes(vec![id(1), id(2)]),
-        ];
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel([], duplicate, TypeEnvironmentLimits::default(), &cancel),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::DuplicateMember(name), ..
-            })) if name == "f"
-        ));
-        let limit = TypeEnvironmentLimits {
-            work_units: 0,
-            ..TypeEnvironmentLimits::default()
-        };
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel([], parent_child(ValueType::Integer, ValueType::Integer), limit, &cancel),
-            Err(EnvironmentFailure::Limit(found)) if found.kind() == EnvironmentLimitKind::WorkUnits && found.configured_bound() == 0 && found.actual() > 0
-        ));
-        let baseline_spent = TypeEnvironment::stage_model_with_cancel(
-            [],
-            parent_child(ValueType::Integer, ValueType::Integer),
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("staging admits")
-        .spent();
-        assert!(TypeEnvironment::stage_model_with_cancel(
-            [],
-            parent_child(ValueType::Integer, ValueType::Integer),
-            TypeEnvironmentLimits {
-                work_units: baseline_spent,
-                ..TypeEnvironmentLimits::default()
-            },
-            &cancel,
-        )
-        .is_ok());
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel(
-                [], parent_child(ValueType::Integer, ValueType::Integer),
-                TypeEnvironmentLimits { work_units: baseline_spent - 1, ..TypeEnvironmentLimits::default() },
-                &cancel,
-            ),
-            Err(EnvironmentFailure::Limit(found))
-                if found.kind() == EnvironmentLimitKind::WorkUnits
-                    && found.configured_bound() == baseline_spent - 1
-                    && found.actual() == u128::from(baseline_spent)
-        ));
-        let cancelled = filament_exact::Cancel::new();
-        cancelled.cancel(filament_exact::CancelCause::Requested);
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel([], parent_child(ValueType::Integer, ValueType::Integer), TypeEnvironmentLimits::default(), &cancelled),
-            Err(EnvironmentFailure::Limit(found)) if found.kind() == EnvironmentLimitKind::WorkUnits
-        ));
-        assert_eq!(
-            cancelled.tripped(),
-            Some(filament_exact::CancelCause::Requested)
-        );
-    }
-
-    /// A proper reference subtype is safe for the completed parent slot.
-    #[trace("TC-909", "FR-110-AC-7")]
-    #[test]
-    fn reference_redefinition_accepts_only_subtype_and_preserves_identity() {
-        let cancel = filament_exact::Cancel::new();
-        let declarations = || {
-            let mut types = parent_child(ValueType::Reference(id(4)), ValueType::Reference(id(3)));
-            types.push(ObjectTypeDeclaration::new(id(3), "Target", vec![]));
-            types.push(
-                ObjectTypeDeclaration::new(id(4), "Subtype", vec![]).with_supertypes(vec![id(3)]),
-            );
-            types.push(ObjectTypeDeclaration::new(id(5), "Unrelated", vec![]));
-            types
-        };
-        let completed = TypeEnvironment::stage_model_with_cancel(
-            [],
-            declarations(),
-            TypeEnvironmentLimits::default(),
-            &cancel,
-        )
-        .expect("structure admits")
-        .complete()
-        .expect("subtype safety admits");
-        let reference = Value::Reference(ObjectReference::new(
-            crate::test_identity::universe(7),
-            id(4),
-            ObjectId::new("object").expect("identity"),
-        ));
-        let parent_field = completed.attribute(id(1), "f").expect("parent field");
-        let child_field = completed
-            .attribute(id(2), "f")
-            .expect("effective child field");
-        assert_eq!(
-            parent_field.field().value_type(),
-            &ValueType::Reference(id(3))
-        );
-        assert_eq!(
-            child_field.field().value_type(),
-            &ValueType::Reference(id(4))
-        );
-        assert!(child_field.stands_for(&FieldRef::new(id(1), "f")));
-        assert!(completed
-            .admits(parent_field.field().value_type(), &reference)
-            .expect("admission reserves storage"));
-        assert!(completed
-            .admits(child_field.field().value_type(), &reference)
-            .expect("admission reserves storage"));
-        let unrelated = Value::Reference(ObjectReference::new(
-            crate::test_identity::universe(7),
-            id(5),
-            ObjectId::new("other").expect("identity"),
-        ));
-        assert!(!completed
-            .admits(parent_field.field().value_type(), &unrelated)
-            .expect("admission reserves storage"));
-        let Value::Reference(actual) = reference else {
-            panic!("reference fixture")
-        };
-        assert_eq!(actual.object_type(), &id(4));
-        let mut reversed = parent_child(ValueType::Reference(id(3)), ValueType::Reference(id(4)));
-        reversed.push(ObjectTypeDeclaration::new(id(3), "Target", vec![]));
-        reversed.push(
-            ObjectTypeDeclaration::new(id(4), "Subtype", vec![]).with_supertypes(vec![id(3)]),
-        );
-        assert!(matches!(
-            TypeEnvironment::stage_model_with_cancel(
-                [],
-                reversed,
-                TypeEnvironmentLimits::default(),
-                &cancel
-            )
-            .expect("reverse structure admits")
-            .complete(),
-            Err(EnvironmentFailure::Refused(InvalidDeclaration {
-                cause: DeclarationCause::RedefinitionWidens(_),
-                ..
-            }))
-        ));
-    }
-}
-
-#[cfg(test)]
-mod ancestor_steps_tests {
+mod tests {
     use alloc::format;
 
+    use filament_exact::{
+        Cancel, CancelCause, Integer, Needed, PhysicalStop, StorageClass, ValueLimits,
+    };
     use ix_trace_rs::trace;
 
     use super::*;
+
+    fn limits() -> ValueLimits {
+        ValueLimits {
+            integer_bits: 4096,
+            decimal_digits: 4096,
+            scale_expansion: 4096,
+            text_input_bytes: 4096,
+            text_scalars: 4096,
+            normalized_scalars: 4096,
+            unit_edges: 4096,
+            value_occurrences: 4096,
+        }
+    }
+
+    fn bounds(cancel: &Cancel) -> Bounds {
+        Bounds::new(limits(), cancel.clone())
+    }
+
+    fn storage(bytes: u64) -> StorageBudget {
+        StorageBudget::new(StorageClass::Workspace, bytes)
+    }
 
     #[allow(
         clippy::disallowed_methods,
@@ -9921,22 +6169,27 @@ mod ancestor_steps_tests {
     }
 
     fn admit(types: Vec<ObjectTypeDeclaration>, ancestor_steps: u64) -> Admission<TypeEnvironment> {
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
         TypeEnvironment::bounded(
             [],
             types,
-            TypeEnvironmentLimits {
-                ancestor_steps,
-                ..TypeEnvironmentLimits::default()
-            },
+            TypeEnvironmentLimits { ancestor_steps },
+            &bounds(&cancel),
+            &storage,
         )
     }
 
+    fn chain() -> Vec<ObjectTypeDeclaration> {
+        vec![
+            object(1, &[]),
+            object(2, &[1]),
+            object(3, &[2]),
+            object(4, &[3]),
+        ]
+    }
+
     /// FSL FR-082-AC-6: `ancestor_steps` counts `supertypes` edges over a
-    /// type's closure, never its types or its chain depth. A diamond
-    /// `D -> B, C, A; B -> A; C -> A` has five edges over four types and no
-    /// chain longer than two, so it admits at 5 and stops at 4. The refusal
-    /// names the ceiling and, as its actual counter, the ceiling plus one:
-    /// the edge the walk would stop at.
+    /// type's closure, never its types or its chain depth.
     #[trace("TC-220", "FR-082-AC-6")]
     #[test]
     fn ancestor_steps_counts_the_closure_edges_not_the_types_or_the_depth() {
@@ -9949,7 +6202,8 @@ mod ancestor_steps_tests {
             ]
         };
         assert!(admit(diamond(), 5).is_ok());
-        let Err(EnvironmentFailure::Limit(limit)) = admit(diamond(), 4) else {
+        let Err(EnvironmentError::Failure(EnvironmentFailure::Limit(limit))) = admit(diamond(), 4)
+        else {
             panic!("four edges are fewer than the diamond's five");
         };
         assert_eq!(limit.kind(), EnvironmentLimitKind::AncestorSteps);
@@ -9961,18 +6215,10 @@ mod ancestor_steps_tests {
     #[trace("TC-220", "FR-082-AC-6")]
     #[test]
     fn a_chain_of_n_edges_admits_at_n_and_stops_at_n_minus_one() {
-        let chain = || {
-            vec![
-                object(1, &[]),
-                object(2, &[1]),
-                object(3, &[2]),
-                object(4, &[3]),
-            ]
-        };
         assert!(admit(chain(), 3).is_ok());
         assert!(matches!(
             admit(chain(), 2),
-            Err(EnvironmentFailure::Limit(limit)) if limit.actual() == 3
+            Err(EnvironmentError::Failure(EnvironmentFailure::Limit(limit))) if limit.actual() == 3
         ));
     }
 
@@ -9982,1404 +6228,217 @@ mod ancestor_steps_tests {
     fn the_default_ceiling_is_sixteen_million_edges() {
         assert_eq!(TypeEnvironmentLimits::default().ancestor_steps, 16_777_216);
     }
-}
 
-#[cfg(test)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the fixtures supply checked declaration identities without minting them in production"
-)]
-mod nested_conformance_tests {
-    use super::*;
-    use crate::supplied_membership::MembershipEvent;
-    use filament_exact::{
-        form, from_admitted, CollectionKind, CollectionType, ObjectId, ObjectReference,
-        OptionValue, ScalarLimits,
-    };
-    use ix_trace_rs::trace;
-
-    /// The chain `P <- M <- C` (so `C` is a grandchild of `P`), the
-    /// unrelated `U` (each a record with one `label` field), a record and a
-    /// tuple holding `P` members, and a parent/child object-type pair.
-    struct Fixture {
-        types: TypeEnvironment,
-        p: NodeKey,
-        m: NodeKey,
-        c: NodeKey,
-        u: NodeKey,
-        holder_record: NodeKey,
-        holder_tuple: NodeKey,
-        parent_object: EffectiveId,
-        child_object: EffectiveId,
-        stranger_object: EffectiveId,
-    }
-
-    fn fixture() -> Fixture {
-        let [p, m, c, u, holder_record, holder_tuple] =
-            [41, 42, 43, 44, 51, 52].map(crate::test_identity::node);
-        let [parent_object, child_object, stranger_object] =
-            [71, 72, 73].map(crate::test_identity::effective);
-        let record = |key, name: &str, supertypes: Vec<NodeKey>| {
-            CompositeDeclaration::new(
-                key,
-                name,
-                CompositeShape::Record(vec![FieldDeclaration::new(
-                    "label",
-                    ValueType::String,
-                    Presence::Required,
-                )]),
-            )
-            .with_supertypes(supertypes)
-        };
-        let parent = ValueType::Composite(p.clone());
-        let object = |key, name: &str, supertypes: Vec<EffectiveId>| {
-            ObjectTypeDeclaration::new(key, name, vec![]).with_supertypes(supertypes)
-        };
-        let types = TypeEnvironment::new(
-            [
-                record(p.clone(), "P", vec![]),
-                record(m.clone(), "M", vec![p.clone()]),
-                record(c.clone(), "C", vec![m.clone()]),
-                record(u.clone(), "U", vec![]),
-                CompositeDeclaration::new(
-                    holder_record.clone(),
-                    "HolderRecord",
-                    CompositeShape::Record(vec![
-                        FieldDeclaration::new("member", parent.clone(), Presence::Required),
-                        FieldDeclaration::new(
-                            "maybe",
-                            ValueType::option(parent.clone()),
-                            Presence::Optional,
-                        ),
-                    ]),
-                ),
-                CompositeDeclaration::new(
-                    holder_tuple.clone(),
-                    "HolderTuple",
-                    CompositeShape::Tuple(vec![parent]),
-                ),
-            ],
-            [
-                object(parent_object.clone(), "ParentObject", vec![]),
-                object(
-                    child_object.clone(),
-                    "ChildObject",
-                    vec![parent_object.clone()],
-                ),
-                object(stranger_object.clone(), "StrangerObject", vec![]),
-            ],
-        )
-        .expect("acyclic ancestry admits");
-        Fixture {
-            types,
-            p,
-            m,
-            c,
-            u,
-            holder_record,
-            holder_tuple,
-            parent_object,
-            child_object,
-            stranger_object,
+    /// `EnvironmentFailure` holds no stop, work-unit or storage arm: this
+    /// match is exhaustive over exactly the refusal and the structural limit.
+    #[trace("FR-113-AC-16")]
+    #[test]
+    fn environment_failure_has_only_refusal_and_limit() {
+        let failure = EnvironmentFailure::Limit(EnvironmentLimit::new(
+            EnvironmentLimitKind::AncestorSteps,
+            1,
+            2,
+        ));
+        match failure {
+            EnvironmentFailure::Refused(_) | EnvironmentFailure::Limit(_) => {}
+        }
+        match EnvironmentLimitKind::AncestorSteps {
+            EnvironmentLimitKind::AncestorSteps => {}
         }
     }
 
-    fn big_meter() -> Meter {
-        Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 1024,
-            projection_bytes: 0,
-        })
-    }
-
-    impl Fixture {
-        fn value(&self, key: NodeKey, label: &str) -> Value {
-            self.types
-                .record(
-                    key,
-                    vec![("label", FieldValue::Present(Value::String(label.into())))],
+    /// A handle cancelled before entry stops `bounded` and `stage_model` with
+    /// the handle's own cause, for both causes, and never as a limit.
+    /// Declaration admission has no caller callback to trip a handle from, so
+    /// a mid-list cancellation has no deterministic injection point here.
+    #[trace("FR-137-AC-5")]
+    #[test]
+    fn admission_entry_reports_a_pre_cancelled_handle_unchanged() {
+        for cause in [CancelCause::Requested, CancelCause::Deadline] {
+            let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+            let bounds = bounds(&cancel);
+            cancel.cancel(cause);
+            let stop = Stop::Cancelled { cause };
+            assert_eq!(
+                TypeEnvironment::bounded(
+                    [],
+                    chain(),
+                    TypeEnvironmentLimits::default(),
+                    &bounds,
+                    &storage
                 )
-                .expect("record fixture matches its declared shape")
-        }
-    }
-
-    /// An `Option<payload_type>` built by the trusted constructor.
-    fn option(payload_type: ValueType, payload: Option<Value>) -> Value {
-        OptionValue::from_admitted(payload_type, payload)
-    }
-
-    fn collection_type(kind: CollectionKind, element: ValueType) -> CollectionType {
-        CollectionType::new(kind, element, None)
-    }
-
-    /// A collection of `element` built by the trusted constructor.
-    fn collection(kind: CollectionKind, element: ValueType, elements: Vec<Value>) -> Value {
-        from_admitted(collection_type(kind, element), elements)
-    }
-
-    fn collection_kinds() -> [CollectionKind; 4] {
-        [
-            CollectionKind::Sequence,
-            CollectionKind::Set,
-            CollectionKind::Bag,
-            CollectionKind::OrderedSet,
-        ]
-    }
-
-    fn key_of(value: &Value) -> NodeKey {
-        let Value::Composite(composite) = value else {
-            panic!("expected a composite value");
-        };
-        composite.declaration().clone()
-    }
-
-    /// A container of `P` holding a conforming descendant is admitted and
-    /// keeps the descendant's key.
-    #[trace("TC-913", "FR-113-AC-3")]
-    #[test]
-    fn container_of_parent_admits_conforming_descendants() {
-        let fx = fixture();
-        let parent = ValueType::Composite(fx.p.clone());
-        let child = fx.value(fx.c.clone(), "child");
-        let intermediate = fx.value(fx.m.clone(), "intermediate");
-
-        let present = option(parent.clone(), Some(child.clone()));
-        assert!(fx
-            .types
-            .admits(&ValueType::option(parent.clone()), &present)
-            .expect("admission reserves storage"));
-
-        for kind in collection_kinds() {
-            let value = collection(
-                kind,
-                parent.clone(),
-                vec![intermediate.clone(), child.clone()],
+                .err(),
+                Some(EnvironmentError::Stopped(stop.clone()))
             );
-            let declared = ValueType::collection(collection_type(kind, parent.clone()));
-            assert!(
-                fx.types
-                    .admits(&declared, &value)
-                    .expect("admission reserves storage"),
-                "{kind:?} of P"
-            );
-        }
-        // The top-level `C` at `P` and `M` already passes.
-        assert!(fx
-            .types
-            .admits(&parent, &child)
-            .expect("admission reserves storage"));
-        assert!(fx
-            .types
-            .admits(&ValueType::Composite(fx.m.clone()), &child)
-            .expect("admission reserves storage"));
-    }
-
-    /// A nonconforming element or payload, a reversed slot and a
-    /// retyped container are all refused.
-    #[trace("TC-913", "FR-113-AC-3")]
-    #[test]
-    fn container_of_parent_refuses_nonconforming_contents_and_covariance() {
-        let fx = fixture();
-        let parent = ValueType::Composite(fx.p.clone());
-        let child_type = ValueType::Composite(fx.c.clone());
-        let intermediate_type = ValueType::Composite(fx.m.clone());
-        let unrelated = fx.value(fx.u.clone(), "unrelated");
-        let child = fx.value(fx.c.clone(), "child");
-        let plain = fx.value(fx.p.clone(), "parent");
-
-        // `U` inside `Option<P>` and every collection kind of `P`.
-        let option_of_unrelated = option(parent.clone(), Some(unrelated.clone()));
-        assert!(!fx
-            .types
-            .admits(&ValueType::option(parent.clone()), &option_of_unrelated)
-            .expect("admission reserves storage"));
-        for kind in collection_kinds() {
-            let value = collection(kind, parent.clone(), vec![unrelated.clone()]);
-            let declared = ValueType::collection(collection_type(kind, parent.clone()));
-            assert!(
-                !fx.types
-                    .admits(&declared, &value)
-                    .expect("admission reserves storage"),
-                "{kind:?} of P holding U"
-            );
-        }
-
-        // A `P` inside a container recorded and declared at `C` or `M`.
-        for slot in [&child_type, &intermediate_type] {
-            let held = option(slot.clone(), Some(plain.clone()));
-            assert!(!fx
-                .types
-                .admits(&ValueType::option(slot.clone()), &held)
-                .expect("admission reserves storage"));
-            for kind in collection_kinds() {
-                let value = collection(kind, slot.clone(), vec![plain.clone()]);
-                let declared = ValueType::collection(collection_type(kind, slot.clone()));
-                assert!(
-                    !fx.types
-                        .admits(&declared, &value)
-                        .expect("admission reserves storage"),
-                    "{kind:?} of {slot:?}"
-                );
-            }
-        }
-
-        // No covariance: `Option<C>` and `Sequence<C>` values at `P` slots.
-        let option_of_child = option(child_type.clone(), Some(child.clone()));
-        assert!(!fx
-            .types
-            .admits(&ValueType::option(parent.clone()), &option_of_child)
-            .expect("admission reserves storage"));
-        let sequence_of_child = collection(
-            CollectionKind::Sequence,
-            child_type.clone(),
-            vec![child.clone()],
-        );
-        let sequence_of_parent =
-            ValueType::collection(collection_type(CollectionKind::Sequence, parent.clone()));
-        assert!(!fx
-            .types
-            .admits(&sequence_of_parent, &sequence_of_child)
-            .expect("admission reserves storage"));
-        // A collection kind never converts to another.
-        let set_of_child_in_parent =
-            collection(CollectionKind::Set, parent.clone(), vec![child.clone()]);
-        assert!(!fx
-            .types
-            .admits(&sequence_of_parent, &set_of_child_in_parent)
-            .expect("admission reserves storage"));
-    }
-
-    /// Nesting goes as deep as the value does, and one `U` among conforming
-    /// elements refuses the whole value.
-    #[trace("TC-913", "FR-113-AC-4")]
-    #[test]
-    fn nested_option_sequence_option_admits_by_conformance() {
-        let fx = fixture();
-        let parent = ValueType::Composite(fx.p.clone());
-        let inner_option = ValueType::option(parent.clone());
-        let sequence = collection_type(CollectionKind::Sequence, inner_option.clone());
-        let declared = ValueType::option(ValueType::collection(sequence.clone()));
-        let build = |elements: Vec<Value>| {
-            let items = elements
-                .into_iter()
-                .map(|element| option(parent.clone(), Some(element)))
-                .collect();
-            option(
-                ValueType::collection(sequence.clone()),
-                Some(from_admitted(sequence.clone(), items)),
-            )
-        };
-
-        let conforming = build(vec![
-            fx.value(fx.c.clone(), "c"),
-            fx.value(fx.p.clone(), "p"),
-        ]);
-        assert!(fx
-            .types
-            .admits(&declared, &conforming)
-            .expect("admission reserves storage"));
-        let mixed = build(vec![
-            fx.value(fx.c.clone(), "c"),
-            fx.value(fx.u.clone(), "u"),
-            fx.value(fx.m.clone(), "m"),
-        ]);
-        assert!(!fx
-            .types
-            .admits(&declared, &mixed)
-            .expect("admission reserves storage"));
-    }
-
-    /// A member that completes to a conforming child is kept; a member that
-    /// completes to an unrelated composite stops with the checked invariant.
-    #[trace("TC-913", "FR-113-AC-4")]
-    #[test]
-    fn evaluate_record_and_tuple_admit_members_by_conformance() {
-        let fx = fixture();
-        let (environment, record, tuple) =
-            (&fx.types, fx.holder_record.clone(), fx.holder_tuple.clone());
-        let child = fx.value(fx.c.clone(), "child");
-        let unrelated = fx.value(fx.u.clone(), "unrelated");
-
-        let supplied = child.clone();
-        let result = environment
-            .evaluate_record(
-                record.clone(),
-                vec![(
-                    "member",
-                    FieldExpression::Evaluate(Box::new(move |_| Outcome::Completed(supplied))),
-                )],
-                &mut big_meter(),
-            )
-            .expect("record construction refusals are decided first");
-        let Outcome::Completed(Value::Composite(evaluated)) = result else {
-            panic!("a conforming child member must complete the record");
-        };
-        let [FieldValue::Present(member), ..] = evaluated.slots() else {
-            panic!("the member slot is present");
-        };
-        assert_eq!(key_of(member), fx.c.clone());
-
-        let supplied = unrelated.clone();
-        assert!(matches!(
-            environment.evaluate_record(
-                record.clone(),
-                vec![(
-                    "member",
-                    FieldExpression::Evaluate(Box::new(move |_| Outcome::Completed(supplied))),
-                )],
-                &mut big_meter(),
-            ),
-            Ok(Outcome::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::DeferredResultNotAdmitted
-            }))
-        ));
-
-        let supplied = child.clone();
-        let result = environment
-            .evaluate_tuple(
-                tuple.clone(),
-                vec![Box::new(move |_| Outcome::Completed(supplied))],
-                &mut big_meter(),
-            )
-            .expect("tuple arity matches");
-        let Outcome::Completed(Value::Composite(evaluated)) = result else {
-            panic!("a conforming child position must complete the tuple");
-        };
-        let [FieldValue::Present(position)] = evaluated.slots() else {
-            panic!("the position is present");
-        };
-        assert_eq!(key_of(position), fx.c.clone());
-
-        let supplied = unrelated;
-        assert!(matches!(
-            environment.evaluate_tuple(
-                tuple.clone(),
-                vec![Box::new(move |_| Outcome::Completed(supplied))],
-                &mut big_meter(),
-            ),
-            Ok(Outcome::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::DeferredResultNotAdmitted
-            }))
-        ));
-    }
-
-    /// Construction holding a `U` where a `P` is declared refuses with
-    /// `TypeMismatch` naming the field or position, at the top level and
-    /// inside an `Option`.
-    #[trace("TC-913", "FR-113-AC-4")]
-    #[test]
-    fn construction_refuses_nonconforming_member_naming_the_component() {
-        let fx = fixture();
-        let (environment, record, tuple) =
-            (&fx.types, fx.holder_record.clone(), fx.holder_tuple.clone());
-        let parent = ValueType::Composite(fx.p.clone());
-        let unrelated = fx.value(fx.u.clone(), "unrelated");
-        let child = fx.value(fx.c.clone(), "child");
-
-        let refusal = environment
-            .record(
-                record.clone(),
-                vec![("member", FieldValue::Present(unrelated.clone()))],
-            )
-            .expect_err("a U at a P field is refused");
-        assert_eq!(refusal.cause, ConstructionCause::TypeMismatch);
-        assert_eq!(refusal.component, Component::Field("member".into()));
-
-        let nested = option(parent.clone(), Some(unrelated.clone()));
-        let refusal = environment
-            .record(
-                record.clone(),
-                vec![
-                    ("member", FieldValue::Present(child.clone())),
-                    ("maybe", FieldValue::Present(nested.clone())),
-                ],
-            )
-            .expect_err("a U inside an Option<P> field is refused");
-        assert_eq!(refusal.cause, ConstructionCause::TypeMismatch);
-        assert_eq!(refusal.component, Component::Field("maybe".into()));
-
-        let kept = option(parent, Some(child.clone()));
-        environment
-            .record(
-                record.clone(),
-                vec![
-                    ("member", FieldValue::Present(child)),
-                    ("maybe", FieldValue::Present(kept)),
-                ],
-            )
-            .expect("conforming members construct");
-
-        let refusal = environment
-            .tuple(tuple, vec![unrelated])
-            .expect_err("a U at a P position is refused");
-        assert_eq!(refusal.cause, ConstructionCause::TypeMismatch);
-        assert_eq!(refusal.component, Component::Position(0));
-    }
-
-    fn operand_result(fx: &Fixture, source: ValueType, value: &Value) -> Result<Value, Stop> {
-        let units = UnitTable::default();
-        operand_value(
-            &fx.types,
-            &EqualityOperand::typed(source),
-            value,
-            &UnitScope::new(&units),
-            &mut big_meter(),
-        )
-    }
-
-    /// A composite equality operand is checked by conformance, directly and
-    /// through an `Option` payload or collection element, and keeps its key.
-    #[trace("TC-913", "FR-113-AC-5")]
-    #[test]
-    fn operand_value_checks_composite_operands_by_conformance() {
-        let fx = fixture();
-        let parent = ValueType::Composite(fx.p.clone());
-
-        for key in [fx.c.clone(), fx.m.clone()] {
-            let value = fx.value(key.clone(), "held");
-            let admitted =
-                operand_result(&fx, parent.clone(), &value).expect("conforming operand admits");
-            assert_eq!(key_of(&admitted), key);
-        }
-
-        let child = fx.value(fx.c.clone(), "child");
-        let wrapped = option(parent.clone(), Some(child.clone()));
-        let admitted = operand_result(&fx, ValueType::option(parent.clone()), &wrapped)
-            .expect("Option<P> holding C admits");
-        assert!(matches!(admitted, Value::Option(_)));
-        let sequence = collection(
-            CollectionKind::Sequence,
-            parent.clone(),
-            vec![child.clone()],
-        );
-        let sequence_type =
-            ValueType::collection(collection_type(CollectionKind::Sequence, parent.clone()));
-        operand_result(&fx, sequence_type.clone(), &sequence)
-            .expect("Sequence<P> holding C admits");
-
-        let expected = CheckedInvariantCause::EqualityOperandSourceNotAdmitted;
-        let cases = [
-            (parent.clone(), fx.value(fx.u.clone(), "u")),
-            (
-                ValueType::Composite(fx.c.clone()),
-                fx.value(fx.p.clone(), "p"),
-            ),
-            (
-                ValueType::option(parent.clone()),
-                option(parent.clone(), Some(fx.value(fx.u.clone(), "u"))),
-            ),
-            (
-                sequence_type,
-                collection(
-                    CollectionKind::Sequence,
-                    parent,
-                    vec![fx.value(fx.u.clone(), "u")],
-                ),
-            ),
-        ];
-        for (source, value) in cases {
-            assert!(
-                matches!(
-                    operand_result(&fx, source.clone(), &value),
-                    Err(Stop::Refused(Refusal::CheckedInvariant { cause })) if cause == expected
-                ),
-                "{source:?}"
-            );
-        }
-    }
-
-    /// A `Reference<T>` operand is still checked by kind only.
-    #[trace("TC-913", "FR-113-AC-5")]
-    #[test]
-    fn operand_value_checks_reference_operand_by_kind_only() {
-        let fx = fixture();
-        let declared = crate::test_identity::effective(61);
-        let other = crate::test_identity::effective(62);
-        let reference = Value::Reference(ObjectReference::new(
-            crate::test_identity::universe(63),
-            other,
-            ObjectId::new("object").expect("non-empty identity"),
-        ));
-        let admitted = operand_result(&fx, ValueType::Reference(declared.clone()), &reference)
-            .expect("a reference operand is admitted by kind");
-        assert!(matches!(admitted, Value::Reference(_)));
-        assert!(matches!(
-            operand_result(
-                &fx,
-                ValueType::Reference(declared.clone()),
-                &Value::Boolean(true)
-            ),
-            Err(Stop::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::EqualityOperandSourceNotAdmitted
-            }))
-        ));
-    }
-
-    /// A `Reference<T>` inside an `Option` or collection is admitted by
-    /// conformance of its object type, not by the recorded type alone.
-    #[trace("TC-913", "FR-113-AC-7")]
-    #[test]
-    fn reference_inside_container_is_admitted_by_object_type_conformance() {
-        let fx = fixture();
-        let reference = |object_type| {
-            Value::Reference(ObjectReference::new(
-                crate::test_identity::universe(74),
-                object_type,
-                ObjectId::new("object").expect("non-empty identity"),
-            ))
-        };
-        let declared_parent = ValueType::Reference(fx.parent_object.clone());
-        let declared_child = ValueType::Reference(fx.child_object.clone());
-        let option_at = |recorded: &ValueType, held| option(recorded.clone(), Some(held));
-        let option_type = ValueType::option(declared_parent.clone());
-        // A conforming object type, and the identical one, are admitted.
-        for object_type in [fx.child_object.clone(), fx.parent_object.clone()] {
-            let held = option_at(&declared_parent, reference(object_type.clone()));
-            assert!(
-                fx.types
-                    .admits(&option_type, &held)
-                    .expect("admission reserves storage"),
-                "{object_type:?}"
-            );
-        }
-        // An unrelated object type and a supertype at a child slot are refused,
-        // although the recorded payload type alone would admit them.
-        let stranger = option_at(&declared_parent, reference(fx.stranger_object.clone()));
-        assert!(!fx
-            .types
-            .admits(&option_type, &stranger)
-            .expect("admission reserves storage"));
-        let reversed = option_at(&declared_child, reference(fx.parent_object.clone()));
-        assert!(!fx
-            .types
-            .admits(&ValueType::option(declared_child.clone()), &reversed)
-            .expect("admission reserves storage"));
-        // Likewise for a collection element.
-        let sequence_type = collection_type(CollectionKind::Sequence, declared_parent.clone());
-        let declared = ValueType::collection(sequence_type);
-        let conforming = collection(
-            CollectionKind::Sequence,
-            declared_parent.clone(),
-            vec![reference(fx.child_object.clone())],
-        );
-        assert!(fx
-            .types
-            .admits(&declared, &conforming)
-            .expect("admission reserves storage"));
-        let unrelated = collection(
-            CollectionKind::Sequence,
-            declared_parent,
-            vec![
-                reference(fx.child_object.clone()),
-                reference(fx.stranger_object.clone()),
-            ],
-        );
-        assert!(!fx
-            .types
-            .admits(&declared, &unrelated)
-            .expect("admission reserves storage"));
-    }
-
-    /// `Set<P>` and `Bag<P>` holding a `C` and a `P` of equal shared fields
-    /// have two elements and are admitted. This vector rests on the
-    /// filament-exact collection and equality changes of FR-376 to FR-378.
-    #[trace("TC-913", "FR-113-AC-6")]
-    #[test]
-    fn set_and_bag_of_parent_keep_equal_field_child_and_parent_distinct() {
-        let fx = fixture();
-        let parent = ValueType::Composite(fx.p.clone());
-        for kind in [CollectionKind::Set, CollectionKind::Bag] {
-            let collection_type = collection_type(kind, parent.clone());
-            let Outcome::Completed(formed) = form(
-                &collection_type,
-                vec![
-                    fx.value(fx.c.clone(), "same"),
-                    fx.value(fx.p.clone(), "same"),
-                ],
-                &mut big_meter(),
-            ) else {
-                panic!("{kind:?} formation completes");
-            };
-            let Value::Collection(held) = &formed else {
-                panic!("collection value");
-            };
-            assert_eq!(held.elements().len(), 2, "{kind:?} keeps both");
-            assert!(fx
-                .types
-                .admits(&ValueType::collection(collection_type), &formed)
-                .expect("admission reserves storage"));
-        }
-    }
-    /// Walk one occurrence, returning the failure's cause, part and the
-    /// descriptor-query events that fired.
-    fn walk_failure(
-        types: &TypeEnvironment,
-        expected: &ValueType,
-        value: &Value,
-    ) -> (
-        Result<(), SuppliedAdmissionError<InvalidMembershipCause>>,
-        MembershipPart,
-        Vec<MembershipEvent>,
-    ) {
-        let mut arena = MembershipPathArena::new().expect("arena");
-        let at = MembershipLocus {
-            path: arena.root(0),
-            part: MembershipPart::Value,
-        };
-        let mut events = Vec::new();
-        let result = types.admits_walk::<InvalidMembershipCause>(
-            expected,
-            value,
-            &mut arena,
-            at,
-            &mut |event, _| {
-                events.push(event);
-                Ok(())
-            },
-            &GlobalReservations,
-            membership::SequenceOccurrences::Refuse,
-        );
-        let part = match &result {
-            Err(SuppliedAdmissionError::Invalid { locus, .. }) => {
-                arena.resolve(*locus).expect("resolves").part()
-            }
-            _ => MembershipPart::Value,
-        };
-        (result, part, events)
-    }
-
-    /// Conformance failures and an unsupported union value each carry their
-    /// own typed cause, and a conformance check is preceded by a descriptor
-    /// query.
-    /// Trace: FR-109-AC-4
-    #[trace("TC-908", "FR-109-AC-4")]
-    #[test]
-    fn conformance_and_union_failures_have_distinct_causes() {
-        let fx = fixture();
-        let cause =
-            |result: &Result<(), SuppliedAdmissionError<InvalidMembershipCause>>| match result {
-                Err(SuppliedAdmissionError::Invalid { cause, .. }) => Some(*cause),
-                _ => None,
-            };
-        let (composite, part, events) = walk_failure(
-            &fx.types,
-            &ValueType::Composite(fx.p.clone()),
-            &fx.value(fx.u.clone(), "stranger"),
-        );
-        assert_eq!(
-            cause(&composite),
-            Some(InvalidMembershipCause::CompositeConformance)
-        );
-        assert_eq!(part, MembershipPart::Descriptor(0));
-        assert_eq!(
-            events,
-            [
-                MembershipEvent::ValueVisit,
-                MembershipEvent::DescriptorQuery
-            ]
-        );
-        let reference = Value::Reference(ObjectReference::new(
-            crate::test_identity::universe(74),
-            fx.stranger_object.clone(),
-            ObjectId::new("object").expect("non-empty identity"),
-        ));
-        let (reference, part, _) = walk_failure(
-            &fx.types,
-            &ValueType::Reference(fx.parent_object.clone()),
-            &reference,
-        );
-        assert_eq!(
-            cause(&reference),
-            Some(InvalidMembershipCause::ReferenceConformance)
-        );
-        assert_eq!(part, MembershipPart::Descriptor(0));
-        let union = filament_exact::UnionValue::from_admitted(
-            filament_exact::UnionMember::from_admitted(fx.p.clone(), "m")
-                .expect("fixture union member"),
-            vec![Value::Integer(Integer::one())],
-        );
-        let (union, part, _) = walk_failure(&fx.types, &ValueType::Composite(fx.p.clone()), &union);
-        assert_eq!(
-            cause(&union),
-            Some(InvalidMembershipCause::UnsupportedUnion)
-        );
-        assert_eq!(part, MembershipPart::Value);
-    }
-}
-
-#[cfg(test)]
-mod caller_work_query_tests {
-    use alloc::format;
-
-    use super::*;
-    use ix_trace_rs::trace;
-
-    #[derive(Debug, Eq, PartialEq)]
-    enum CallerStop {
-        Budget,
-        Cancelled,
-    }
-
-    fn object_type(id: u64, supertypes: &[u64]) -> ObjectTypeDeclaration {
-        let key = crate::test_identity::effective(id);
-        ObjectTypeDeclaration::new(key, format!("T{id}"), vec![]).with_supertypes(
-            supertypes
-                .iter()
-                .map(|supertype| crate::test_identity::effective(*supertype))
-                .collect(),
-        )
-    }
-
-    /// Caller denial and cancellation stop the native union-handle and
-    /// composite-index lookups before the refused comparison.
-    #[trace(
-        "FR-113-AC-9",
-        "FR-113-AC-11",
-        "FR-113-AC-12",
-        "FR-113-AC-13",
-        "TC-912"
-    )]
-    #[test]
-    fn composite_lookup_charges_each_native_comparison_and_returns_caller_errors() {
-        let handle = crate::test_identity::node(1);
-        let final_key = crate::test_identity::node(40);
-        let member = UnionMemberDeclaration::resolved(
-            Identifier::new("Only").expect("fixture union member"),
-            vec![],
-        );
-        let mut environment = TypeEnvironment::new(
-            [CompositeDeclaration::new(
-                handle.clone(),
-                "OnlyUnion",
-                CompositeShape::Union(vec![member]),
-            )],
-            [],
-        )
-        .expect("fixture union is admitted");
-        environment
-            .seal_union_verified(
-                handle.clone(),
-                final_key.clone(),
-                vec![
-                    UnionMember::from_admitted(final_key.clone(), "Only").expect("fixture binding")
-                ],
-            )
-            .expect("fixture union seals");
-
-        let mut comparisons = 0;
-        let mut permit = || {
-            comparisons += 1;
-            Ok::<(), CallerStop>(())
-        };
-        let found = environment
-            .composite_with_work(final_key.clone(), &mut permit)
-            .expect("caller work permits lookup");
-        assert_eq!(comparisons, 2);
-        assert_eq!(
-            found.map(CompositeDeclaration::key),
-            environment
-                .composite(final_key.clone())
-                .map(CompositeDeclaration::key)
-        );
-
-        let mut denied = 0;
-        let mut stop_for_budget = || {
-            denied += 1;
-            if denied == 2 {
-                Err(CallerStop::Budget)
-            } else {
-                Ok(())
-            }
-        };
-        assert_eq!(
-            environment.composite_with_work(final_key.clone(), &mut stop_for_budget),
-            Err(CallerStop::Budget)
-        );
-        assert_eq!(denied, 2);
-
-        let mut cancelled = 0;
-        let mut stop_for_cancel = || {
-            cancelled += 1;
-            if cancelled == 1 {
-                Err(CallerStop::Cancelled)
-            } else {
-                Ok(())
-            }
-        };
-        assert_eq!(
-            environment.composite_with_work(final_key, &mut stop_for_cancel),
-            Err(CallerStop::Cancelled)
-        );
-        assert_eq!(cancelled, 1);
-    }
-
-    /// Object identity and ancestry comparisons are caller-funded without
-    /// changing reflexive, proper-ancestor, or unknown-key results.
-    #[trace(
-        "FR-113-AC-10",
-        "FR-113-AC-11",
-        "FR-113-AC-12",
-        "FR-113-AC-13",
-        "FR-113-AC-14",
-        "TC-912"
-    )]
-    #[test]
-    fn conformance_query_charges_native_comparisons_and_preserves_results() {
-        let root = crate::test_identity::effective(1);
-        let child = crate::test_identity::effective(3);
-        let unknown = crate::test_identity::effective(9);
-        let environment = TypeEnvironment::new(
-            [],
-            vec![
-                object_type(1, &[]),
-                object_type(2, &[1]),
-                object_type(3, &[2]),
-            ],
-        )
-        .expect("fixture ancestry is admitted");
-
-        let mut comparisons = 0;
-        let mut permit = || {
-            comparisons += 1;
-            Ok::<(), CallerStop>(())
-        };
-        assert!(environment
-            .conforms_with_work(child.clone(), root.clone(), &mut permit)
-            .expect("caller work permits ancestry query"));
-        assert!(comparisons > 1);
-        assert_eq!(
-            environment.conforms(child.clone(), root.clone()),
-            environment
-                .conforms_with_work(child.clone(), root.clone(), &mut || Ok::<_, CallerStop>(()))
-                .expect("unbounded callback permits query")
-        );
-        assert!(!environment
-            .conforms_with_work(child.clone(), unknown.clone(), &mut || Ok::<_, CallerStop>(
-                ()
-            ))
-            .expect("unknown key is a normal negative result"));
-
-        let mut reflexive_comparisons = 0;
-        assert!(environment
-            .conforms_with_work(root.clone(), root, &mut || {
-                reflexive_comparisons += 1;
-                Ok::<(), CallerStop>(())
-            })
-            .expect("reflexive comparison is permitted"));
-        assert_eq!(reflexive_comparisons, 1);
-
-        let mut denied = 0;
-        let stop = environment.conforms_with_work(child, unknown, &mut || {
-            denied += 1;
-            if denied == 2 {
-                Err(CallerStop::Cancelled)
-            } else {
-                Ok(())
-            }
-        });
-        assert_eq!(stop, Err(CallerStop::Cancelled));
-        assert_eq!(denied, 2);
-    }
-
-    /// Trace: FR-113-AC-17
-    #[trace("TC-912", "FR-113-AC-17")]
-    #[test]
-    fn borrowed_identity_lookup_and_conformance_preserve_the_caller_error() {
-        let root = crate::test_identity::effective(1);
-        let child_declaration = object_type(3, &[2]);
-        let child_key = child_declaration.key_ref();
-        assert!(core::ptr::eq(child_key, child_declaration.key_ref()));
-
-        let environment = TypeEnvironment::new(
-            [],
-            vec![
-                object_type(1, &[]),
-                object_type(2, &[1]),
-                child_declaration.clone(),
-            ],
-        )
-        .expect("fixture ancestry is admitted");
-        assert_eq!(
-            environment
-                .object_type_ref(child_key)
-                .map(ObjectTypeDeclaration::key_ref),
-            Some(child_key)
-        );
-
-        let mut requested = 0;
-        let denied = environment.conforms_with_work_ref(child_key, &root, &mut || {
-            requested += 1;
-            Err::<(), _>(CallerStop::Budget)
-        });
-        assert_eq!(denied, Err(CallerStop::Budget));
-        assert_eq!(requested, 1);
-    }
-
-    /// Runtime type membership shares declaration and union resolution with
-    /// the materializing route while preserving borrowed funded lookups.
-    #[trace("TC-912", "FR-113-AC-18")]
-    #[test]
-    fn runtime_type_predicate_matches_materialization_and_stops_on_denial() {
-        let record = crate::test_identity::node(1);
-        let nested_record = crate::test_identity::nested_node();
-        let union_handle = crate::test_identity::node(2);
-        let union_final = crate::test_identity::node(40);
-        let unsealed_union = crate::test_identity::node(50);
-        let union_member = UnionMemberDeclaration::resolved(
-            Identifier::new("Only").expect("fixture union member"),
-            vec![],
-        );
-        let mut environment = TypeEnvironment::new(
-            [
-                CompositeDeclaration::new(record.clone(), "Record", CompositeShape::Record(vec![])),
-                CompositeDeclaration::new(
-                    nested_record.clone(),
-                    "NestedRecord",
-                    CompositeShape::Record(vec![]),
-                ),
-                CompositeDeclaration::new(
-                    crate::test_identity::node(3),
-                    "Tuple",
-                    CompositeShape::Tuple(vec![]),
-                ),
-                CompositeDeclaration::new(
-                    union_handle.clone(),
-                    "Union",
-                    CompositeShape::Union(vec![union_member]),
-                ),
-                CompositeDeclaration::new(
-                    unsealed_union.clone(),
-                    "UnsealedUnion",
-                    CompositeShape::Union(vec![]),
-                ),
-            ],
-            [],
-        )
-        .expect("fixture declarations are admitted");
-        environment
-            .seal_union_verified(
-                union_handle.clone(),
-                union_final.clone(),
-                vec![UnionMember::from_admitted(union_final.clone(), "Only")
-                    .expect("fixture binding")],
-            )
-            .expect("fixture union seals");
-
-        let types = [
-            ValueType::Boolean,
-            ValueType::option(ValueType::collection(filament_exact::CollectionType::new(
-                CollectionKind::Sequence,
-                ValueType::Composite(record.clone()),
-                None,
-            ))),
-            ValueType::map(
-                filament_exact::MapType::new(
-                    ValueType::Integer,
-                    ValueType::option(ValueType::Composite(union_handle.clone())),
-                    None,
+            assert_eq!(
+                TypeEnvironment::stage_model(
+                    [],
+                    chain(),
+                    TypeEnvironmentLimits::default(),
+                    &bounds,
+                    &storage
                 )
-                .expect("primitive map key is valid"),
-            ),
-            ValueType::Composite(record),
-            ValueType::Composite(nested_record.clone()),
-            ValueType::Composite(crate::test_identity::node(3)),
-            ValueType::Composite(union_handle.clone()),
-            ValueType::Composite(union_final.clone()),
-            ValueType::Composite(unsealed_union),
-            ValueType::Composite(crate::test_identity::node(99)),
-        ];
-        for value_type in &types {
-            let expected = environment.runtime_type(value_type).is_some();
-            let mut calls = 0;
-            let actual = environment
-                .runtime_type_is_representable_with_work(value_type, &mut || {
-                    calls += 1;
-                    Ok::<(), CallerStop>(())
-                })
-                .expect("caller permits funded query");
-            assert_eq!(actual, expected);
-            if matches!(value_type, ValueType::Composite(_)) {
-                assert!(calls > 0);
-            }
+                .err(),
+                Some(EnvironmentError::Stopped(stop))
+            );
         }
+    }
+
+    /// Admission reserves its scratch bytes from the storage budget: the
+    /// smallest passing budget passes, one byte less is a workspace limit, and
+    /// nothing stays leased after success or after a stop.
+    #[trace("FR-137-AC-4")]
+    #[test]
+    fn admission_storage_is_exact_fit_or_a_workspace_limit_with_nothing_leased() {
+        let cancel = Cancel::new();
+        let bounds = bounds(&cancel);
+        let attempt = |bytes: u64| {
+            let storage = storage(bytes);
+            let result = TypeEnvironment::bounded(
+                [],
+                chain(),
+                TypeEnvironmentLimits::default(),
+                &bounds,
+                &storage,
+            );
+            assert_eq!(storage.live(), 0);
+            result
+        };
+        let fit = (0..1 << 16)
+            .find(|bytes| attempt(*bytes).is_ok())
+            .expect("a small budget suffices");
+        assert!(fit > 0);
+        match attempt(fit - 1) {
+            Err(EnvironmentError::Stopped(Stop::Physical(PhysicalStop::WorkspaceLimit {
+                bound,
+                requested: Needed::Exact(requested),
+                ..
+            }))) => {
+                assert_eq!(bound, fit - 1);
+                assert!(requested > bound);
+            }
+            other => panic!("expected a workspace limit, got {:?}", other.err()),
+        }
+    }
+
+    /// Growth reports bytes, never an element count: three 32-byte elements
+    /// over a bound of 95 bytes need exactly 96.
+    #[trace("FR-137-AC-4")]
+    #[test]
+    fn growth_denial_reports_bytes_not_elements() {
+        assert_eq!(native_growth::<[u64; 4]>(0, 0, 3), Ok(Some((3, 96))));
+        let (cancel, storage) = (Cancel::new(), storage(95));
+        let bounds = bounds(&cancel);
+        let scratch = Scratch::new(&bounds, &storage);
+        let mut values: Vec<[u64; 4]> = Vec::new();
         assert_eq!(
-            environment.runtime_type(&ValueType::Composite(union_final.clone())),
-            Some(ValueType::Composite(union_final))
+            scratch.reserve(&mut values, 3),
+            Err(Stop::Physical(PhysicalStop::WorkspaceLimit {
+                class: StorageClass::Workspace,
+                bound: 95,
+                requested: Needed::Exact(96),
+            }))
         );
-
-        let mut deep_wrapper = ValueType::Composite(nested_record);
-        for _ in 0..64 {
-            deep_wrapper = ValueType::option(deep_wrapper);
-        }
-        let mut deep_wrapper_work = 0;
-        assert!(environment
-            .runtime_type_is_representable_with_work(&deep_wrapper, &mut || {
-                deep_wrapper_work += 1;
-                Ok::<(), CallerStop>(())
-            })
-            .expect("caller permits deep wrapper query"));
-        assert!(deep_wrapper_work >= 64);
-
-        let nested = ValueType::option(ValueType::Composite(union_handle));
-        let mut admitted_work = 0;
-        environment
-            .runtime_type_is_representable_with_work(&nested, &mut || {
-                admitted_work += 1;
-                Ok::<(), CallerStop>(())
-            })
-            .expect("caller permits full query");
-        for denied_at in 1..=admitted_work {
-            let mut calls = 0;
-            let denied = environment.runtime_type_is_representable_with_work(&nested, &mut || {
-                calls += 1;
-                if calls == denied_at {
-                    Err(if denied_at == 1 {
-                        CallerStop::Budget
-                    } else {
-                        CallerStop::Cancelled
-                    })
-                } else {
-                    Ok(())
-                }
-            });
-            assert_eq!(
-                denied,
-                Err(if denied_at == 1 {
-                    CallerStop::Budget
-                } else {
-                    CallerStop::Cancelled
-                })
-            );
-            assert_eq!(calls, denied_at);
-        }
-    }
-}
-
-#[cfg(test)]
-mod index_scaling_tests {
-    use super::{
-        EnvironmentFailure, GlobalReservations, InjectedReservations, OrderedIndex,
-        ReservationDecision, StorageRequest, StorageUnit,
-    };
-    use core::cell::Cell;
-    use core::cmp::Ordering;
-    use ix_trace_rs::trace;
-
-    struct Counted<'a>(usize, &'a Cell<usize>);
-
-    impl PartialEq for Counted<'_> {
-        fn eq(&self, other: &Self) -> bool {
-            self.0 == other.0
-        }
-    }
-    impl Eq for Counted<'_> {}
-    impl PartialOrd for Counted<'_> {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-    impl Ord for Counted<'_> {
-        fn cmp(&self, other: &Self) -> Ordering {
-            self.1.set(self.1.get() + 1);
-            self.0.cmp(&other.0)
-        }
+        assert_eq!(storage.live(), 0);
+        let storage = self::storage(96);
+        let scratch = Scratch::new(&bounds, &storage);
+        assert_eq!(scratch.reserve(&mut values, 3), Ok(()));
+        assert_eq!(storage.live(), 0);
     }
 
-    #[trace("FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-    #[test]
-    fn native_index_initialization_is_admitted_before_append_middle_or_replacement_mutation() {
-        for (key, occupied, expected_bytes, needs_initialization) in [
-            (
-                5_u32,
-                super::ExistingEntry::Replace,
-                core::mem::size_of::<(u32, u64)>(),
-                true,
-            ),
-            (
-                3,
-                super::ExistingEntry::Replace,
-                core::mem::size_of::<(u32, u64)>(),
-                true,
-            ),
-            (2, super::ExistingEntry::Keep, 0, false),
-        ] {
-            let mut index: OrderedIndex<_, _> = [(2, 20_u64), (4, 40)].into();
-            let original = index.clone();
-            let mut growths = 0;
-            let mut initials = 0;
-            let allocations = allocation_counter::measure(|| {
-                let result = index.insert_controlled(
-                    key,
-                    99,
-                    &mut |_| Ok::<_, &'static str>(()),
-                    &mut |left, right| Ok(left.cmp(right)),
-                    (
-                        |_| {
-                            growths += 1;
-                            Ok(())
-                        },
-                        &mut |bytes| {
-                            initials += 1;
-                            assert_eq!(bytes, expected_bytes);
-                            Err("original initialization denial")
-                        },
-                    ),
-                    occupied,
-                );
-                if needs_initialization {
-                    assert_eq!(result, Err("original initialization denial"));
-                } else {
-                    assert_eq!(result, Ok(None));
-                }
-            });
-            assert_eq!(allocations.count_total, 0);
-            assert_eq!(
-                growths, 0,
-                "no reserve belongs to a denied initialization or retained existing row"
-            );
-            assert_eq!(initials, usize::from(needs_initialization));
-            assert_eq!(
-                index, original,
-                "native backing remains unchanged at the declined action"
-            );
-        }
-        let mut index: OrderedIndex<_, _> = [(2_u32, 20_u64), (4, 40)].into();
-        let mut work = 0;
-        assert_eq!(
-            index.insert_controlled(
-                2,
-                99,
-                &mut |_| {
-                    work += 1;
-                    Ok::<_, &str>(())
-                },
-                &mut |left, right| Ok(left.cmp(right)),
-                (
-                    |_| panic!("a moved replacement grows no storage"),
-                    &mut |_| panic!("a moved replacement initializes no new logical length")
-                ),
-                super::ExistingEntry::Replace,
-            ),
-            Ok(Some(20))
+    fn record_environment(bounds: &Bounds, storage: &StorageBudget) -> (TypeEnvironment, NodeKey) {
+        let key = crate::test_identity::node(1);
+        let declaration = CompositeDeclaration::new(
+            key.clone(),
+            "R",
+            CompositeShape::Record(vec![FieldDeclaration::new(
+                "a",
+                ValueType::Integer,
+                Presence::Required,
+            )]),
         );
-        assert_eq!(index.get(&2), Some(&99));
-        for denied_at in 0..work {
-            let mut index: OrderedIndex<_, _> = [(2_u32, 20_u64), (4, 40)].into();
-            let original = index.clone();
-            let mut visited = 0;
-            let result = index.insert_controlled(
-                2,
-                99,
-                &mut |_| {
-                    let at = visited;
-                    visited += 1;
-                    if at == denied_at {
-                        Err("original replacement action denial")
-                    } else {
-                        Ok(())
-                    }
-                },
-                &mut |left, right| Ok(left.cmp(right)),
-                (|_| panic!("a replacement grows no storage"), &mut |_| {
-                    panic!("a replacement rebills no moved payload")
-                }),
-                super::ExistingEntry::Replace,
-            );
-            assert_eq!(result, Err("original replacement action denial"));
-            assert_eq!(index, original);
-            assert_eq!(visited, denied_at + 1);
-        }
+        let types = TypeEnvironment::bounded(
+            [declaration],
+            [],
+            TypeEnvironmentLimits::default(),
+            bounds,
+            storage,
+        )
+        .expect("the record admits");
+        (types, key)
     }
 
-    #[trace("FR-106-AC-17")]
+    /// Construction and membership run through the public entries: a record
+    /// admits its field, a wrong field refuses the component, and `admits`
+    /// answers by conformance with a stop kept apart from `false`.
+    #[trace("FR-113-AC-8")]
     #[test]
-    fn lookup_insert_and_remove_preserve_the_first_error_from_the_comparison_owner() {
-        #[derive(Debug, Eq, PartialEq)]
-        struct OriginalStop(usize);
-        let native_comparisons = Cell::new(0);
-        for route in 0..3 {
-            let mut control = OrderedIndex::default();
-            for key in (0..16).step_by(2) {
-                control
-                    .try_insert(Counted(key, &native_comparisons), key, &GlobalReservations)
-                    .unwrap();
-            }
-            let comparisons = Cell::new(0);
-            let mut compare = |left: &Counted<'_>, right: &Counted<'_>| {
-                comparisons.set(comparisons.get() + 1);
-                Ok::<_, OriginalStop>(left.cmp(right))
-            };
-            let key = Counted(3, &native_comparisons);
-            match route {
-                0 => assert_eq!(
-                    control.get_with_comparison(&key, &mut || Ok(()), &mut compare),
-                    Ok(None)
-                ),
-                1 => assert_eq!(
-                    control.remove_with_comparison(&key, &mut |_| Ok(()), &mut compare),
-                    Ok(None)
-                ),
-                2 => assert_eq!(
-                    control.insert_with_comparison(
-                        key,
-                        3,
-                        &mut |_| Ok(()),
-                        &mut compare,
-                        |entries| {
-                            entries.try_reserve_exact(1).unwrap();
-                            Ok(())
-                        }
-                    ),
-                    Ok(None)
-                ),
-                _ => unreachable!(),
-            }
-            let actual_comparisons = comparisons.get();
-            assert!(actual_comparisons > 0);
-            for stop in 0..actual_comparisons {
-                let mut index = OrderedIndex::default();
-                for key in (0..16).step_by(2) {
-                    index
-                        .try_insert(Counted(key, &native_comparisons), key, &GlobalReservations)
-                        .unwrap();
-                }
-                native_comparisons.set(0);
-                let original_prefix = Cell::new(17);
-                let calls = Cell::new(0);
-                let mut compare = |left: &Counted<'_>, right: &Counted<'_>| {
-                    calls.set(calls.get() + 1);
-                    if original_prefix.get() == 17 + stop {
-                        return Err(OriginalStop(original_prefix.get()));
-                    }
-                    original_prefix.set(original_prefix.get() + 1);
-                    Ok(left.cmp(right))
-                };
-                let measured = allocation_counter::measure(|| {
-                    let key = Counted(3, &native_comparisons);
-                    match route {
-                        0 => assert_eq!(
-                            index.get_with_comparison(&key, &mut || Ok(()), &mut compare),
-                            Err(OriginalStop(17 + stop))
-                        ),
-                        1 => assert_eq!(
-                            index.remove_with_comparison(&key, &mut |_| Ok(()), &mut compare),
-                            Err(OriginalStop(17 + stop))
-                        ),
-                        2 => assert_eq!(
-                            index.insert_with_comparison(
-                                key,
-                                3,
-                                &mut |_| Ok(()),
-                                &mut compare,
-                                |_| {
-                                    panic!("a declined comparison cannot reach storage acquisition")
-                                }
-                            ),
-                            Err(OriginalStop(17 + stop))
-                        ),
-                        _ => unreachable!(),
-                    }
-                });
-                assert_eq!(measured.count_total, 0);
-                assert_eq!(original_prefix.get(), 17 + stop);
-                assert_eq!(
-                    native_comparisons.get(),
-                    stop,
-                    "the declined or later key comparison never executes"
-                );
-                assert_eq!(calls.get(), stop + 1);
-                assert_eq!(index.len(), 8);
-                assert!(index
-                    .iter()
-                    .map(|(key, value)| (key.0, *value))
-                    .eq((0..16).step_by(2).map(|n| (n, n))));
-            }
-        }
-    }
-
-    #[trace("FR-137-AC-2", "FR-137-AC-6")]
-    #[test]
-    fn ordinary_and_reserved_indexes_share_the_same_native_growth() {
-        let mut ordinary = OrderedIndex::default();
-        let ordinary_allocations = allocation_counter::measure(|| {
-            for key in 0..4096 {
-                ordinary.insert(key, key);
-            }
-        });
-        let mut reserved = OrderedIndex::default();
-        let reserved_allocations = allocation_counter::measure(|| {
-            for key in 0..4096 {
-                reserved.try_insert(key, key, &GlobalReservations).unwrap();
-            }
-        });
+    fn record_construction_and_membership_use_the_bounded_entries() {
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        let bounds = bounds(&cancel);
+        let (types, key) = record_environment(&bounds, &storage);
+        let field = |value| vec![("a", FieldValue::Present(value))];
+        let record = types
+            .record(
+                key.clone(),
+                field(Value::Integer(Integer::from(1_i64))),
+                &bounds,
+                &storage,
+            )
+            .expect("a conforming field constructs");
         assert_eq!(
-            ordinary_allocations.count_total,
-            reserved_allocations.count_total
+            types.admits(
+                &ValueType::Composite(key.clone()),
+                &record,
+                &bounds,
+                &storage
+            ),
+            Ok(true)
         );
         assert_eq!(
-            ordinary_allocations.bytes_total,
-            reserved_allocations.bytes_total
+            types.admits(&ValueType::Integer, &record, &bounds, &storage),
+            Ok(false)
         );
-        assert!(ordinary.iter().eq(reserved.iter()));
-        assert!(
-            ordinary_allocations.count_total < 64,
-            "ascending native growth must amortize allocation across rows"
+        assert!(matches!(
+            types.record(key, field(Value::Boolean(true)), &bounds, &storage),
+            Err(ConstructionError::Refused(_))
+        ));
+        cancel.cancel(CancelCause::Deadline);
+        assert_eq!(
+            types.admits(
+                &ValueType::Integer,
+                &Value::Boolean(true),
+                &bounds,
+                &storage
+            ),
+            Err(EnvironmentError::Stopped(Stop::Cancelled {
+                cause: CancelCause::Deadline
+            }))
         );
     }
 
-    #[trace("FR-108-AC-1")]
+    /// An external type check reports a refusal as the type's cause and a
+    /// cancelled handle as the kernel stop.
+    #[trace("FR-113-AC-8")]
     #[test]
-    fn ascending_registry_insertion_uses_linear_key_comparisons() {
-        for count in [128, 512, 2_048] {
-            let compared = Cell::new(0);
-            let mut index = OrderedIndex::default();
-            let observed = Cell::new(None);
-            let deny = |request| {
-                observed.set(Some(request));
-                ReservationDecision::AllocationDenied
-            };
-            let denied = index
-                .try_insert(
-                    Counted(0, &compared),
-                    0,
-                    &InjectedReservations { decide: &deny },
-                )
-                .map_err(EnvironmentFailure::from);
-            let request = StorageRequest::new(1, StorageUnit::AdditionalElements);
-            assert_eq!(observed.get(), Some(request));
-            assert_eq!(denied, Err(EnvironmentFailure::Allocation(request)));
-            assert_eq!(index.len(), 0);
-            for n in 0..count {
-                assert_eq!(
-                    index.try_insert(Counted(n, &compared), n, &GlobalReservations),
-                    Ok(None)
-                );
-            }
-            assert!(
-                compared.get() < count * 2,
-                "{} key comparisons for {count} ascending insertions",
-                compared.get()
-            );
-            assert_eq!(
-                index
-                    .keys()
-                    .map(|key| key.0)
-                    .collect::<alloc::vec::Vec<_>>(),
-                (0..count).collect::<alloc::vec::Vec<_>>()
-            );
-            assert_eq!(
-                index.try_insert(Counted(0, &compared), count, &GlobalReservations),
-                Ok(Some(0))
-            );
-            assert_eq!(index.get(&Counted(0, &compared)), Some(&count));
-        }
+    fn try_check_type_separates_refusal_from_stop() {
+        let (cancel, storage) = (Cancel::new(), storage(1 << 24));
+        let bounds = bounds(&cancel);
+        let (types, _) = record_environment(&bounds, &storage);
+        assert_eq!(
+            types.try_check_type(&ValueType::String, &bounds, &storage),
+            Ok(())
+        );
+        assert!(matches!(
+            types.try_check_type(&ValueType::Population(None), &bounds, &storage),
+            Err(TypeCheckError::Refused(_))
+        ));
+        cancel.cancel(CancelCause::Requested);
+        assert_eq!(
+            types.try_check_type(&ValueType::String, &bounds, &storage),
+            Err(TypeCheckError::Stopped(Stop::Cancelled {
+                cause: CancelCause::Requested
+            }))
+        );
     }
 }

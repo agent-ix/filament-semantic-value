@@ -15,7 +15,7 @@ values, including the result of an operation that produces no value.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
-  <img alt="A quantity is an exact magnitude plus a unit id. A unit table resolves the id to a dimension and a conversion path. An operation first type-checks the units; mismatched dimensions are ill-typed and consume nothing. Otherwise it is evaluated under a meter and ends as completed (a value plus any loss record), undefined, refused or incomplete." src="docs/images/hero-light.svg">
+  <img alt="A quantity is an exact magnitude plus a unit id. A unit table resolves the id to a dimension and a conversion path. An operation first type-checks the units; mismatched dimensions are ill-typed and consume nothing. Otherwise it is evaluated within the caller's bounds and ends as completed (a value plus any loss record), undefined, refused or stopped by a limit or cancellation." src="docs/images/hero-light.svg">
 </picture>
 
 > **Status: public prerelease.** The API is still changing and the crate is not
@@ -26,7 +26,7 @@ values, including the result of an operation that produces no value.
 | A raw number lacks | This crate adds | Module |
 | --- | --- | --- |
 | a unit | an exact magnitude plus a unit id, resolved through a unit table to a dimension and an exact conversion path to a canonical root; mismatched dimensions are refused before anything is computed | `quantity`, `unit` |
-| a stated way to end | every computation stops as completed, undefined, refused or incomplete (the kernel's outcome) | `stop` |
+| a stated way to end | every computation stops as completed, undefined, refused or stopped by a limit or cancellation (the kernel's outcome) | `stop` |
 | a record of what was dropped | a loss record for each rounding or IEEE conversion step, tied to the expression that produced it | `loss`, `location` |
 | a place | an origin (which declaration) and a child-index path inside it | `location` |
 | a declared shape | records, tuples, unions and model object types checked against a registry, with checked equality | `declaration`, `enumeration` |
@@ -61,18 +61,13 @@ assert!(env.admits(&ValueType::Composite(key(1)), &value).unwrap());
 `shape()`, `key` and `variant` are small helpers defined in that file. A
 payload with the wrong number or type of positions is refused.
 
-## Reservation-control test seam
+## Bounds and storage
 
-External tests can use `TypeEnvironment::new_with_reservation` or
-`bounded_with_reservation` to observe the exact `StorageRequest` made by a real
-admission reservation. The callback can permit the allocator, classify that
-request as `AllocationDenied`, or classify it as `CapacityExceeded` and check
-the resulting `EnvironmentFailure`. `TypeEnvironment::admits_with_reservation`
-provides the same control at membership worklist and retained-path growth
-boundaries. The callback is called only when the corresponding structure needs
-more storage; it cannot provide a declaration result or inject an
-`EnvironmentFailure` directly. Ordinary callers use `new`, `bounded`, and
-`admits`, which retain their normal allocator behavior.
+Every fallible operation takes the caller's `Bounds` and `StorageBudget`.
+`TypeEnvironment::bounded(.., bounds, storage)` and `admits(.., bounds, storage)` report
+cancellation, a value limit, a storage bound or an allocator denial as the kernel `Stop`
+inside `EnvironmentError::Stopped`, unchanged; an allocation denial names its size in
+bytes. A refusal of the declarations is `EnvironmentError::Failure`.
 
 ## Modules
 

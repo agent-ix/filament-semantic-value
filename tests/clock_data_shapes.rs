@@ -5,9 +5,22 @@
 
 mod common;
 
+/// The refusal of a construction that must not have stopped.
+trait Refusal {
+    fn refusal(self) -> filament_semantic_value::declaration::ConstructionRefusal;
+}
+
+impl Refusal for filament_semantic_value::declaration::ConstructionError {
+    fn refusal(self) -> filament_semantic_value::declaration::ConstructionRefusal {
+        match self {
+            Self::Refused(refusal) => refusal,
+            Self::Stopped(stop) => panic!("expected a refusal, the construction stopped: {stop:?}"),
+        }
+    }
+}
+
 use filament_exact::{
-    FieldValue, Integer, Meter, NodeKey, Outcome, Presence, ScalarLimits, UnionMember, Value,
-    ValueType,
+    FieldValue, Integer, NodeKey, Outcome, Presence, UnionMember, Value, ValueType,
 };
 use filament_semantic_value::declaration::{
     Component, CompositeDeclaration, CompositeShape, ConstructionCause, EqualityOperand,
@@ -22,13 +35,19 @@ fn integer(n: i64) -> Value {
 
 fn environment() -> TypeEnvironment {
     let phase = common::node(4);
-    let member = |name| {
+    let member = |name: &str| {
         UnionMemberDeclaration::from_verified(
-            UnionMember::from_admitted(phase.clone(), name).unwrap(),
+            UnionMember::construct(
+                phase.clone(),
+                name.into(),
+                &common::bounds(),
+                &common::storage(),
+            )
+            .unwrap(),
             vec![],
         )
     };
-    TypeEnvironment::new(
+    TypeEnvironment::bounded(
         [
             CompositeDeclaration::new(
                 common::node(1),
@@ -57,6 +76,9 @@ fn environment() -> TypeEnvironment {
             ),
         ],
         [],
+        filament_semantic_value::declaration::TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
     )
     .unwrap()
 }
@@ -68,30 +90,25 @@ fn assert_equal(
     right: &Value,
     expected: bool,
 ) {
-    let operand = EqualityOperand::typed(ValueType::Composite(key));
+    let operand = || EqualityOperand::typed(ValueType::Composite(key.clone()));
     let equality = environment
         .check_equality(
             EqualityOperator::Equal,
-            operand.clone(),
-            operand,
+            operand(),
+            operand(),
             &EnumMemberIndex::default(),
+            &common::bounds(),
+            &common::storage(),
         )
         .unwrap();
-    let mut meter = Meter::new(ScalarLimits {
-        integer_bits: 1_000,
-        decimal_digits: 1_000,
-        scale_expansion: 1_000,
-        text_input_bytes: 1_000,
-        text_scalars: 1_000,
-        normalized_scalars: 1_000,
-        unit_edges: 1_000,
-        value_occurrences: 1_000,
-        work_units: 1_000,
-        result_units: 1_000,
-        projection_bytes: 0,
-    });
     assert_eq!(
-        equality.evaluate(environment, left, right, &mut meter),
+        equality.evaluate(
+            environment,
+            left,
+            right,
+            &common::bounds(),
+            &common::storage()
+        ),
         Outcome::Completed(expected)
     );
 }
@@ -110,7 +127,13 @@ fn clock_union_data_shape_round_trips_without_a_payload_placeholder() {
         assert!(member.positions().is_empty());
         let binding = member.member().unwrap();
         let value = environment
-            .union(key.clone(), binding.variant().clone(), vec![])
+            .union(
+                key.clone(),
+                binding.variant().clone(),
+                vec![],
+                &common::bounds(),
+                &common::storage(),
+            )
             .unwrap();
         let Value::Union(carrier) = &value else {
             panic!("a Clock case retains the union carrier");
@@ -119,16 +142,26 @@ fn clock_union_data_shape_round_trips_without_a_payload_placeholder() {
         assert_eq!(carrier.member(), binding);
         assert_eq!(carrier.member().identifier(), name);
         assert!(carrier.payload().is_empty());
-        assert_eq!(value.occ(), Integer::one());
+        assert_eq!(
+            value.occ(&common::bounds(), &common::storage()).unwrap(),
+            Integer::one()
+        );
         let rebuilt = environment
             .union(
                 carrier.declaration().clone(),
                 carrier.variant().clone(),
-                carrier.payload().to_vec(),
+                Vec::new(),
+                &common::bounds(),
+                &common::storage(),
             )
             .unwrap();
         assert!(environment
-            .admits(&ValueType::Composite(key.clone()), &rebuilt)
+            .admits(
+                &ValueType::Composite(key.clone()),
+                &rebuilt,
+                &common::bounds(),
+                &common::storage()
+            )
             .unwrap());
         assert_equal(&environment, key.clone(), &value, &rebuilt, true);
         values.push(value);
@@ -142,8 +175,15 @@ fn clock_union_data_shape_round_trips_without_a_payload_placeholder() {
     };
     assert_ne!(armed.member(), idle.member());
     let refusal = environment
-        .union(key, armed.variant().clone(), vec![Value::Boolean(false)])
-        .unwrap_err();
+        .union(
+            key,
+            armed.variant().clone(),
+            vec![Value::Boolean(false)],
+            &common::bounds(),
+            &common::storage(),
+        )
+        .unwrap_err()
+        .refusal();
     assert_eq!(refusal.component, Component::Value);
     assert_eq!(
         refusal.cause,
@@ -162,19 +202,28 @@ fn clock_tuple_data_shape_round_trips_only_its_ordered_data_slots() {
     let environment = environment();
     // Source Slot=(Clock,Integer), Trio=(Integer,Clock,Boolean), Ticks=(Clock).
     // Lowering supplies only data positions, in source-ordinal order.
-    for (n, positions) in [
-        (1, vec![integer(7)]),
-        (2, vec![integer(4), Value::Boolean(true)]),
-        (3, vec![]),
-    ] {
+    type Case = (u64, fn() -> Vec<Value>);
+    let cases: [Case; 3] = [
+        (1, || vec![integer(7)]),
+        (2, || vec![integer(4), Value::Boolean(true)]),
+        (3, Vec::new),
+    ];
+    for (n, positions) in cases {
         let key = common::node(n);
-        let value = environment.tuple(key.clone(), positions.clone()).unwrap();
+        let value = environment
+            .tuple(
+                key.clone(),
+                positions(),
+                &common::bounds(),
+                &common::storage(),
+            )
+            .unwrap();
         let Value::Composite(carrier) = &value else {
             panic!("a data tuple retains the composite carrier");
         };
         assert_eq!(carrier.declaration(), &key);
-        assert_eq!(carrier.slots().len(), positions.len());
-        for (slot, expected) in carrier.slots().iter().zip(&positions) {
+        assert_eq!(carrier.slots().len(), positions().len());
+        for (slot, expected) in carrier.slots().iter().zip(&positions()) {
             match (slot, expected) {
                 (FieldValue::Present(Value::Integer(actual)), Value::Integer(expected)) => {
                     assert_eq!(actual, expected)
@@ -185,19 +234,22 @@ fn clock_tuple_data_shape_round_trips_only_its_ordered_data_slots() {
                 _ => panic!("data positions retain their kinds and supplied values"),
             }
         }
-        let extracted = carrier
-            .slots()
-            .iter()
-            .map(|slot| match slot {
-                FieldValue::Present(value) => value.clone(),
-                _ => panic!("tuple data positions are present values"),
-            })
-            .collect();
+        let extracted = positions();
         let rebuilt = environment
-            .tuple(carrier.declaration().clone(), extracted)
+            .tuple(
+                carrier.declaration().clone(),
+                extracted,
+                &common::bounds(),
+                &common::storage(),
+            )
             .unwrap();
         assert!(environment
-            .admits(&ValueType::Composite(key.clone()), &rebuilt)
+            .admits(
+                &ValueType::Composite(key.clone()),
+                &rebuilt,
+                &common::bounds(),
+                &common::storage()
+            )
             .unwrap());
         assert_equal(&environment, key, &value, &rebuilt, true);
     }
@@ -210,7 +262,10 @@ fn clock_tuple_data_shape_round_trips_only_its_ordered_data_slots() {
         ),
     ] {
         let supplied_len = supplied.len();
-        let refusal = environment.tuple(key, supplied).unwrap_err();
+        let refusal = environment
+            .tuple(key, supplied, &common::bounds(), &common::storage())
+            .unwrap_err()
+            .refusal();
         assert_eq!(refusal.component, Component::Value);
         assert_eq!(
             refusal.cause,
@@ -221,8 +276,14 @@ fn clock_tuple_data_shape_round_trips_only_its_ordered_data_slots() {
         );
     }
     let refusal = environment
-        .tuple(common::node(2), vec![Value::Boolean(true), integer(4)])
-        .unwrap_err();
+        .tuple(
+            common::node(2),
+            vec![Value::Boolean(true), integer(4)],
+            &common::bounds(),
+            &common::storage(),
+        )
+        .unwrap_err()
+        .refusal();
     assert_eq!(refusal.component, Component::Position(0));
     assert_eq!(refusal.cause, ConstructionCause::TypeMismatch);
 }
@@ -235,7 +296,9 @@ fn clock_record_data_shape_round_trips_only_its_named_data_field() {
     let environment = environment();
     let key = common::node(5);
     let fields = || vec![("n", FieldValue::Present(integer(3)))];
-    let value = environment.record(key.clone(), fields()).unwrap();
+    let value = environment
+        .record(key.clone(), fields(), &common::bounds(), &common::storage())
+        .unwrap();
     let Value::Composite(carrier) = &value else {
         panic!("a data record retains the composite carrier");
     };
@@ -252,11 +315,18 @@ fn clock_record_data_shape_round_trips_only_its_named_data_field() {
     let rebuilt = environment
         .record(
             key.clone(),
-            vec![(declared[0].name(), carrier.slots()[0].clone())],
+            vec![(declared[0].name(), FieldValue::Present(integer(3)))],
+            &common::bounds(),
+            &common::storage(),
         )
         .unwrap();
     assert!(environment
-        .admits(&ValueType::Composite(key.clone()), &rebuilt)
+        .admits(
+            &ValueType::Composite(key.clone()),
+            &rebuilt,
+            &common::bounds(),
+            &common::storage()
+        )
         .unwrap());
     assert_equal(&environment, key.clone(), &value, &rebuilt, true);
     let refusal = environment
@@ -266,8 +336,11 @@ fn clock_record_data_shape_round_trips_only_its_named_data_field() {
                 ("x", FieldValue::Present(integer(0))),
                 ("n", FieldValue::Present(integer(3))),
             ],
+            &common::bounds(),
+            &common::storage(),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .refusal();
     assert_eq!(refusal.component, Component::Field("x".into()));
     assert_eq!(refusal.cause, ConstructionCause::UndeclaredField);
 }

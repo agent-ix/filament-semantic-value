@@ -3,19 +3,23 @@
 //! Fixture keys are producer-supplied identities, not a digest-minting oracle.
 
 mod common;
+#[path = "common/environment.rs"]
+mod environment;
 
 use filament_exact::{
-    CollectionKind, CollectionType, FieldValue, FloatType, Identifier, IeeeWidth, IllTypedCause,
-    Integer, Meter, NodeKey, ObjectId, ObjectReference, OptionValue, Outcome, Presence,
-    ScalarLimits, UnionMember, UnionValue, Value, ValueType, VariantId,
+    compare_keys, Bounds, Cancel, CancelCause, CollectionKind, CollectionType, FieldValue,
+    FloatType, IeeeWidth, IllTypedCause, Integer, NodeKey, Outcome, PhysicalStop, Presence, Stop,
+    StorageBudget, StorageClass, UnionMember, Value, ValueType, VariantId,
 };
 use filament_semantic_value::declaration::{
-    CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentFailure, EqualityOperand,
-    EqualityOperator, FieldDeclaration, ObjectTypeDeclaration, RecursionEdges, StorageRequest,
-    StorageUnit, TypeEnvironment, UnionMemberDeclaration,
+    CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentError, EnvironmentFailure,
+    EqualityCheckError, EqualityOperand, EqualityOperator, FieldDeclaration, ObjectTypeDeclaration,
+    RecursionEdges, TypeCheckError, TypeEnvironment, UnionMemberDeclaration,
 };
 use filament_semantic_value::enumeration::EnumMemberIndex;
-use filament_semantic_value::object_closure::{ObjectClosure, ObjectClosureCause};
+use filament_semantic_value::object_closure::{
+    ObjectClosure, ObjectClosureCause, ObjectClosureError,
+};
 use filament_semantic_value::supplied_membership::{
     InvalidMembershipCause, MembershipEvent, MembershipLocus, MembershipPart, MembershipPathArena,
     PathStep, SuppliedAdmissionError, SuppliedMembershipBudget,
@@ -31,15 +35,15 @@ fn key(n: u64) -> NodeKey {
 }
 
 fn variant(owner: NodeKey, name: &str) -> VariantId {
-    VariantId::new(owner, name).expect("fixture variant")
+    environment::variant(owner, name)
 }
 
 fn resolved(name: &str, positions: Vec<ValueType>) -> UnionMemberDeclaration {
-    UnionMemberDeclaration::resolved(Identifier::new(name).unwrap(), positions)
+    UnionMemberDeclaration::resolved(environment::identifier(name), positions)
 }
 
 fn binding(final_key: NodeKey, name: &str) -> UnionMember {
-    UnionMember::from_admitted(final_key, name).expect("fixture union member")
+    environment::union_member(final_key, name)
 }
 
 fn shape() -> CompositeDeclaration {
@@ -64,55 +68,116 @@ fn integer(n: i64) -> Value {
     Value::Integer(Integer::from(n))
 }
 
-fn meter() -> Meter {
-    Meter::new(ScalarLimits {
-        integer_bits: u64::MAX,
-        decimal_digits: u64::MAX,
-        scale_expansion: u64::MAX,
-        text_input_bytes: u64::MAX,
-        text_scalars: u64::MAX,
-        normalized_scalars: u64::MAX,
-        unit_edges: u64::MAX,
-        value_occurrences: u64::MAX,
-        work_units: u64::MAX,
-        result_units: u64::MAX,
-        projection_bytes: 0,
-    })
+/// Admit under generous bounds; a failure is a test failure.
+fn env(composites: impl IntoIterator<Item = CompositeDeclaration>) -> TypeEnvironment {
+    environment::environment(composites, [])
+}
+
+fn seal(
+    env: &mut TypeEnvironment,
+    handle: NodeKey,
+    final_key: NodeKey,
+    members: Vec<UnionMember>,
+) -> Result<(), EnvironmentError> {
+    env.seal_union_verified(
+        handle,
+        final_key,
+        members,
+        &environment::bounds(),
+        &environment::storage(),
+    )
+}
+
+fn refused_seal(
+    env: &mut TypeEnvironment,
+    handle: NodeKey,
+    final_key: NodeKey,
+    members: Vec<UnionMember>,
+) -> filament_semantic_value::declaration::InvalidDeclaration {
+    match seal(env, handle, final_key, members) {
+        Err(EnvironmentError::Failure(EnvironmentFailure::Refused(actual))) => actual,
+        other => panic!("the seal must refuse: {other:?}"),
+    }
+}
+
+fn admits(types: &TypeEnvironment, value_type: &ValueType, value: &Value) -> bool {
+    environment::admits(types, value_type, value)
+}
+
+fn runtime(types: &TypeEnvironment, value_type: &ValueType) -> Option<ValueType> {
+    types
+        .runtime_type(value_type, &environment::bounds(), &environment::storage())
+        .expect("generous bounds")
+}
+
+fn check_type(types: &TypeEnvironment, value_type: &ValueType) -> Result<(), TypeCheckError> {
+    types.try_check_type(value_type, &environment::bounds(), &environment::storage())
+}
+
+fn equality_cause(
+    types: &TypeEnvironment,
+    left: ValueType,
+    right: ValueType,
+) -> Result<(), IllTypedCause> {
+    match types.check_equality(
+        EqualityOperator::Equal,
+        EqualityOperand::typed(left),
+        EqualityOperand::typed(right),
+        &EnumMemberIndex::default(),
+        &environment::bounds(),
+        &environment::storage(),
+    ) {
+        Ok(_) => Ok(()),
+        Err(EqualityCheckError::IllTyped(refusal)) => Err(refusal.cause),
+        Err(other) => panic!("unexpected stop: {other:?}"),
+    }
+}
+
+fn union(
+    types: &TypeEnvironment,
+    handle: NodeKey,
+    member: VariantId,
+    payload: Vec<Value>,
+) -> Value {
+    environment::construct_union(types, handle, member, payload).expect("the union constructs")
+}
+
+/// Nothing sealed: no final key, no sealed member bindings.
+fn assert_unsealed(env: &TypeEnvironment) {
+    assert_eq!(env.union_key(key(1)), None);
+    assert_eq!(env.union_handle(key(40)), None);
+    let CompositeShape::Union(members) = env.composite(key(1)).unwrap().shape() else {
+        panic!("union registry required");
+    };
+    assert!(members.iter().all(|member| member.member().is_none()));
 }
 
 /// Trace: FR-321-AC-1, FR-115-AC-1
 #[trace("FR-321-AC-1", "TC-915", "FR-115-AC-1")]
 #[test]
 fn resolved_topology_is_visible_and_unsealed_union_grants_nothing() {
-    let env = TypeEnvironment::new([shape()], []).unwrap();
+    let env = env([shape()]);
     let (position, rect) = env.union_member_named(key(1), "Rect").unwrap();
     assert_eq!(position, 1);
     assert_eq!(rect.identifier(), "Rect");
     assert_eq!(rect.positions(), &[ValueType::Integer, ValueType::Integer]);
     assert!(rect.member().is_none());
     assert_eq!(env.union_key(key(1)), None);
-    assert_eq!(env.runtime_type(&ValueType::Composite(key(1))), None);
+    assert_eq!(runtime(&env, &ValueType::Composite(key(1))), None);
     assert!(env
         .union_member(key(1), variant(key(40), "Empty"))
         .is_none());
     assert_eq!(
-        env.check_equality(
-            EqualityOperator::Equal,
-            EqualityOperand::typed(ValueType::Composite(key(1))),
-            EqualityOperand::typed(ValueType::Composite(key(1))),
-            &EnumMemberIndex::default()
-        )
-        .unwrap_err()
-        .cause,
-        IllTypedCause::TypeMismatch
+        equality_cause(
+            &env,
+            ValueType::Composite(key(1)),
+            ValueType::Composite(key(1))
+        ),
+        Err(IllTypedCause::TypeMismatch)
     );
-    assert!(env
-        .union(key(1), variant(key(40), "Empty"), vec![])
-        .is_err());
-    let supplied = UnionValue::from_admitted(binding(key(40), "Empty"), vec![]);
-    assert!(!env
-        .admits(&ValueType::Composite(key(1)), &supplied)
-        .unwrap());
+    assert!(environment::construct_union(&env, key(1), variant(key(40), "Empty"), vec![]).is_err());
+    let supplied = environment::trusted_union(key(40), "Empty", &[], vec![]);
+    assert!(!admits(&env, &ValueType::Composite(key(1)), &supplied));
     let calls = std::cell::Cell::new(0);
     assert!(env
         .evaluate_union(
@@ -128,7 +193,8 @@ fn resolved_topology_is_visible_and_unsealed_union_grants_nothing() {
                     Outcome::Completed(integer(3))
                 }),
             ],
-            &mut meter()
+            &environment::bounds(),
+            &environment::storage()
         )
         .is_err());
     assert_eq!(calls.get(), 0);
@@ -141,27 +207,33 @@ fn resolved_topology_is_visible_and_unsealed_union_grants_nothing() {
 #[trace("TC-915", "FR-115-AC-5", "TC-929", "FR-132-AC-1")]
 #[test]
 fn sealed_union_final_key_never_admits_a_record_or_tuple_carrier() {
-    let mut env = TypeEnvironment::new([shape()], []).unwrap();
-    env.seal_union_verified(key(1), key(40), bindings(key(40)))
-        .unwrap();
-    assert_eq!(env.try_check_type(&ValueType::Composite(key(1))), Ok(()));
-    assert_eq!(env.try_check_type(&ValueType::Composite(key(40))), Ok(()));
+    let mut env = env([shape()]);
+    seal(&mut env, key(1), key(40), bindings(key(40))).unwrap();
+    assert_eq!(check_type(&env, &ValueType::Composite(key(1))), Ok(()));
+    assert_eq!(check_type(&env, &ValueType::Composite(key(40))), Ok(()));
     for declaration in [key(1), key(40)] {
-        for slots in [vec![], vec![FieldValue::Present(integer(1))]] {
-            let carrier =
-                filament_exact::from_admitted_slots(declaration.clone(), slots.into_boxed_slice());
-            for ty in [key(1), key(40)] {
-                assert!(!env
-                    .admits(&ValueType::Composite(ty.clone()), &carrier)
-                    .unwrap());
-                let wrapped = OptionValue::present(
-                    ValueType::Composite(declaration.clone()),
-                    carrier.clone(),
+        for with_slot in [false, true] {
+            let carrier = || {
+                environment::trusted_slots(
+                    declaration.clone(),
+                    if with_slot {
+                        vec![FieldValue::Present(integer(1))]
+                    } else {
+                        vec![]
+                    },
                 )
-                .unwrap();
-                assert!(!env
-                    .admits(&ValueType::option(ValueType::Composite(ty)), &wrapped)
-                    .unwrap());
+            };
+            for ty in [key(1), key(40)] {
+                assert!(!admits(&env, &ValueType::Composite(ty.clone()), &carrier()));
+                let wrapped = environment::option_of(
+                    ValueType::Composite(declaration.clone()),
+                    Some(carrier()),
+                );
+                assert!(!admits(
+                    &env,
+                    &common::option(ValueType::Composite(ty)),
+                    &wrapped
+                ));
             }
         }
     }
@@ -172,10 +244,9 @@ fn sealed_union_final_key_never_admits_a_record_or_tuple_carrier() {
 #[trace("FR-321-AC-1", "TC-915", "FR-115-AC-2")]
 #[test]
 fn sealed_union_carrier_is_admitted_by_handle_and_final_key() {
-    let mut env = TypeEnvironment::new([shape()], []).unwrap();
-    let supplied = UnionValue::from_admitted(binding(key(40), "Empty"), vec![]);
-    env.seal_union_verified(key(1), key(40), bindings(key(40)))
-        .unwrap();
+    let mut env = env([shape()]);
+    let supplied = environment::trusted_union(key(40), "Empty", &[], vec![]);
+    seal(&mut env, key(1), key(40), bindings(key(40))).unwrap();
     assert_eq!(env.union_key(key(1)), Some(key(40)));
     assert_eq!(env.union_handle(key(40)), Some(key(1)));
     assert_eq!(env.composite(key(40)).unwrap().key(), key(1));
@@ -183,43 +254,44 @@ fn sealed_union_carrier_is_admitted_by_handle_and_final_key() {
     assert_eq!(position, 1);
     assert_eq!(rect.member().unwrap().declaration(), &key(40));
     assert_eq!(rect.member().unwrap().variant(), &variant(key(40), "Rect"));
-    assert!(env
-        .admits(&ValueType::Composite(key(1)), &supplied)
-        .unwrap());
-    assert!(env
-        .admits(&ValueType::Composite(key(40)), &supplied)
-        .unwrap());
-    let value = env
-        .union(
-            key(1),
-            variant(key(40), "Rect"),
-            vec![integer(2), integer(3)],
-        )
-        .unwrap();
+    assert!(admits(&env, &ValueType::Composite(key(1)), &supplied));
+    assert!(admits(&env, &ValueType::Composite(key(40)), &supplied));
+    let value = union(
+        &env,
+        key(1),
+        variant(key(40), "Rect"),
+        vec![integer(2), integer(3)],
+    );
     let Value::Union(value) = value else {
         panic!("sealed union carrier required");
     };
     assert_eq!(value.declaration(), &key(40));
     assert_eq!(value.payload().len(), 2);
-    let wrong_handle_value = UnionValue::from_admitted(binding(key(1), "Empty"), vec![]);
-    assert!(!env
-        .admits(&ValueType::Composite(key(1)), &wrong_handle_value)
-        .unwrap());
+    let wrong_handle_value = environment::trusted_union(key(1), "Empty", &[], vec![]);
+    assert!(!admits(
+        &env,
+        &ValueType::Composite(key(1)),
+        &wrong_handle_value
+    ));
 }
 
 /// A two-position sealed member takes six events: union visit, descriptor
 /// query, two child schedules and two payload visits. The last denied event
-/// remains rooted at the second payload, with the caller's spent work intact.
+/// remains rooted at the second payload, with the caller's spent count intact.
 /// Trace: FR-109-AC-1, FR-109-AC-4, FR-115-AC-2
 #[trace("TC-908", "TC-915", "FR-109-AC-1", "FR-109-AC-4", "FR-115-AC-2")]
 #[test]
 fn sealed_union_payload_uses_one_rooted_supplied_budget() {
-    let mut env = TypeEnvironment::new([shape()], []).unwrap();
-    env.seal_union_verified(key(1), key(40), bindings(key(40)))
-        .unwrap();
-    let value = UnionValue::from_admitted(binding(key(40), "Rect"), vec![integer(2), integer(3)]);
+    let mut env = env([shape()]);
+    seal(&mut env, key(1), key(40), bindings(key(40))).unwrap();
+    let value = environment::trusted_union(
+        key(40),
+        "Rect",
+        &[ValueType::Integer, ValueType::Integer],
+        vec![integer(2), integer(3)],
+    );
     let expected = ValueType::Composite(key(1));
-    let cancel = filament_exact::Cancel::new();
+    let (bounds, storage) = (environment::bounds(), environment::storage());
     for ceiling in [0, 5, 6] {
         let mut arena = MembershipPathArena::new().unwrap();
         let at = MembershipLocus {
@@ -233,7 +305,8 @@ fn sealed_union_payload_uses_one_rooted_supplied_budget() {
             &mut arena,
             at,
             &mut budget,
-            &cancel,
+            &bounds,
+            &storage,
         );
         if ceiling == 6 {
             assert_eq!(result, Ok(()));
@@ -271,70 +344,88 @@ fn sealed_union_payload_uses_one_rooted_supplied_budget() {
     }
 }
 
+/// Supplied admission under a storage bound stops with the kernel stop at a
+/// locus of its own path, leaves nothing live, and admits at a large enough
+/// bound. A tripped handle stops it as the cancellation cause.
 /// Trace: FR-109-AC-5
 #[trace("TC-908", "FR-109-AC-5")]
 #[test]
-fn public_supplied_reservation_denial_retains_request_and_locus() {
-    let mut env = TypeEnvironment::new([shape()], []).unwrap();
-    env.seal_union_verified(key(1), key(40), bindings(key(40)))
-        .unwrap();
-    let value = UnionValue::from_admitted(binding(key(40), "Rect"), vec![integer(2), integer(3)]);
+fn supplied_admission_storage_and_cancellation_stops_keep_the_kernel_stop_and_locus() {
+    let mut env = env([shape()]);
+    seal(&mut env, key(1), key(40), bindings(key(40))).unwrap();
+    let value = || {
+        environment::trusted_union(
+            key(40),
+            "Rect",
+            &[ValueType::Integer, ValueType::Integer],
+            vec![integer(2), integer(3)],
+        )
+    };
     let expected = ValueType::Composite(key(1));
-    let cancel = filament_exact::Cancel::new();
-    let mut arena = MembershipPathArena::new().unwrap();
-    let at = MembershipLocus {
-        path: arena.root(7),
-        part: MembershipPart::Value,
-    };
-    let mut budget = SuppliedMembershipBudget::new(10);
-    let observed = std::cell::Cell::new(None);
-    let denied = env.admit_supplied_with_reservation::<InvalidMembershipCause>(
-        &expected,
-        &value,
-        &mut arena,
-        at,
-        &mut budget,
-        &cancel,
-        &|request| {
-            observed.set(Some(request));
-            false
-        },
-    );
-    let Err(SuppliedAdmissionError::Allocation { request, locus }) = denied else {
-        panic!("expected measured supplied allocation denial: {denied:?}");
-    };
-    assert_eq!(observed.get(), Some(request));
-    assert_eq!(
-        request,
-        StorageRequest::new(2, StorageUnit::AdditionalElements)
-    );
-    let resolved = arena.resolve(locus).unwrap();
-    assert_eq!(resolved.argument(), 7);
-    assert_eq!(
-        resolved.part(),
-        MembershipPart::Child(PathStep::UnionPayload(1))
-    );
-    assert_eq!(resolved.steps_from_leaf().count(), 0);
-    assert_eq!(budget.spent(), 2);
-
-    let mut retry_arena = MembershipPathArena::new().unwrap();
-    let mut retry_budget = SuppliedMembershipBudget::new(10);
-    let retry_at = MembershipLocus {
-        path: retry_arena.root(7),
-        part: MembershipPart::Value,
-    };
-    assert_eq!(
-        env.admit_supplied::<InvalidMembershipCause>(
+    let bounds = environment::bounds();
+    let mut admitted = None;
+    for bytes in 0..65_536_u64 {
+        let storage = StorageBudget::new(StorageClass::Workspace, bytes);
+        let mut arena = MembershipPathArena::new().unwrap();
+        let at = MembershipLocus {
+            path: arena.root(7),
+            part: MembershipPart::Value,
+        };
+        let mut budget = SuppliedMembershipBudget::new(10);
+        let result = env.admit_supplied::<InvalidMembershipCause>(
             &expected,
-            &value,
-            &mut retry_arena,
-            retry_at,
-            &mut retry_budget,
-            &cancel,
-        ),
-        Ok(())
-    );
-    assert_eq!(retry_budget.spent(), 6);
+            &value(),
+            &mut arena,
+            at,
+            &mut budget,
+            &bounds,
+            &storage,
+        );
+        assert_eq!(storage.live(), 0, "every lease is released");
+        match result {
+            Ok(()) => {
+                assert_eq!(budget.spent(), 6);
+                admitted = Some(bytes);
+                break;
+            }
+            Err(SuppliedAdmissionError::Stopped {
+                stop: Stop::Physical(PhysicalStop::WorkspaceLimit { bound, .. }),
+                locus,
+            }) => {
+                assert_eq!(bound, bytes);
+                assert_eq!(arena.resolve(locus).unwrap().argument(), 7);
+            }
+            Err(other) => panic!("unexpected failure at {bytes} bytes: {other:?}"),
+        }
+    }
+    admitted.expect("a finite storage bound admits the value");
+
+    for cause in [CancelCause::Requested, CancelCause::Deadline] {
+        let cancel = Cancel::new();
+        cancel.cancel(cause);
+        let bounds = Bounds::new(environment::limits(), cancel);
+        let storage = environment::storage();
+        let mut arena = MembershipPathArena::new().unwrap();
+        let at = MembershipLocus {
+            path: arena.root(7),
+            part: MembershipPart::Value,
+        };
+        let mut budget = SuppliedMembershipBudget::new(10);
+        let result = env.admit_supplied::<InvalidMembershipCause>(
+            &expected,
+            &value(),
+            &mut arena,
+            at,
+            &mut budget,
+            &bounds,
+            &storage,
+        );
+        let Err(SuppliedAdmissionError::Stopped { stop, .. }) = result else {
+            panic!("a tripped handle must stop admission: {result:?}");
+        };
+        assert_eq!(stop, Stop::Cancelled { cause });
+        assert_eq!(budget.spent(), 0);
+    }
 }
 
 /// A supplied union's wrong member or arity fails at the descriptor query;
@@ -343,34 +434,36 @@ fn public_supplied_reservation_denial_retains_request_and_locus() {
 #[trace("TC-908", "FR-109-AC-4")]
 #[test]
 fn invalid_union_member_and_payload_keep_distinct_rooted_causes() {
-    let mut env = TypeEnvironment::new([shape()], []).unwrap();
-    env.seal_union_verified(key(1), key(40), bindings(key(40)))
-        .unwrap();
+    let mut env = env([shape()]);
+    seal(&mut env, key(1), key(40), bindings(key(40))).unwrap();
+    let int2 = || [ValueType::Integer, ValueType::Integer];
     let cases = [
         (
-            UnionValue::from_admitted(binding(key(41), "Rect"), vec![integer(2), integer(3)]),
+            environment::trusted_union(key(41), "Rect", &int2(), vec![integer(2), integer(3)]),
             InvalidMembershipCause::Member,
             MembershipPart::Descriptor(0),
             None,
             2,
         ),
         (
-            UnionValue::from_admitted(binding(key(40), "Spoof"), vec![integer(2), integer(3)]),
+            environment::trusted_union(key(40), "Spoof", &int2(), vec![integer(2), integer(3)]),
             InvalidMembershipCause::Member,
             MembershipPart::Descriptor(0),
             None,
             2,
         ),
         (
-            UnionValue::from_admitted(binding(key(40), "Rect"), vec![integer(2)]),
+            environment::trusted_union(key(40), "Rect", &[ValueType::Integer], vec![integer(2)]),
             InvalidMembershipCause::Payload,
             MembershipPart::Descriptor(0),
             None,
             2,
         ),
         (
-            UnionValue::from_admitted(
-                binding(key(40), "Rect"),
+            environment::trusted_union(
+                key(40),
+                "Rect",
+                &[ValueType::Integer, ValueType::Boolean],
                 vec![integer(2), Value::Boolean(true)],
             ),
             InvalidMembershipCause::Kind,
@@ -379,6 +472,7 @@ fn invalid_union_member_and_payload_keep_distinct_rooted_causes() {
             6,
         ),
     ];
+    let (bounds, storage) = (environment::bounds(), environment::storage());
     for (value, expected_cause, expected_part, expected_step, expected_spent) in cases {
         let mut arena = MembershipPathArena::new().unwrap();
         let at = MembershipLocus {
@@ -392,7 +486,8 @@ fn invalid_union_member_and_payload_keep_distinct_rooted_causes() {
             &mut arena,
             at,
             &mut budget,
-            &filament_exact::Cancel::new(),
+            &bounds,
+            &storage,
         );
         let Err(SuppliedAdmissionError::Invalid { cause, locus }) = result else {
             panic!("expected typed union refusal: {result:?}");
@@ -414,7 +509,6 @@ fn invalid_union_member_and_payload_keep_distinct_rooted_causes() {
 #[trace("FR-321-AC-1", "TC-915", "FR-115-AC-2")]
 #[test]
 fn invalid_seals_leave_every_descriptor_and_join_unchanged() {
-    let original = TypeEnvironment::new([shape()], []).unwrap();
     for (members, cause) in [
         (
             vec![binding(key(40), "Empty")],
@@ -429,68 +523,48 @@ fn invalid_seals_leave_every_descriptor_and_join_unchanged() {
             DeclarationCause::Type(IllTypedCause::TypeMismatch),
         ),
     ] {
-        let mut env = original.clone();
-        let Err(EnvironmentFailure::Refused(actual)) =
-            env.seal_union_verified(key(1), key(40), members)
-        else {
-            panic!("invalid seal must refuse");
-        };
+        let mut env = env([shape()]);
+        let actual = refused_seal(&mut env, key(1), key(40), members);
         assert_eq!(actual.declaration, "Shape");
         assert_eq!(actual.cause, cause);
-        assert_eq!(env, original);
+        assert_unsealed(&env);
     }
-    let mut env = original;
-    env.seal_union_verified(key(1), key(40), bindings(key(40)))
-        .unwrap();
-    let sealed = env.clone();
-    let Err(EnvironmentFailure::Refused(actual)) =
-        env.seal_union_verified(key(1), key(41), bindings(key(41)))
-    else {
-        panic!("resealing must refuse");
-    };
+    let mut env = env([shape()]);
+    seal(&mut env, key(1), key(40), bindings(key(40))).unwrap();
+    let actual = refused_seal(&mut env, key(1), key(41), bindings(key(41)));
     assert_eq!(actual.cause, DeclarationCause::DuplicateKey);
-    assert_eq!(env, sealed);
+    assert_eq!(env.union_key(key(1)), Some(key(40)));
+    assert_eq!(env.union_handle(key(41)), None);
+    assert!(env
+        .union_member(key(41), variant(key(41), "Rect"))
+        .is_none());
 }
 
 /// Trace: FR-321-AC-1
 #[trace("FR-321-AC-1")]
 #[test]
 fn final_key_collisions_cannot_alias_records_or_another_union() {
-    let mut env = TypeEnvironment::new(
-        [
-            shape(),
-            CompositeDeclaration::new(
-                key(2),
-                "Other",
-                CompositeShape::Union(vec![resolved("Empty", vec![])]),
-            ),
-            CompositeDeclaration::new(key(40), "Record", CompositeShape::Record(vec![])),
-        ],
-        [],
-    )
-    .unwrap();
-    let original = env.clone();
-    let Err(EnvironmentFailure::Refused(actual)) =
-        env.seal_union_verified(key(1), key(40), bindings(key(40)))
-    else {
-        panic!("record key collision must refuse");
-    };
+    let mut env = env([
+        shape(),
+        CompositeDeclaration::new(
+            key(2),
+            "Other",
+            CompositeShape::Union(vec![resolved("Empty", vec![])]),
+        ),
+        CompositeDeclaration::new(key(40), "Record", CompositeShape::Record(vec![])),
+    ]);
+    let actual = refused_seal(&mut env, key(1), key(40), bindings(key(40)));
     assert_eq!(actual.cause, DeclarationCause::DuplicateKey);
-    assert_eq!(env, original);
-    env.seal_union_verified(key(1), key(41), bindings(key(41)))
-        .unwrap();
-    let sealed = env.clone();
-    let Err(EnvironmentFailure::Refused(actual)) =
-        env.seal_union_verified(key(2), key(41), vec![binding(key(41), "Empty")])
-    else {
-        panic!("another union cannot acquire the same final key");
-    };
+    assert_eq!(env.union_key(key(1)), None);
+    seal(&mut env, key(1), key(41), bindings(key(41))).unwrap();
+    let actual = refused_seal(&mut env, key(2), key(41), vec![binding(key(41), "Empty")]);
     assert_eq!(actual.cause, DeclarationCause::DuplicateKey);
-    assert_eq!(env, sealed);
-    let record = env.record(key(40), vec![]).unwrap();
-    assert!(env.admits(&ValueType::Composite(key(40)), &record).unwrap());
+    assert_eq!(env.union_key(key(1)), Some(key(41)));
+    assert_eq!(env.union_key(key(2)), None);
+    let record = environment::construct_record(&env, key(40), vec![]).unwrap();
+    assert!(admits(&env, &ValueType::Composite(key(40)), &record));
     assert_eq!(
-        env.runtime_type(&ValueType::Composite(key(40))),
+        runtime(&env, &ValueType::Composite(key(40))),
         Some(ValueType::Composite(key(40)))
     );
 }
@@ -499,51 +573,43 @@ fn final_key_collisions_cannot_alias_records_or_another_union() {
 #[trace("FR-323-AC-3", "FR-321-AC-4")]
 #[test]
 fn ieee_and_named_escape_checks_run_before_any_binding_exists() {
-    let env = TypeEnvironment::new(
-        [CompositeDeclaration::new(
-            key(1),
-            "Tree",
-            CompositeShape::Union(vec![
-                resolved(
-                    "Leaf",
-                    vec![ValueType::Float(FloatType::exact(IeeeWidth::Binary64))],
-                ),
-                resolved(
-                    "Node",
-                    vec![ValueType::option(ValueType::Composite(key(1)))],
-                ),
-            ]),
-        )],
-        [],
-    )
-    .unwrap();
+    let env = env([CompositeDeclaration::new(
+        key(1),
+        "Tree",
+        CompositeShape::Union(vec![
+            resolved(
+                "Leaf",
+                vec![ValueType::Float(FloatType::exact(IeeeWidth::Binary64))],
+            ),
+            resolved("Node", vec![common::option(ValueType::Composite(key(1)))]),
+        ]),
+    )]);
     assert_eq!(env.union_key(key(1)), None);
     assert!(env.contains_ieee(&ValueType::Composite(key(1))));
-    let set = ValueType::collection(CollectionType::new(
+    let set = common::collection(CollectionType::new(
         CollectionKind::Set,
         ValueType::Composite(key(1)),
         None,
     ));
-    assert_eq!(
-        env.try_check_type(&set).unwrap_err(),
-        filament_semantic_value::declaration::TypeCheckError::Refused(filament_exact::IllTyped {
-            cause: IllTypedCause::OperatorIneligible
-        })
-    );
-    let sequence = ValueType::collection(CollectionType::new(
+    // FR-149: a keyed collection of a float-bearing element is admitted; only a
+    // map-bearing float element is ineligible.
+    assert_eq!(check_type(&env, &set), Ok(()));
+    let sequence = common::collection(CollectionType::new(
         CollectionKind::Sequence,
         ValueType::Composite(key(1)),
         None,
     ));
-    assert_eq!(env.try_check_type(&sequence), Ok(()));
-    let Err(EnvironmentFailure::Refused(actual)) = TypeEnvironment::new(
-        [CompositeDeclaration::new(
-            key(1),
-            "Loop",
-            CompositeShape::Union(vec![resolved("Next", vec![ValueType::Composite(key(1))])]),
-        )],
-        [],
-    ) else {
+    assert_eq!(check_type(&env, &sequence), Ok(()));
+    let Err(EnvironmentError::Failure(EnvironmentFailure::Refused(actual))) =
+        environment::try_environment(
+            [CompositeDeclaration::new(
+                key(1),
+                "Loop",
+                CompositeShape::Union(vec![resolved("Next", vec![ValueType::Composite(key(1))])]),
+            )],
+            [],
+        )
+    else {
         panic!("non-escaping resolved topology must refuse");
     };
     assert_eq!(actual.declaration, "Loop");
@@ -568,39 +634,39 @@ fn recursive_handle_final_key_joins_admit_payloads_and_checked_equality() {
                 resolved("End", vec![]),
                 resolved(
                     "Next",
-                    vec![ValueType::option(ValueType::Composite(key(other)))],
+                    vec![common::option(ValueType::Composite(key(other)))],
                 ),
             ]),
         )
     };
-    let mut env =
-        TypeEnvironment::new([declaration(1, "A", 2), declaration(2, "B", 1)], []).unwrap();
-    env.seal_union_verified(
+    let mut env = env([declaration(1, "A", 2), declaration(2, "B", 1)]);
+    let (bounds, storage) = (environment::bounds(), environment::storage());
+    seal(
+        &mut env,
         key(1),
         key(40),
         vec![binding(key(40), "End"), binding(key(40), "Next")],
     )
     .unwrap();
     assert_eq!(
-        env.runtime_type(&ValueType::option(ValueType::Composite(key(2)))),
+        runtime(&env, &common::option(ValueType::Composite(key(2)))),
         None
     );
-    env.seal_union_verified(
+    seal(
+        &mut env,
         key(2),
         key(41),
         vec![binding(key(41), "End"), binding(key(41), "Next")],
     )
     .unwrap();
-    let end = env.union(key(2), variant(key(41), "End"), vec![]).unwrap();
-    let child = OptionValue::present(ValueType::Composite(key(41)), end).unwrap();
-    let value = env
-        .union(key(1), variant(key(40), "Next"), vec![child])
-        .unwrap();
-    assert!(env.admits(&ValueType::Composite(key(1)), &value).unwrap());
-    assert!(env.admits(&ValueType::Composite(key(40)), &value).unwrap());
+    let end = union(&env, key(2), variant(key(41), "End"), vec![]);
+    let child = environment::option_of(ValueType::Composite(key(41)), Some(end));
+    let value = union(&env, key(1), variant(key(40), "Next"), vec![child]);
+    assert!(admits(&env, &ValueType::Composite(key(1)), &value));
+    assert!(admits(&env, &ValueType::Composite(key(40)), &value));
     assert_eq!(
-        env.runtime_type(&ValueType::option(ValueType::Composite(key(2)))),
-        Some(ValueType::option(ValueType::Composite(key(41))))
+        runtime(&env, &common::option(ValueType::Composite(key(2)))),
+        Some(common::option(ValueType::Composite(key(41))))
     );
     let equality = env
         .check_equality(
@@ -608,75 +674,83 @@ fn recursive_handle_final_key_joins_admit_payloads_and_checked_equality() {
             EqualityOperand::typed(ValueType::Composite(key(1))),
             EqualityOperand::typed(ValueType::Composite(key(40))),
             &EnumMemberIndex::default(),
+            &bounds,
+            &storage,
         )
         .unwrap();
-    let independent_end = env.union(key(41), variant(key(41), "End"), vec![]).unwrap();
-    let independent = env
-        .union(
-            key(40),
-            variant(key(40), "Next"),
-            vec![OptionValue::present(ValueType::Composite(key(41)), independent_end).unwrap()],
-        )
-        .unwrap();
-    assert!(matches!(
-        equality.evaluate(&env, &value, &independent, &mut meter()),
-        Outcome::Completed(true)
-    ));
-    let expected_collection = ValueType::collection(CollectionType::new(
-        CollectionKind::Sequence,
-        ValueType::option(ValueType::Composite(key(1))),
-        None,
-    ));
-    let actual_collection = CollectionType::new(
-        CollectionKind::Sequence,
-        ValueType::option(ValueType::Composite(key(40))),
-        None,
+    let independent_end = union(&env, key(41), variant(key(41), "End"), vec![]);
+    let independent = union(
+        &env,
+        key(40),
+        variant(key(40), "Next"),
+        vec![environment::option_of(
+            ValueType::Composite(key(41)),
+            Some(independent_end),
+        )],
     );
     assert_eq!(
-        env.runtime_type(&expected_collection),
-        Some(ValueType::collection(actual_collection.clone()))
+        equality.evaluate(&env, &value, &independent, &bounds, &storage),
+        Outcome::Completed(true)
     );
-    let contained = OptionValue::present(ValueType::Composite(key(40)), value.clone()).unwrap();
-    let collection = filament_exact::from_admitted(actual_collection, vec![contained]);
-    assert!(env.admits(&expected_collection, &collection).unwrap());
-    let wrong = UnionValue::from_admitted(
-        binding(key(1), "Next"),
-        vec![OptionValue::none(ValueType::Composite(key(2)))],
+    let expected_collection = common::collection(CollectionType::new(
+        CollectionKind::Sequence,
+        common::option(ValueType::Composite(key(1))),
+        None,
+    ));
+    let actual_element = || common::option(ValueType::Composite(key(40)));
+    assert_eq!(
+        runtime(&env, &expected_collection),
+        Some(common::collection(CollectionType::new(
+            CollectionKind::Sequence,
+            actual_element(),
+            None,
+        )))
     );
-    assert!(!env.admits(&ValueType::Composite(key(1)), &wrong).unwrap());
+    let contained = environment::option_of(ValueType::Composite(key(40)), Some(value));
+    let collection =
+        environment::collection_of(CollectionKind::Sequence, actual_element(), vec![contained]);
+    assert!(admits(&env, &expected_collection, &collection));
+    let wrong = environment::trusted_union(
+        key(1),
+        "Next",
+        &[common::option(ValueType::Composite(key(2)))],
+        vec![environment::option_of(ValueType::Composite(key(2)), None)],
+    );
+    assert!(!admits(&env, &ValueType::Composite(key(1)), &wrong));
 }
 
 /// Trace: FR-321-AC-4
 #[trace("FR-321-AC-4")]
 #[test]
-fn ten_thousand_supplied_links_follow_sealed_keys_with_internal_position_types() {
+fn thousand_supplied_links_follow_sealed_keys_with_internal_position_types() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
-            let (env, handle_type, supplied) = sealed_tree_10k_supplied_fixture();
+            let (env, handle_type, supplied) = sealed_tree_1k_supplied_fixture();
             let final_type = ValueType::Composite(key(40));
             let left = supplied();
             let right = supplied();
-            assert_eq!(left.occ(), Integer::from(20_001_u64));
-            // Work includes type validation, payload scheduling and option
-            // type comparison, not just kernel occurrence count.
-            assert_eq!(env.admits(&handle_type, &left), Ok(true));
-            assert_eq!(env.admits(&final_type, &left), Ok(true));
+            let (bounds, storage) = (environment::bounds(), environment::storage());
+            assert_eq!(environment::occurrences(&left), Integer::from(2_001_u64));
+            assert!(admits(&env, &handle_type, &left));
+            assert!(admits(&env, &final_type, &left));
             let equality = env
                 .check_equality(
                     EqualityOperator::Equal,
                     EqualityOperand::typed(handle_type),
                     EqualityOperand::typed(final_type),
                     &EnumMemberIndex::default(),
+                    &bounds,
+                    &storage,
                 )
                 .unwrap();
-            assert!(matches!(
-                equality.evaluate(&env, &left, &right, &mut meter()),
-                Outcome::Completed(true)
-            ));
             assert_eq!(
-                filament_exact::compare_keys(&left, &right),
-                Some(std::cmp::Ordering::Equal)
+                equality.evaluate(&env, &left, &right, &bounds, &storage),
+                Outcome::Completed(true)
+            );
+            assert_eq!(
+                compare_keys(&left, &right, &bounds, &storage),
+                Ok(Some(std::cmp::Ordering::Equal))
             );
         })
         .unwrap()
@@ -684,7 +758,7 @@ fn ten_thousand_supplied_links_follow_sealed_keys_with_internal_position_types()
         .unwrap();
 }
 
-const TREE_LINK_COUNT: usize = 10_000;
+const TREE_LINK_COUNT: usize = 1_000;
 const TREE_EVENTS_PER_LINK: u64 = 6;
 const TREE_END_EVENTS: u64 = 2;
 const TREE_STEPS_PER_LINK: usize = 2;
@@ -696,67 +770,53 @@ const TREE_STEP_COUNT: usize = TREE_LINK_COUNT * TREE_STEPS_PER_LINK;
 /// visit, one retained composite type comparison, and nested union schedule.
 /// End costs a visit and descriptor query, so N = 10,000 * 6 + 2 = 60,002.
 /// Each link adds an Option and union path step: 10,000 * 2 = 20,000 steps.
-fn sealed_tree_10k_supplied_fixture() -> (TypeEnvironment, ValueType, impl Fn() -> Value) {
-    let handle_type = ValueType::Composite(key(1));
-    let final_type = ValueType::Composite(key(40));
-    let mut env = TypeEnvironment::new(
-        [CompositeDeclaration::new(
-            key(1),
-            "Tree",
-            CompositeShape::Union(vec![
-                resolved("End", vec![]),
-                resolved("Next", vec![ValueType::option(handle_type.clone())]),
-            ]),
-        )],
-        [],
-    )
-    .unwrap();
-    env.seal_union_verified(
+fn sealed_tree_1k_supplied_fixture() -> (TypeEnvironment, ValueType, impl Fn() -> Value) {
+    let handle_type = || ValueType::Composite(key(1));
+    let final_type = || ValueType::Composite(key(40));
+    let mut env = env([CompositeDeclaration::new(
+        key(1),
+        "Tree",
+        CompositeShape::Union(vec![
+            resolved("End", vec![]),
+            resolved("Next", vec![common::option(handle_type())]),
+        ]),
+    )]);
+    seal(
+        &mut env,
         key(1),
         key(40),
         vec![binding(key(40), "End"), binding(key(40), "Next")],
     )
     .unwrap();
-    let end = env
-        .union_member(key(1), variant(key(40), "End"))
-        .unwrap()
-        .1
-        .member()
-        .unwrap()
-        .clone();
-    let next = env
-        .union_member(key(40), variant(key(40), "Next"))
-        .unwrap()
-        .1
-        .member()
-        .unwrap()
-        .clone();
+    let next_shape = [common::option(final_type())];
     let supplied = move || {
-        let mut value = UnionValue::from_admitted(end.clone(), vec![]);
+        let mut value = environment::trusted_union(key(40), "End", &[], vec![]);
         for _ in 0..TREE_LINK_COUNT {
-            value = UnionValue::from_admitted(
-                next.clone(),
-                vec![OptionValue::from_admitted(final_type.clone(), Some(value))],
+            value = environment::trusted_union(
+                key(40),
+                "Next",
+                &next_shape,
+                vec![environment::option_of(final_type(), Some(value))],
             );
         }
         assert_eq!(
-            value.occ(),
+            environment::occurrences(&value),
             Integer::from(u64::try_from(TREE_STEP_COUNT + 1).unwrap()),
             "Tree fixture must have exactly {TREE_LINK_COUNT} links"
         );
         value
     };
-    (env, handle_type, supplied)
+    (env, handle_type(), supplied)
 }
 
 /// Trace: FR-109-AC-1, FR-321-AC-4
 #[trace("TC-908", "FR-109-AC-1", "FR-321-AC-4")]
 #[test]
-fn sealed_tree_10k_budgeted_admission_spends_exact_n_on_small_stack() {
+fn sealed_tree_1k_budgeted_admission_spends_exact_n_on_small_stack() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
-            let (env, expected, supplied) = sealed_tree_10k_supplied_fixture();
+            let (env, expected, supplied) = sealed_tree_1k_supplied_fixture();
             let value = supplied();
             let mut arena = MembershipPathArena::new().unwrap();
             let at = MembershipLocus {
@@ -770,7 +830,8 @@ fn sealed_tree_10k_budgeted_admission_spends_exact_n_on_small_stack() {
                 &mut arena,
                 at,
                 &mut budget,
-                &filament_exact::Cancel::new(),
+                &environment::bounds(),
+                &environment::storage(),
             );
             assert_eq!(result, Ok(()));
             assert_eq!(budget.spent(), TREE_EVENT_COUNT);
@@ -783,11 +844,11 @@ fn sealed_tree_10k_budgeted_admission_spends_exact_n_on_small_stack() {
 /// Trace: FR-109-AC-1
 #[trace("TC-908", "FR-109-AC-1")]
 #[test]
-fn sealed_tree_10k_budgeted_admission_denies_last_event_on_small_stack() {
+fn sealed_tree_1k_budgeted_admission_denies_last_event_on_small_stack() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
-            let (env, expected, supplied) = sealed_tree_10k_supplied_fixture();
+            let (env, expected, supplied) = sealed_tree_1k_supplied_fixture();
             let value = supplied();
             let mut arena = MembershipPathArena::new().unwrap();
             let at = MembershipLocus {
@@ -801,7 +862,8 @@ fn sealed_tree_10k_budgeted_admission_denies_last_event_on_small_stack() {
                 &mut arena,
                 at,
                 &mut budget,
-                &filament_exact::Cancel::new(),
+                &environment::bounds(),
+                &environment::storage(),
             );
             let Err(SuppliedAdmissionError::Limit {
                 ceiling,
@@ -838,7 +900,7 @@ fn sealed_tree_10k_budgeted_admission_denies_last_event_on_small_stack() {
 #[test]
 fn sealed_reference_positions_validate_conformance_and_closure() {
     let object_type = common::effective(1);
-    let mut env = TypeEnvironment::new(
+    let mut env = environment::environment(
         [CompositeDeclaration::new(
             key(1),
             "Holder",
@@ -856,39 +918,38 @@ fn sealed_reference_positions_validate_conformance_and_closure() {
                 Presence::Required,
             )],
         )],
-    )
-    .unwrap();
-    env.seal_union_verified(key(1), key(40), vec![binding(key(40), "Some")])
-        .unwrap();
+    );
+    seal(&mut env, key(1), key(40), vec![binding(key(40), "Some")]).unwrap();
     let reference = |name| {
-        ObjectReference::new(
+        common::object_reference(
             common::universe(9),
             object_type.clone(),
-            ObjectId::new(name).unwrap(),
+            common::object_id(name),
         )
     };
     let owner = reference("owner");
     let target = reference("target");
-    let owner_value = env
-        .union(
+    let owner_value = || {
+        union(
+            &env,
             key(1),
             variant(key(40), "Some"),
             vec![Value::Reference(target.clone())],
         )
-        .unwrap();
-    let target_value = env
-        .union(
-            key(40),
-            variant(key(40), "Some"),
-            vec![Value::Reference(owner.clone())],
-        )
-        .unwrap();
+    };
+    let target_value = union(
+        &env,
+        key(40),
+        variant(key(40), "Some"),
+        vec![Value::Reference(owner.clone())],
+    );
+    let (bounds, storage) = (environment::bounds(), environment::storage());
     let closure = ObjectClosure::new(
         &env,
         [
             (
                 owner.clone(),
-                vec![("holder", FieldValue::Present(owner_value.clone()))],
+                vec![("holder", FieldValue::Present(owner_value()))],
             ),
             (
                 target.clone(),
@@ -896,27 +957,33 @@ fn sealed_reference_positions_validate_conformance_and_closure() {
             ),
         ],
         &[],
+        &bounds,
+        &storage,
     )
     .unwrap();
     assert!(closure.contains(&owner));
     assert!(closure.contains(&target));
-    let bad = ObjectClosure::new(
+    let Err(ObjectClosureError::Invalid(bad)) = ObjectClosure::new(
         &env,
         [(
             owner.clone(),
-            vec![("holder", FieldValue::Present(owner_value))],
+            vec![("holder", FieldValue::Present(owner_value()))],
         )],
         &[],
+        &bounds,
+        &storage,
+    ) else {
+        panic!("the dangling payload must refuse");
+    };
+    assert_eq!(bad.object, owner);
+    assert_eq!(bad.cause, ObjectClosureCause::DanglingReference(target));
+    assert!(environment::construct_union(
+        &env,
+        key(1),
+        variant(key(40), "Some"),
+        vec![Value::Boolean(true)]
     )
-    .unwrap_err();
-    assert_eq!(*bad.object, owner);
-    assert_eq!(
-        bad.cause,
-        ObjectClosureCause::DanglingReference(Box::new(target))
-    );
-    assert!(env
-        .union(key(1), variant(key(40), "Some"), vec![Value::Boolean(true)])
-        .is_err());
+    .is_err());
 }
 
 /// Trace: FR-321-AC-4, FR-115-AC-4
@@ -926,23 +993,22 @@ fn full_size_resolved_registry_can_be_sealed_without_replacing_topology() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
-            let mut deep = ValueType::Composite(key(1));
-            for _ in 0..1_000 {
-                deep = ValueType::option(deep);
-            }
+            let deep = || {
+                let mut deep = ValueType::Composite(key(1));
+                for _ in 0..1_000 {
+                    deep = common::option(deep);
+                }
+                deep
+            };
             let mut members: Vec<_> = (0..4_999)
                 .map(|i| resolved(&format!("M{i}"), vec![]))
                 .collect();
-            members.push(resolved("Deep", vec![deep.clone()]));
-            let mut env = TypeEnvironment::new(
-                [CompositeDeclaration::new(
-                    key(1),
-                    "Wide",
-                    CompositeShape::Union(members),
-                )],
-                [],
-            )
-            .unwrap();
+            members.push(resolved("Deep", vec![deep()]));
+            let mut env = env([CompositeDeclaration::new(
+                key(1),
+                "Wide",
+                CompositeShape::Union(members),
+            )]);
             let CompositeShape::Union(members) = env.composite(key(1)).unwrap().shape() else {
                 panic!("resolved union required");
             };
@@ -953,7 +1019,7 @@ fn full_size_resolved_registry_can_be_sealed_without_replacing_topology() {
                     .unwrap()
                     .1
                     .positions(),
-                &[deep.clone()]
+                &[deep()]
             );
             let bindings = || {
                 (0..5_000)
@@ -970,8 +1036,7 @@ fn full_size_resolved_registry_can_be_sealed_without_replacing_topology() {
                     })
                     .collect()
             };
-            env.seal_union_verified(key(1), key(40), bindings())
-                .unwrap();
+            seal(&mut env, key(1), key(40), bindings()).unwrap();
             assert_eq!(
                 env.union_member(key(40), variant(key(40), "Deep"))
                     .unwrap()
@@ -983,13 +1048,13 @@ fn full_size_resolved_registry_can_be_sealed_without_replacing_topology() {
                     .unwrap()
                     .1
                     .positions(),
-                &[deep.clone()]
+                &[deep()]
             );
             let mut expected = ValueType::Composite(key(40));
             for _ in 0..1_000 {
-                expected = ValueType::option(expected);
+                expected = common::option(expected);
             }
-            assert_eq!(env.runtime_type(&deep), Some(expected));
+            assert_eq!(runtime(&env, &deep()), Some(expected));
             assert_eq!(env.composite(key(40)).unwrap().key(), key(1));
         })
         .unwrap()

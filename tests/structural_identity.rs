@@ -2,25 +2,29 @@
 //! Discriminating structural identity controls for FR-128.
 
 mod common;
+#[path = "common/environment.rs"]
+mod environment;
 
 use std::collections::BTreeMap;
 
-use filament_exact::{IllTypedCause, Integer, Rational, ValueType, VariantId};
+use filament_exact::{IllTypedCause, ValueType, VariantId};
 use filament_semantic_value::declaration::{
-    CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentFailure, FieldDeclaration,
-    ObjectTypeDeclaration, TypeEnvironment,
+    CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentError, EnvironmentFailure,
+    FieldDeclaration, ObjectTypeDeclaration,
 };
 use filament_semantic_value::enumeration::{EnumDeclaration, EnumMemberIndex};
 use filament_semantic_value::semantic_node::{InvalidSemanticGraph, SemanticGraphCause};
-use filament_semantic_value::unit::{DimensionNode, NominalDeclaration, UnitGraph, UnitNode};
+use filament_semantic_value::unit::{
+    DimensionNode, NominalDeclaration, UnitGraph, UnitGraphError, UnitNode,
+};
 use ix_trace_rs::trace;
 
 fn root(dimension: filament_exact::NodeKey) -> UnitNode {
     UnitNode::checked(
         dimension,
         None,
-        Rational::from_integer(Integer::one()),
-        Rational::from_integer(Integer::zero()),
+        environment::int_rational(1),
+        environment::int_rational(0),
         NominalDeclaration::default(),
     )
     .expect("root fixture is canonical")
@@ -37,25 +41,38 @@ fn node_components_separate_dimension_unit_composite_and_enum_lookups() {
         DimensionNode::checked(vec![], NominalDeclaration::default()).unwrap(),
     )]);
     let units = BTreeMap::from([(unit.clone(), root(admitted.clone()))]);
-    let graph = UnitGraph::from_checked_nodes(&dimensions, &units).unwrap();
-    let types = TypeEnvironment::new(
+    let (bounds, storage) = (environment::bounds(), environment::storage());
+    let graph = UnitGraph::from_checked_nodes(&dimensions, &units, &bounds, &storage).unwrap();
+    let types = environment::environment(
         [CompositeDeclaration::new(
             admitted.clone(),
             "Record",
             CompositeShape::Record(vec![]),
         )],
         [],
+    );
+    let enum_type = EnumDeclaration::new(
+        admitted.clone(),
+        false,
+        vec!["Case".into()],
+        &bounds,
+        &storage,
     )
+    .unwrap()
     .unwrap();
-    let enum_type = EnumDeclaration::new(admitted.clone(), false, vec!["Case".into()]).unwrap();
     let mut enum_index = EnumMemberIndex::default();
-    enum_index.record(enum_type.member("Case", unit.clone()).unwrap());
+    enum_index.record(
+        enum_type
+            .member("Case", unit.clone(), &bounds, &storage)
+            .unwrap()
+            .unwrap(),
+    );
 
     assert!(graph.dimension(admitted.clone()).is_some());
     assert!(graph.unit(unit.clone()).is_some());
     assert!(types.composite(admitted.clone()).is_some());
     assert!(enum_index
-        .resolve(VariantId::new(admitted.clone(), "Case").unwrap())
+        .resolve(VariantId::construct(admitted.clone(), "Case".into(), &bounds, &storage).unwrap())
         .is_some());
 
     for foreign in [
@@ -66,7 +83,9 @@ fn node_components_separate_dimension_unit_composite_and_enum_lookups() {
         assert!(graph.dimension(foreign.clone()).is_none());
         assert!(types.composite(foreign.clone()).is_none());
         assert!(enum_index
-            .resolve(VariantId::new(foreign.clone(), "Case").unwrap())
+            .resolve(
+                VariantId::construct(foreign.clone(), "Case".into(), &bounds, &storage).unwrap()
+            )
             .is_none());
         assert_eq!(
             graph.declared_unit_id(foreign.clone()).unwrap_err().key,
@@ -96,17 +115,16 @@ fn effective_components_separate_object_and_reference_checks() {
             Some(common::effective_parts("P", "Owner", None)),
         ),
     ];
-    let types = TypeEnvironment::new(
+    let types = environment::environment(
         [],
         [ObjectTypeDeclaration::new(admitted.clone(), "Type", vec![])],
-    )
-    .unwrap();
+    );
     assert!(types.object_type(admitted.clone()).is_some());
     for key in foreign {
         assert!(types.object_type(key.clone()).is_none());
         assert!(!types.conforms(key.clone(), admitted.clone()));
         assert!(!types.conforms(admitted.clone(), key.clone()));
-        let refusal = TypeEnvironment::new(
+        let refusal = environment::try_environment(
             [CompositeDeclaration::new(
                 common::node_parts("P", "record", 1),
                 "Record",
@@ -121,7 +139,7 @@ fn effective_components_separate_object_and_reference_checks() {
         assert!(
             matches!(
                 refusal,
-                Err(EnvironmentFailure::Refused(ref invalid))
+                Err(EnvironmentError::Failure(EnvironmentFailure::Refused(ref invalid)))
                     if invalid.cause == DeclarationCause::Type(IllTypedCause::TypeMismatch)
             ),
             "{refusal:?}"
@@ -146,27 +164,31 @@ fn missing_references_refuse_before_partial_identity_selection() {
         UnitNode::checked(
             missing_dimension.clone(),
             Some(missing_target.clone()),
-            Rational::from_integer(Integer::one()),
-            Rational::from_integer(Integer::zero()),
+            environment::int_rational(1),
+            environment::int_rational(0),
             NominalDeclaration::default(),
         )
         .unwrap(),
     )]);
     // Both references are absent. The dimension check must still refuse first.
-    // UnitGraph takes no Meter and makes no charge on either validation path.
     assert_eq!(
-        UnitGraph::from_checked_nodes(&dimensions, &missing_dimension_unit),
-        Err(InvalidSemanticGraph {
+        UnitGraph::from_checked_nodes(
+            &dimensions,
+            &missing_dimension_unit,
+            &environment::bounds(),
+            &environment::storage()
+        ),
+        Err(UnitGraphError::Invalid(InvalidSemanticGraph {
             cause: SemanticGraphCause::UnknownDimension,
-        })
+        }))
     );
 
     let present_root = root(dimension.clone());
     let pointed = UnitNode::checked(
         dimension,
         Some(missing_target),
-        Rational::from_integer(Integer::one()),
-        Rational::from_integer(Integer::zero()),
+        environment::int_rational(1),
+        environment::int_rational(0),
         NominalDeclaration::default(),
     )
     .unwrap();
@@ -175,9 +197,14 @@ fn missing_references_refuse_before_partial_identity_selection() {
         (common::node_parts("P", "child", 1), pointed),
     ]);
     assert_eq!(
-        UnitGraph::from_checked_nodes(&dimensions, &units),
-        Err(InvalidSemanticGraph {
+        UnitGraph::from_checked_nodes(
+            &dimensions,
+            &units,
+            &environment::bounds(),
+            &environment::storage()
+        ),
+        Err(UnitGraphError::Invalid(InvalidSemanticGraph {
             cause: SemanticGraphCause::UnknownTarget,
-        })
+        }))
     );
 }
