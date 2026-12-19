@@ -9,7 +9,11 @@ use filament_exact::{DecimalLoss, IeeeExactLoss, IeeeFlags};
 use crate::location::ExpressionLocation;
 
 /// Information one completed operation discarded.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a loss record is built once per rounded result"
+)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum ValueLoss {
     /// A rounded decimal operation or conversion (QSpec FR-140).
     Decimal(DecimalLoss),
@@ -20,7 +24,7 @@ pub enum ValueLoss {
 }
 
 /// A loss record and the expression that produced it.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct LocatedLoss {
     /// The producing expression.
     pub location: ExpressionLocation,

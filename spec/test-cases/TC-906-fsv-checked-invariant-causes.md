@@ -22,13 +22,13 @@ and tuple results,
 and [QSpec FR-142](ix://agent-ix/filament-specification/FR-142) for quantity
 conversion. Scope: FR-122-AC-1, FR-122-AC-4 and kernel FR-369-AC-5; FR-142-AC-7,
 FR-143-AC-8, and FR-149-AC-7/AC-10 cover the corresponding operational
-result and charge behavior.
+result behavior.
 
 ## Test Procedure
 
 1. Exercise `src/declaration.rs` deferred record and tuple result admission
    with an admitted value and one outside its checked type. Reach an earlier
-   refused outcome and charge stop before admission. Check
+   refused outcome and stop before admission. Check
    `DeferredResultNotAdmitted` only for the failed admission.
 2. Exercise the equality operand conversion in `src/declaration.rs` with a
    source value outside its checked type, a nonintegral decimal sent to an
@@ -47,7 +47,7 @@ result and charge behavior.
    `EqualityUnitUnresolved`, `EqualityScheduleMismatch`, and
    `ScheduledComparisonRefused { cause }` respectively. Compare the original
    `IllTypedCause` payloads in steps 2 and 3 with their resulting payloads;
-   exercise a prior charge stop on each path.
+   exercise a prior stop on each path.
 4. Exercise successful scale-zero integer quantity placement and call the
    private converter with an admitted scale-one integer placement in
    `src/quantity.rs`. Assert `ExpectedIntegerPlacement` for the latter.
@@ -75,7 +75,7 @@ while the current exact target returns only exact placement.
 
 The eight declaration tests and the integer converter test are tagged
 `FR-122-AC-1` (and `FR-369-AC-5` where catalog absence is checked). They
-fully exercise AC-1's causes, payloads, prior outcomes and charge stops,
+fully exercise AC-1's causes, payloads, prior outcomes and stops,
 including failed tuple admission and the private converter's noninteger
 placement; the non-exact placement row is excluded and covered by FR-122-AC-4.
 FR-122-AC-4 covers the defensive `EqualityQuantityNonExactPlacement`

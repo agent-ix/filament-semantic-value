@@ -27,26 +27,30 @@ use core::cell::RefCell;
 use core::hash::{Hash, Hasher};
 
 use filament_canonical::{
-    encode_with_reservation, Encode, Error, InitializedKind, LimitExceeded, LimitKind, Limits,
-    Sink, WorkKind, Writer,
+    encode_with_reservation, Encode, Error, InitializedKind, Limits, Reservation,
+    ReservationDenied, ReservationRequest, Sink, WorkKind, Writer,
 };
 
 use filament_exact::{
-    Integer, IntegerCopyError, IntegerDecimalError, NodeKey, NodeKeyView, PathSegmentView,
-    Rational, UnitId,
+    evaluate_integer_arithmetic, Bounds, DecimalText, Integer, IntegerArithmetic, NodeKey,
+    NodeKeyView, Outcome, PathSegmentView, Rational, RationalArithmetic, Stop, StorageBudget,
+    UnitId,
 };
 use ix_trace_rs::implements;
 
-use crate::declaration::OrderedIndex;
-use crate::native_funding::{permitting, FundingFailure, NativeFunding};
+use crate::declaration::{OrderedIndex, StorageFailure};
+use crate::quantity::rational_event;
+use crate::scratch::Scratch;
 use core::fmt;
 
 use crate::semantic_node::{
-    check_terms, IdentityRefusal, InvalidSemanticGraph, SemanticGraphCause, IDENTITY_LIMITS,
+    check_terms, IdentityRefusal, InvalidSemanticGraph, SemanticGraphCause,
 };
 
 mod equivalence;
-pub use equivalence::{DimensionEquivalenceCause, DimensionEquivalenceRefusal};
+pub use equivalence::{
+    DimensionEquivalenceCause, DimensionEquivalenceError, DimensionEquivalenceRefusal,
+};
 
 /// The graph refusal of `cause`.
 fn refuse(cause: SemanticGraphCause) -> InvalidSemanticGraph {
@@ -56,27 +60,8 @@ fn refuse(cause: SemanticGraphCause) -> InvalidSemanticGraph {
 // ---- dimensions --------------------------------------------------------------
 
 /// A normalized dimension: base-dimension node keys to nonzero exponents.
-#[allow(
-    clippy::derived_hash_with_manual_eq,
-    reason = "manual equality shares caller-funded comparison without changing the derived field identity or hash"
-)]
-#[derive(Default, Hash)]
+#[derive(Default, Eq, Hash, PartialEq)]
 pub struct Dimension(OrderedIndex<NodeKey, Integer>);
-
-impl Clone for Dimension {
-    #[implements("FR-137-AC-6")]
-    fn clone(&self) -> Self {
-        permitting(|funding| self.copy_native(funding))
-    }
-}
-
-impl PartialEq for Dimension {
-    #[implements("FR-137-AC-6")]
-    fn eq(&self, other: &Self) -> bool {
-        crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
-    }
-}
-impl Eq for Dimension {}
 
 impl fmt::Debug for Dimension {
     #[implements("FR-137-AC-6")]
@@ -89,41 +74,31 @@ impl fmt::Debug for Dimension {
 }
 
 impl Dimension {
-    #[implements("FR-137-AC-2", "FR-137-AC-6")]
+    /// The dimension of admitted `terms`, indexed without the caller's bounds:
+    /// for a graph the caller already holds in full.
     pub(crate) fn from_admitted(terms: Vec<(NodeKey, Integer)>) -> Self {
-        crate::native_funding::permitting(|funding| {
-            Self::from_admitted_with_funding(terms, funding, &mut |_| {})
-        })
+        Self(terms.into_iter().collect())
     }
 
+    /// The dimension of admitted `terms`, indexed under the caller's bounds.
     #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn from_admitted_with_funding<E>(
+    pub(crate) fn admit(
         terms: Vec<(NodeKey, Integer)>,
-        funding: &crate::native_funding::NativeFunding<'_, E>,
+        scratch: &Scratch<'_>,
         before_term: &mut impl FnMut(usize),
-    ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
-        funding.index(terms, before_term).map(Self)
+    ) -> Result<Self, Stop> {
+        scratch.index(terms, before_term).map(Self)
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-5")]
-    pub(crate) fn same_with_funding<E>(
-        &self,
-        other: &Self,
-        funding: &crate::native_funding::NativeFunding<'_, E>,
-    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
-        funding.same_index(&self.0, &other.0, &mut |a, b| {
-            a.compare_with_funding(b, &mut |request| funding.request(request))
-                .map(core::cmp::Ordering::is_eq)
-                .map_err(crate::native_funding::NativeFunding::native_failure)
-        })
+    pub(crate) fn same(&self, other: &Self, scratch: &Scratch<'_>) -> Result<bool, Stop> {
+        scratch.same_index(&self.0, &other.0, &mut |a, b| Ok(a == b))
     }
 
+    /// Copy this dimension under the caller's bounds.
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn copy_native<E>(
-        &self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
-        copy_terms(&self.0, funding).map(Self)
+    pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        copy_terms(&self.0, scratch).map(Self)
     }
 
     /// The empty (dimensionless) map.
@@ -143,62 +118,66 @@ impl Dimension {
 
     /// Add exponents.
     #[implements("FR-137-AC-2", "FR-137-AC-6")]
-    pub fn multiply(&self, other: &Self) -> Self {
-        permitting(|funding| self.multiply_native(other, funding))
+    pub fn multiply(
+        &self,
+        other: &Self,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Self, Stop> {
+        self.multiply_with(other, &Scratch::new(bounds, storage))
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn multiply_native<E>(
-        &self,
-        other: &Self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
-        combine(&self.0, &other.0, ExponentOperation::Add, funding).map(Self)
+    pub(crate) fn multiply_with(&self, other: &Self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        combine(&self.0, &other.0, ExponentOperation::Add, scratch).map(Self)
     }
 
     /// Subtract exponents.
     #[implements("FR-137-AC-2", "FR-137-AC-6")]
-    pub fn divide(&self, other: &Self) -> Self {
-        permitting(|funding| self.divide_native(other, funding))
+    pub fn divide(
+        &self,
+        other: &Self,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Self, Stop> {
+        self.divide_with(other, &Scratch::new(bounds, storage))
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn divide_native<E>(
-        &self,
-        other: &Self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
-        combine(&self.0, &other.0, ExponentOperation::Subtract, funding).map(Self)
+    pub(crate) fn divide_with(&self, other: &Self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        combine(&self.0, &other.0, ExponentOperation::Subtract, scratch).map(Self)
     }
 
     /// Multiply every exponent by `exponent`.
     #[implements("FR-137-AC-2", "FR-137-AC-6")]
-    pub fn power(&self, exponent: &Integer) -> Self {
-        permitting(|funding| self.power_native(exponent, funding))
+    pub fn power(
+        &self,
+        exponent: &Integer,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Self, Stop> {
+        self.power_with(exponent, &Scratch::new(bounds, storage))
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn power_native<E>(
+    pub(crate) fn power_with(
         &self,
         exponent: &Integer,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
-        scale_exponents(&self.0, exponent, funding).map(Self)
+        scratch: &Scratch<'_>,
+    ) -> Result<Self, Stop> {
+        scale_exponents(&self.0, exponent, scratch).map(Self)
     }
 }
 
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-fn copy_terms<E>(
+fn copy_terms(
     source: &OrderedIndex<NodeKey, Integer>,
-    funding: &NativeFunding<'_, E>,
-) -> Result<OrderedIndex<NodeKey, Integer>, FundingFailure<E>> {
+    scratch: &Scratch<'_>,
+) -> Result<OrderedIndex<NodeKey, Integer>, Stop> {
     source.try_copy_with(
-        &mut || funding.work(1),
-        &mut |key, value| Ok((funding.node(key)?, funding.integer(value)?)),
-        (
-            |values, count| funding.reserve(values, count),
-            &mut |bytes| funding.initialize(filament_exact::ValueRetention::Kept, bytes),
-        ),
+        &mut || scratch.poll(),
+        &mut |key, value| Ok((scratch.node(key)?, scratch.integer(value)?)),
+        |values, count| scratch.reserve(values, count),
     )
 }
 
@@ -210,92 +189,71 @@ enum ExponentOperation {
 
 /// Combine the original two exponent maps key by key and drop zero exponents.
 #[implements("FR-137-AC-2", "FR-137-AC-6")]
-fn combine<E>(
+fn combine(
     left: &OrderedIndex<NodeKey, Integer>,
     right: &OrderedIndex<NodeKey, Integer>,
     operation: ExponentOperation,
-    funding: &NativeFunding<'_, E>,
-) -> Result<OrderedIndex<NodeKey, Integer>, FundingFailure<E>> {
+    scratch: &Scratch<'_>,
+) -> Result<OrderedIndex<NodeKey, Integer>, Stop> {
     let mut keys = OrderedIndex::default();
-    funding.work(1)?;
-    let mut original = left.keys().chain(right.keys());
-    loop {
-        funding.work(1)?;
-        let Some(key) = original.next() else { break };
-        funding.insert(&mut keys, funding.node(key)?, ())?;
+    for key in left.keys().chain(right.keys()) {
+        scratch.insert(&mut keys, scratch.node(key)?, ())?;
     }
-    let zero = funding.constant_integer(0)?;
+    let zero = scratch.constant_integer(0)?;
     let mut result = OrderedIndex::default();
-    funding.work(1)?;
-    let mut keys = keys.into_iter();
-    loop {
-        funding.work(1)?;
-        let Some((key, ())) = keys.next() else { break };
-        let left = funding.get(left, &key)?.unwrap_or(&zero);
-        let right = funding.get(right, &key)?.unwrap_or(&zero);
-        let exponent = funding.numeric(|reservation| match operation {
-            ExponentOperation::Add => left.add_reserved(right, reservation),
-            ExponentOperation::Subtract => left.sub_reserved(right, reservation),
-        })?;
-        funding.work(1)?;
+    for (key, ()) in keys {
+        let left = scratch.get(left, &key)?.unwrap_or(&zero);
+        let right = scratch.get(right, &key)?.unwrap_or(&zero);
+        let exponent = integer_event(
+            match operation {
+                ExponentOperation::Add => IntegerArithmetic::Add(left, right),
+                ExponentOperation::Subtract => IntegerArithmetic::Subtract(left, right),
+            },
+            scratch,
+        )?;
         if !exponent.is_zero() {
-            funding.insert(&mut result, key, exponent)?;
+            scratch.insert(&mut result, key, exponent)?;
         }
     }
     Ok(result)
 }
 
 #[implements("FR-137-AC-2", "FR-137-AC-6")]
-fn scale_exponents<E>(
+fn scale_exponents(
     terms: &OrderedIndex<NodeKey, Integer>,
     exponent: &Integer,
-    funding: &NativeFunding<'_, E>,
-) -> Result<OrderedIndex<NodeKey, Integer>, FundingFailure<E>> {
+    scratch: &Scratch<'_>,
+) -> Result<OrderedIndex<NodeKey, Integer>, Stop> {
     let mut result = OrderedIndex::default();
-    funding.work(1)?;
-    let mut terms = terms.iter();
-    loop {
-        funding.work(1)?;
-        let Some((key, value)) = terms.next() else {
-            break;
-        };
-        let key = funding.node(key)?;
-        let value = funding.numeric(|reservation| value.mul_reserved(exponent, reservation))?;
-        funding.work(1)?;
+    for (key, value) in terms.iter() {
+        let key = scratch.node(key)?;
+        let value = integer_event(IntegerArithmetic::Multiply(value, exponent), scratch)?;
         if !value.is_zero() {
-            funding.insert(&mut result, key, value)?;
+            scratch.insert(&mut result, key, value)?;
         }
     }
     Ok(result)
 }
 
+/// One bounded exact integer operation of the caller's bounds.
+pub(crate) fn integer_event(
+    operation: IntegerArithmetic<'_>,
+    scratch: &Scratch<'_>,
+) -> Result<Integer, Stop> {
+    match evaluate_integer_arithmetic(operation, None, scratch.bounds(), scratch.storage()) {
+        Outcome::Completed(value) => Ok(value),
+        Outcome::Stopped(stop) => Err(stop),
+    }
+}
+
 // ---- units -------------------------------------------------------------------
 
 /// One exact affine edge `target = scale × source + offset`.
-#[allow(
-    clippy::derived_hash_with_manual_eq,
-    reason = "manual equality shares caller-funded comparison without changing the derived field identity or hash"
-)]
-#[derive(Debug, Hash)]
+#[derive(Debug, Eq, Hash, PartialEq)]
 pub struct UnitEdge {
     scale: Rational,
     offset: Rational,
 }
-
-impl Clone for UnitEdge {
-    #[implements("FR-137-AC-6")]
-    fn clone(&self) -> Self {
-        permitting(|funding| self.copy_native(funding))
-    }
-}
-
-impl PartialEq for UnitEdge {
-    #[implements("FR-137-AC-6")]
-    fn eq(&self, other: &Self) -> bool {
-        crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
-    }
-}
-impl Eq for UnitEdge {}
 
 pub(crate) trait AffineArithmetic {
     type Error;
@@ -303,51 +261,43 @@ pub(crate) trait AffineArithmetic {
     fn add(&mut self, left: &Rational, right: &Rational) -> Result<Rational, Self::Error>;
 }
 
-struct UnmeteredAffine;
-impl AffineArithmetic for UnmeteredAffine {
-    type Error = core::convert::Infallible;
-    fn multiply(&mut self, left: &Rational, right: &Rational) -> Result<Rational, Self::Error> {
-        Ok(left.mul(right))
+/// Affine composition as kernel rational events under the caller's bounds.
+pub(crate) struct ScratchAffine<'s, 'a>(pub(crate) &'s Scratch<'a>);
+
+impl AffineArithmetic for ScratchAffine<'_, '_> {
+    type Error = Stop;
+    fn multiply(&mut self, left: &Rational, right: &Rational) -> Result<Rational, Stop> {
+        rational_event(RationalArithmetic::Multiply(left, right), self.0)
     }
-    fn add(&mut self, left: &Rational, right: &Rational) -> Result<Rational, Self::Error> {
-        Ok(left.add(right))
+    fn add(&mut self, left: &Rational, right: &Rational) -> Result<Rational, Stop> {
+        rational_event(RationalArithmetic::Add(left, right), self.0)
     }
 }
 
 impl UnitEdge {
+    /// Copy this edge under the caller's bounds.
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    fn copy_native<E>(&self, funding: &NativeFunding<'_, E>) -> Result<Self, FundingFailure<E>> {
+    pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         Ok(Self {
-            scale: funding.rational(&self.scale)?,
-            offset: funding.rational(&self.offset)?,
+            scale: scratch.rational(&self.scale)?,
+            offset: scratch.rational(&self.offset)?,
         })
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-5")]
-    pub(crate) fn same_with_funding<E>(
-        &self,
-        other: &Self,
-        funding: &crate::native_funding::NativeFunding<'_, E>,
-    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
-        Ok(funding.same_rational(&self.scale, &other.scale)?
-            && funding.same_rational(&self.offset, &other.offset)?)
+    pub(crate) fn same(&self, other: &Self, scratch: &Scratch<'_>) -> Result<bool, Stop> {
+        Ok(scratch.same_rational(&self.scale, &other.scale)?
+            && scratch.same_rational(&self.offset, &other.offset)?)
     }
 
     pub(crate) fn from_admitted(scale: Rational, offset: Rational) -> Self {
         Self { scale, offset }
     }
 
-    pub(crate) fn identity() -> Self {
-        crate::native_funding::permitting(Self::identity_with_funding)
-    }
-
-    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn identity_with_funding<E>(
-        funding: &crate::native_funding::NativeFunding<'_, E>,
-    ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
+    pub(crate) fn identity(scratch: &Scratch<'_>) -> Result<Self, Stop> {
         Ok(Self {
-            scale: funding.constant_rational(1)?,
-            offset: funding.constant_rational(0)?,
+            scale: scratch.constant_rational(1)?,
+            offset: scratch.constant_rational(0)?,
         })
     }
 
@@ -373,7 +323,9 @@ impl UnitEdge {
         if scale.is_zero() {
             return Err(SemanticGraphCause::ZeroScale);
         }
-        let identity = scale == Rational::from_integer(Integer::one()) && offset.is_zero();
+        let identity = scale.numerator() == &Integer::one()
+            && scale.denominator() == &Integer::one()
+            && offset.is_zero();
         if is_root && !identity {
             return Err(SemanticGraphCause::NonIdentityRoot);
         }
@@ -392,11 +344,7 @@ impl UnitEdge {
 }
 
 /// An admitted declared unit and its exact path to the canonical root.
-#[allow(
-    clippy::derived_hash_with_manual_eq,
-    reason = "manual equality shares caller-funded comparison without changing the derived field identity or hash"
-)]
-#[derive(Debug, Hash)]
+#[derive(Debug, Eq, Hash, PartialEq)]
 pub struct Unit {
     key: NodeKey,
     dimension_node: NodeKey,
@@ -408,56 +356,29 @@ pub struct Unit {
     coherence: Rational,
 }
 
-impl Clone for Unit {
-    #[implements("FR-137-AC-6")]
-    fn clone(&self) -> Self {
-        permitting(|funding| self.copy_native(funding))
-    }
-}
-
-impl PartialEq for Unit {
-    #[implements("FR-137-AC-6")]
-    fn eq(&self, other: &Self) -> bool {
-        crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
-    }
-}
-impl Eq for Unit {}
-
 impl Unit {
+    /// Copy this unit under the caller's bounds.
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn copy_native<E>(
-        &self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
-        funding.initialize(
-            filament_exact::ValueRetention::Kept,
-            core::mem::size_of::<Self>(),
-        )?;
+    pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         Ok(Self {
-            key: funding.node(&self.key)?,
-            dimension_node: funding.node(&self.dimension_node)?,
-            conversion_class: funding.node(&self.conversion_class)?,
-            dimension: self.dimension.copy_native(funding)?,
-            root: funding.node(&self.root)?,
-            path: self.copy_path(funding)?,
-            canonical: self.canonical.copy_native(funding)?,
-            coherence: funding.rational(&self.coherence)?,
+            key: scratch.node(&self.key)?,
+            dimension_node: scratch.node(&self.dimension_node)?,
+            conversion_class: scratch.node(&self.conversion_class)?,
+            dimension: self.dimension.copy(scratch)?,
+            root: scratch.node(&self.root)?,
+            path: self.copy_path(scratch)?,
+            canonical: self.canonical.copy(scratch)?,
+            coherence: scratch.rational(&self.coherence)?,
         })
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    fn copy_path<E>(
-        &self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Vec<UnitEdge>, FundingFailure<E>> {
-        let mut path = funding.vector(self.path.len())?;
-        funding.work(1)?;
-        let mut source = self.path.iter();
-        loop {
-            funding.work(1)?;
-            let Some(edge) = source.next() else { break };
-            let edge = edge.copy_native(funding)?;
-            funding.push(&mut path, edge)?;
+    fn copy_path(&self, scratch: &Scratch<'_>) -> Result<Vec<UnitEdge>, Stop> {
+        let mut path = scratch.vector(self.path.len())?;
+        for edge in &self.path {
+            scratch.poll()?;
+            let edge = edge.copy(scratch)?;
+            scratch.push(&mut path, edge)?;
         }
         Ok(path)
     }
@@ -467,7 +388,8 @@ impl Unit {
         &self.dimension_node
     }
 
-    #[cfg(test)]
+    /// The unit of admitted parts, its conversion class its own dimension
+    /// node and its coherence one.
     pub(crate) fn from_admitted(
         key: NodeKey,
         dimension_node: NodeKey,
@@ -475,84 +397,47 @@ impl Unit {
         root: NodeKey,
         path: Vec<UnitEdge>,
         canonical: UnitEdge,
-    ) -> Self {
-        crate::native_funding::permitting(|funding| {
-            Self::from_admitted_by(funding, || {
-                Ok((key, dimension_node, dimension, root, path, canonical))
-            })
-        })
-    }
-
-    #[implements("FR-137-AC-2", "FR-137-AC-5")]
-    pub(crate) fn same_with_funding<E>(
-        &self,
-        other: &Self,
-        funding: &crate::native_funding::NativeFunding<'_, E>,
-    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
-        for (left, right) in [
-            (&self.key, &other.key),
-            (&self.dimension_node, &other.dimension_node),
-            (&self.conversion_class, &other.conversion_class),
-        ] {
-            if !funding.compare(left, right)?.is_eq() {
-                return Ok(false);
-            }
-        }
-        if !self
-            .dimension
-            .same_with_funding(&other.dimension, funding)?
-            || !funding.compare(&self.root, &other.root)?.is_eq()
-        {
-            return Ok(false);
-        }
-        funding.work(1)?;
-        if self.path.len() != other.path.len() {
-            return Ok(false);
-        }
-        for index in 0..self.path.len() {
-            funding.work(1)?;
-            if !self.path[index].same_with_funding(&other.path[index], funding)? {
-                return Ok(false);
-            }
-        }
-        Ok(self
-            .canonical
-            .same_with_funding(&other.canonical, funding)?
-            && funding.same_rational(&self.coherence, &other.coherence)?)
-    }
-
-    #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn from_admitted_by<E>(
-        funding: &crate::native_funding::NativeFunding<'_, E>,
-        build: impl FnOnce() -> Result<
-            (
-                NodeKey,
-                NodeKey,
-                Dimension,
-                NodeKey,
-                Vec<UnitEdge>,
-                UnitEdge,
-            ),
-            crate::native_funding::FundingFailure<E>,
-        >,
-    ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
-        funding.initialize(
-            filament_exact::ValueRetention::Kept,
-            core::mem::size_of::<Self>(),
-        )?;
-        let (key, dimension_node, dimension, root, path, canonical) = build()?;
-        let conversion_class = funding.node(&dimension_node)?;
-        let coherence = funding.constant_rational(1)?;
+        scratch: &Scratch<'_>,
+    ) -> Result<Self, Stop> {
         Ok(Self {
             key,
-            conversion_class,
+            conversion_class: scratch.node(&dimension_node)?,
             dimension_node,
             dimension,
             root,
             path,
             canonical,
-            coherence,
+            coherence: scratch.constant_rational(1)?,
         })
+    }
+
+    #[implements("FR-137-AC-2", "FR-137-AC-5")]
+    pub(crate) fn same(&self, other: &Self, scratch: &Scratch<'_>) -> Result<bool, Stop> {
+        for (left, right) in [
+            (&self.key, &other.key),
+            (&self.dimension_node, &other.dimension_node),
+            (&self.conversion_class, &other.conversion_class),
+        ] {
+            if !scratch.compare(left, right)?.is_eq() {
+                return Ok(false);
+            }
+        }
+        if !self.dimension.same(&other.dimension, scratch)?
+            || !scratch.compare(&self.root, &other.root)?.is_eq()
+        {
+            return Ok(false);
+        }
+        if self.path.len() != other.path.len() {
+            return Ok(false);
+        }
+        for index in 0..self.path.len() {
+            scratch.poll()?;
+            if !self.path[index].same(&other.path[index], scratch)? {
+                return Ok(false);
+            }
+        }
+        Ok(self.canonical.same(&other.canonical, scratch)?
+            && scratch.same_rational(&self.coherence, &other.coherence)?)
     }
 
     /// The unit node key.
@@ -563,7 +448,7 @@ impl Unit {
     /// The declared-arm [`UnitId`]: this admitted unit's node key under the
     /// `filament.checked-semantic-node/v1` label.
     pub fn id(&self) -> UnitId {
-        UnitId::declared(self.key.clone())
+        UnitId::Declared(self.key.clone())
     }
 
     /// The unit's dimension node key.
@@ -629,7 +514,7 @@ pub struct NominalDeclaration {
 /// An admitted dimension or unit node as lowering builds it (FSL FR-094): its
 /// key, its [`NominalDeclaration`], and the admitted nodes its preimage
 /// names, each resolved to its key.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct NominalUnitNode {
     /// The node key.
     pub key: NodeKey,
@@ -641,7 +526,7 @@ pub struct NominalUnitNode {
 
 /// The kind of a [`NominalUnitNode`], with its preimage's terms resolved
 /// to admitted keys.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 #[allow(
     clippy::large_enum_variant,
     reason = "exact unit edge scales and offsets stay inline; boxing them adds heap allocations and changes the public form"
@@ -670,12 +555,66 @@ pub enum NominalUnitForm {
     },
 }
 
+impl NominalUnitNode {
+    /// Copy this node under the caller's bounds.
+    pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        Ok(Self {
+            key: scratch.node(&self.key)?,
+            declaration: self.declaration.clone(),
+            form: self.form.copy(scratch)?,
+        })
+    }
+}
+
+impl NominalUnitForm {
+    fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        match self {
+            Self::Dimension { base, terms } => {
+                let mut copied = scratch.vector(terms.len())?;
+                for (key, exponent) in terms {
+                    let term = (scratch.node(key)?, scratch.integer(exponent)?);
+                    scratch.push(&mut copied, term)?;
+                }
+                Ok(Self::Dimension {
+                    base: *base,
+                    terms: copied,
+                })
+            }
+            Self::Unit {
+                dimension,
+                target,
+                scale,
+                offset,
+            } => Ok(Self::Unit {
+                dimension: scratch.node(dimension)?,
+                target: target.as_ref().map(|key| scratch.node(key)).transpose()?,
+                scale: scratch.rational(scale)?,
+                offset: scratch.rational(offset)?,
+            }),
+        }
+    }
+}
+
+/// Copy a node-keyed map entry by entry under the caller's bounds.
+pub(crate) fn copy_map<V>(
+    source: &BTreeMap<NodeKey, V>,
+    scratch: &Scratch<'_>,
+    copy: impl Fn(&V, &Scratch<'_>) -> Result<V, Stop>,
+) -> Result<BTreeMap<NodeKey, V>, Stop> {
+    let mut copied = BTreeMap::new();
+    for (key, value) in source {
+        scratch.poll()?;
+        copied.insert(scratch.node(key)?, copy(value, scratch)?);
+    }
+    Ok(copied)
+}
+
 /// A dimension node after its per-node checks, as read: whether it is a base
 /// dimension, its `(base dimension id, exponent)` terms, and its
 /// [`NominalDeclaration`]. Each id is an admitted structural node key.
 /// Built only by
 /// [`DimensionNode::checked`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct DimensionNode {
     base: bool,
     terms: Vec<(NodeKey, Integer)>,
@@ -719,7 +658,7 @@ impl DimensionNode {
 /// [`NominalDeclaration`]. Its dimension and target ids are admitted
 /// structural node keys, resolved by lookup among the admitted keys. Built
 /// only by [`UnitNode::checked`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct UnitNode {
     dimension: NodeKey,
     target: Option<NodeKey>,
@@ -750,7 +689,7 @@ impl UnitNode {
 }
 
 /// An admitted closed set of dimension and unit nodes.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub struct UnitGraph {
     dimensions: BTreeMap<NodeKey, Dimension>,
     units: BTreeMap<NodeKey, Unit>,
@@ -784,17 +723,20 @@ impl UnitGraph {
     pub fn from_checked_nodes(
         dimensions: &BTreeMap<NodeKey, DimensionNode>,
         units: &BTreeMap<NodeKey, UnitNode>,
-    ) -> Result<Self, InvalidSemanticGraph> {
-        let dimension_maps = dimension_maps(dimensions)?;
-        let resolved = resolve_units(units, dimensions)?;
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Self, UnitGraphError> {
+        let scratch = Scratch::new(bounds, storage);
+        let dimension_maps = dimension_maps(dimensions, &scratch)?;
+        let resolved = resolve_units(units, dimensions, &scratch)?;
         let mut nominal = BTreeMap::new();
         for (key, node) in dimensions {
             let terms = match dimension_maps.get(key) {
                 Some(map) if !node.terms.is_empty() => map
                     .0
                     .iter()
-                    .map(|(base, exponent)| (base.clone(), exponent.clone()))
-                    .collect(),
+                    .map(|(base, exponent)| Ok((base.clone(), scratch.integer(exponent)?)))
+                    .collect::<Result<Vec<_>, Stop>>()?,
                 _ => Vec::new(),
             };
             nominal.insert(
@@ -819,19 +761,34 @@ impl UnitGraph {
                         form: NominalUnitForm::Unit {
                             dimension: unit.dimension.clone(),
                             target: unit.target.clone(),
-                            scale: unit.edge.scale.clone(),
-                            offset: unit.edge.offset.clone(),
+                            scale: scratch.rational(&unit.edge.scale)?,
+                            offset: scratch.rational(&unit.edge.offset)?,
                         },
                     },
                 );
             }
         }
-        let units = unit_paths(&resolved, &dimension_maps)?;
+        let units = unit_paths(&resolved, &dimension_maps, &scratch)?;
         Ok(Self {
             dimensions: dimension_maps,
             units,
             nominal_units: None,
             nominal,
+        })
+    }
+
+    /// Copy this graph under the caller's bounds.
+    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
+    pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        Ok(Self {
+            dimensions: copy_map(&self.dimensions, scratch, Dimension::copy)?,
+            units: copy_map(&self.units, scratch, Unit::copy)?,
+            nominal_units: self
+                .nominal_units
+                .as_ref()
+                .map(|units| copy_map(units, scratch, Unit::copy))
+                .transpose()?,
+            nominal: copy_map(&self.nominal, scratch, NominalUnitNode::copy)?,
         })
     }
 
@@ -873,7 +830,10 @@ impl UnitGraph {
     pub fn compound_unit(
         &self,
         terms: &[(NodeKey, Integer)],
-    ) -> Result<CompoundUnit, InvalidCompoundUnit> {
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<CompoundUnit, CompoundUnitError> {
+        let scratch = Scratch::new(bounds, storage);
         check_terms(terms).map_err(|cause| InvalidCompoundUnit {
             cause: match cause {
                 SemanticGraphCause::ZeroExponent => CompoundUnitCause::ZeroExponent,
@@ -892,16 +852,66 @@ impl UnitGraph {
                 .ok_or(InvalidCompoundUnit {
                     cause: CompoundUnitCause::NotRootUnit,
                 })?;
-            dimension = dimension.multiply(&root.dimension.power(exponent));
-            compound_terms.insert(key.clone(), exponent.clone());
+            scratch.poll()?;
+            let powered = root.dimension.power_with(exponent, &scratch)?;
+            dimension = dimension.multiply_with(&powered, &scratch)?;
+            scratch.insert(
+                &mut compound_terms,
+                scratch.node(key)?,
+                scratch.integer(exponent)?,
+            )?;
         }
         Ok(CompoundUnit::new(compound_terms, dimension))
     }
 }
 
+/// Why a unit graph was not admitted: the nodes are not a valid graph, or the
+/// admission stopped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UnitGraphError {
+    /// The nodes are refused, with the first failed check.
+    Invalid(InvalidSemanticGraph),
+    /// Cancellation, a value limit, a storage bound or an allocator denial.
+    Stopped(Stop),
+}
+
+impl From<InvalidSemanticGraph> for UnitGraphError {
+    fn from(invalid: InvalidSemanticGraph) -> Self {
+        Self::Invalid(invalid)
+    }
+}
+
+impl From<Stop> for UnitGraphError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
+/// Why a compound unit was not formed: the preimage is refused, or the
+/// construction stopped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompoundUnitError {
+    /// The preimage is refused.
+    Invalid(InvalidCompoundUnit),
+    /// Cancellation, a value limit, a storage bound or an allocator denial.
+    Stopped(Stop),
+}
+
+impl From<InvalidCompoundUnit> for CompoundUnitError {
+    fn from(invalid: InvalidCompoundUnit) -> Self {
+        Self::Invalid(invalid)
+    }
+}
+
+impl From<Stop> for CompoundUnitError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
 /// The refusal: the node key names no admitted unit.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, thiserror::Error)]
-#[error("node key {key} names no admitted unit")]
+#[error("node key {key:?} names no admitted unit")]
 pub struct NotAUnitKey {
     /// The refused node key.
     pub key: NodeKey,
@@ -913,30 +923,34 @@ pub struct NotAUnitKey {
 #[implements("FR-137-AC-6")]
 fn dimension_maps(
     dimensions: &BTreeMap<NodeKey, DimensionNode>,
-) -> Result<BTreeMap<NodeKey, Dimension>, InvalidSemanticGraph> {
-    dimensions
-        .iter()
-        .map(|(key, node)| {
-            if node.base {
-                return Ok((
-                    key.clone(),
-                    Dimension([(key.clone(), Integer::one())].into()),
-                ));
+    scratch: &Scratch<'_>,
+) -> Result<BTreeMap<NodeKey, Dimension>, UnitGraphError> {
+    let mut maps = BTreeMap::new();
+    for (key, node) in dimensions {
+        scratch.poll()?;
+        if node.base {
+            maps.insert(
+                key.clone(),
+                Dimension([(key.clone(), Integer::one())].into()),
+            );
+            continue;
+        }
+        let mut terms = BTreeMap::new();
+        for (term, exponent) in &node.terms {
+            let base = dimensions
+                .get_key_value(term)
+                .map(|(key, _)| key.clone())
+                .ok_or(UnitGraphError::from(refuse(
+                    SemanticGraphCause::UnknownDimension,
+                )))?;
+            if dimensions.get(&base).is_some_and(|base| !base.base) {
+                return Err(refuse(SemanticGraphCause::NonBaseDimensionTerm).into());
             }
-            let mut terms = BTreeMap::new();
-            for (term, exponent) in &node.terms {
-                let base = dimensions
-                    .get_key_value(term)
-                    .map(|(key, _)| key.clone())
-                    .ok_or(refuse(SemanticGraphCause::UnknownDimension))?;
-                if dimensions.get(&base).is_some_and(|base| !base.base) {
-                    return Err(refuse(SemanticGraphCause::NonBaseDimensionTerm));
-                }
-                terms.insert(base, exponent.clone());
-            }
-            Ok((key.clone(), Dimension(terms.into_iter().collect())))
-        })
-        .collect()
+            terms.insert(base, scratch.integer(exponent)?);
+        }
+        maps.insert(key.clone(), Dimension(terms.into_iter().collect()));
+    }
+    Ok(maps)
 }
 
 /// Resolve every unit's dimension, then every unit's target, by lookup among
@@ -944,7 +958,8 @@ fn dimension_maps(
 fn resolve_units(
     units: &BTreeMap<NodeKey, UnitNode>,
     dimensions: &BTreeMap<NodeKey, DimensionNode>,
-) -> Result<BTreeMap<NodeKey, ResolvedUnit>, InvalidSemanticGraph> {
+    scratch: &Scratch<'_>,
+) -> Result<BTreeMap<NodeKey, ResolvedUnit>, UnitGraphError> {
     let resolved_dimensions = units
         .values()
         .map(|unit| {
@@ -953,38 +968,42 @@ fn resolve_units(
                 .map(|(key, _)| key.clone())
         })
         .collect::<Option<Vec<_>>>()
-        .ok_or(refuse(SemanticGraphCause::UnknownDimension))?;
-    units
-        .iter()
-        .zip(resolved_dimensions)
-        .map(|((key, unit), dimension)| {
-            let target = unit
-                .target
-                .as_ref()
-                .map(|id| {
-                    units
-                        .get_key_value(id)
-                        .map(|(key, _)| key.clone())
-                        .ok_or(refuse(SemanticGraphCause::UnknownTarget))
-                })
-                .transpose()?;
-            Ok((
-                key.clone(),
-                ResolvedUnit {
-                    dimension,
-                    target,
-                    edge: unit.edge.clone(),
-                },
-            ))
-        })
-        .collect()
+        .ok_or(UnitGraphError::from(refuse(
+            SemanticGraphCause::UnknownDimension,
+        )))?;
+    let mut resolved = BTreeMap::new();
+    for ((key, unit), dimension) in units.iter().zip(resolved_dimensions) {
+        scratch.poll()?;
+        let target = unit
+            .target
+            .as_ref()
+            .map(|id| {
+                units
+                    .get_key_value(id)
+                    .map(|(key, _)| key.clone())
+                    .ok_or(UnitGraphError::from(refuse(
+                        SemanticGraphCause::UnknownTarget,
+                    )))
+            })
+            .transpose()?;
+        resolved.insert(
+            key.clone(),
+            ResolvedUnit {
+                dimension,
+                target,
+                edge: unit.edge.copy(scratch)?,
+            },
+        );
+    }
+    Ok(resolved)
 }
 
 /// Check unit graph topology and compose each unit's exact path to its root.
 fn unit_paths(
     units: &BTreeMap<NodeKey, ResolvedUnit>,
     dimensions: &BTreeMap<NodeKey, Dimension>,
-) -> Result<BTreeMap<NodeKey, Unit>, InvalidSemanticGraph> {
+    scratch: &Scratch<'_>,
+) -> Result<BTreeMap<NodeKey, Unit>, UnitGraphError> {
     let targets = || {
         units
             .values()
@@ -995,7 +1014,9 @@ fn unit_paths(
             .get(target)
             .is_some_and(|target| target.dimension != unit.dimension)
     }) {
-        return Err(refuse(SemanticGraphCause::CrossDimensionTarget));
+        return Err(UnitGraphError::from(refuse(
+            SemanticGraphCause::CrossDimensionTarget,
+        )));
     }
     let mut roots: BTreeMap<NodeKey, Vec<NodeKey>> = BTreeMap::new();
     for (key, unit) in units {
@@ -1005,35 +1026,42 @@ fn unit_paths(
         }
     }
     if roots.values().any(Vec::is_empty) {
-        return Err(refuse(SemanticGraphCause::MissingRoot));
+        return Err(UnitGraphError::from(refuse(
+            SemanticGraphCause::MissingRoot,
+        )));
     }
     if roots.values().any(|found| found.len() > 1) {
-        return Err(refuse(SemanticGraphCause::DuplicateRoot));
+        return Err(UnitGraphError::from(refuse(
+            SemanticGraphCause::DuplicateRoot,
+        )));
     }
     units
         .iter()
         .map(|(key, unit)| {
+            scratch.poll()?;
             let mut path = Vec::new();
-            let mut canonical = UnitEdge::identity();
+            let mut canonical = UnitEdge::identity(scratch)?;
             let mut current = (key, unit);
             while let Some(target) = current.1.target.as_ref() {
                 if path.len() >= units.len() {
-                    return Err(refuse(SemanticGraphCause::TargetCycle));
+                    return Err(UnitGraphError::from(refuse(
+                        SemanticGraphCause::TargetCycle,
+                    )));
                 }
-                let edge = current.1.edge.clone();
-                canonical = canonical
-                    .followed_by(&edge, &mut UnmeteredAffine)
-                    .unwrap_or_else(|never| match never {});
+                let edge = current.1.edge.copy(scratch)?;
+                canonical = canonical.followed_by(&edge, &mut ScratchAffine(scratch))?;
                 path.push(edge);
-                let next = units
-                    .get(target)
-                    .ok_or(refuse(SemanticGraphCause::UnknownTarget))?;
+                let next = units.get(target).ok_or(UnitGraphError::from(refuse(
+                    SemanticGraphCause::UnknownTarget,
+                )))?;
                 current = (target, next);
             }
             let dimension = dimensions
                 .get(&unit.dimension)
-                .cloned()
-                .ok_or(refuse(SemanticGraphCause::UnknownDimension))?;
+                .ok_or(UnitGraphError::from(refuse(
+                    SemanticGraphCause::UnknownDimension,
+                )))?
+                .copy(scratch)?;
             Ok((
                 key.clone(),
                 Unit {
@@ -1044,7 +1072,7 @@ fn unit_paths(
                     root: current.0.clone(),
                     path,
                     canonical,
-                    coherence: Rational::from_integer(Integer::one()),
+                    coherence: scratch.constant_rational(1)?,
                 },
             ))
         })
@@ -1076,25 +1104,6 @@ pub enum CompoundUnitCause {
     NotRootUnit,
 }
 
-/// Reserve `additional` elements and report only the bytes this request adds.
-/// The callback lets a test deny the same boundary without a global allocator.
-#[cfg(test)]
-fn reserve_identity<T, E>(
-    values: &mut Vec<T>,
-    additional: usize,
-    before: &mut impl FnMut(usize) -> Result<(), E>,
-    refused: impl FnOnce(usize) -> E,
-) -> Result<(), E> {
-    if additional <= values.capacity().saturating_sub(values.len()) {
-        return Ok(());
-    }
-    let requested = additional.saturating_mul(core::mem::size_of::<T>());
-    before(requested)?;
-    values
-        .try_reserve(additional)
-        .map_err(|_| refused(requested))
-}
-
 // RFC 8785 JCS: `filament-canonical` orders members itself, so field
 // declaration order carries no meaning.
 /// The compound-arm [`UnitId`] of exactly these structural root terms.
@@ -1103,12 +1112,11 @@ fn reserve_identity<T, E>(
 ///
 /// # Errors
 ///
-/// [`IdentityRefusal::InputBytes`] when the preimage's canonical bytes would
-/// exceed `limits` (FSL FR-259 Behavior 4): nothing bounds the number of
-/// terms or an exponent's size, so a large enough unit reaches any byte
-/// limit. [`IdentityRefusal::Allocation`] reports failed term-vector, encoder
-/// stack, structural-node-copy, integer-copy and decimal-text reservations
-/// with the requested bytes.
+/// The inner [`IdentityRefusal::InputBytes`] when the preimage's canonical
+/// bytes would exceed `limits` (FSL FR-259 Behavior 4): nothing bounds the
+/// number of terms or an exponent's size, so a large enough unit reaches any
+/// byte limit. The outer error is the kernel [`Stop`]: cancellation, an
+/// exponent past a value limit, a storage bound or an allocator denial.
 #[implements(
     "FR-129-AC-1",
     "FR-129-AC-2",
@@ -1119,13 +1127,37 @@ fn reserve_identity<T, E>(
 pub fn compound_unit_id<'a>(
     terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
     limits: Limits,
-) -> Result<UnitId, IdentityRefusal> {
-    compound_unit_id_with(
-        terms,
-        limits,
-        Integer::try_clone,
-        Integer::try_to_decimal_string,
-    )
+    bounds: &Bounds,
+    storage: &StorageBudget,
+) -> Result<Result<UnitId, IdentityRefusal>, Stop> {
+    compound_identity(terms, limits, &Scratch::new(bounds, storage))
+}
+
+/// The canonical-limit admission of `terms`' encoding as a reservation of
+/// the caller's bounds.
+struct CanonicalReservation<'s, 'a> {
+    scratch: &'s Scratch<'a>,
+    failure: Option<Stop>,
+}
+
+impl Reservation for CanonicalReservation<'_, '_> {
+    fn reserve(&mut self, bytes: usize) -> Result<(), ReservationDenied> {
+        self.request(ReservationRequest::Capacity { bytes })
+    }
+
+    fn request(&mut self, request: ReservationRequest) -> Result<(), ReservationDenied> {
+        if self.failure.is_some() {
+            return Err(ReservationDenied);
+        }
+        let result = match request {
+            ReservationRequest::Capacity { bytes } => self.scratch.allocation(bytes),
+            _ => self.scratch.poll(),
+        };
+        result.map_err(|stop| {
+            self.failure = Some(stop);
+            ReservationDenied
+        })
+    }
 }
 
 #[implements(
@@ -1133,214 +1165,63 @@ pub fn compound_unit_id<'a>(
     "FR-129-AC-2",
     "FR-129-AC-3",
     "FR-137-AC-2",
+    "FR-137-AC-4",
+    "FR-137-AC-5",
     "FR-137-AC-6"
 )]
-fn compound_unit_id_with<'a>(
+pub(crate) fn compound_identity<'a>(
     terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
     limits: Limits,
-    copy_exponent: impl Fn(&Integer) -> Result<Integer, IntegerCopyError>,
-    render_exponent: impl Fn(&Integer, usize) -> Result<String, IntegerDecimalError>,
-) -> Result<UnitId, IdentityRefusal> {
-    identity_permitting(|funding| {
-        compound_unit_id_core(
-            terms,
-            limits,
-            funding,
-            |value| {
-                copy_exponent(value)
-                    .map_err(|error| IdentityFailure::Identity(integer_copy_refusal(error)))
-            },
-            &render_exponent,
-        )
-    })
-}
-
-/// Carry the same structural compound identity through the original caller's
-/// native work, initialized-length and allocation admission.
-///
-/// The inner result preserves the ordinary canonical-byte and identity
-/// refusals. The outer error preserves the first caller denial or native
-/// allocation/capacity failure. `limits` is the caller's original bound.
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-#[implements("FR-129-AC-1", "FR-129-AC-2", "FR-129-AC-3")]
-pub fn compound_unit_id_with_funding<'a, E>(
-    terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
-    limits: Limits,
-    before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-) -> Result<Result<UnitId, IdentityRefusal>, filament_exact::ValueFundingError<E>> {
-    identity_result(compound_unit_id_native(
-        terms,
-        limits,
-        &NativeFunding::new(before),
-    ))
-    .map_err(FundingFailure::into_value)
-}
-
-pub(crate) enum IdentityFailure<E> {
-    Funding(FundingFailure<E>),
-    Identity(IdentityRefusal),
-}
-impl<E> From<FundingFailure<E>> for IdentityFailure<E> {
-    #[implements("FR-137-AC-5")]
-    fn from(error: FundingFailure<E>) -> Self {
-        Self::Funding(error)
-    }
-}
-impl<E> From<IdentityRefusal> for IdentityFailure<E> {
-    #[implements("FR-137-AC-5")]
-    fn from(error: IdentityRefusal) -> Self {
-        Self::Identity(error)
-    }
-}
-#[implements("FR-137-AC-2", "FR-137-AC-6")]
-pub(crate) fn identity_permitting<T>(
-    operation: impl FnOnce(
-        &NativeFunding<'_, core::convert::Infallible>,
-    ) -> Result<T, IdentityFailure<core::convert::Infallible>>,
-) -> Result<T, IdentityRefusal> {
-    let mut permit = |_| Ok::<_, core::convert::Infallible>(());
-    match operation(&NativeFunding::new(&mut permit)) {
-        Ok(value) => Ok(value),
-        Err(IdentityFailure::Identity(error)) => Err(error),
-        Err(IdentityFailure::Funding(FundingFailure::Caller(never))) => match never {},
-        Err(IdentityFailure::Funding(FundingFailure::Storage(error))) => {
-            Err(IdentityRefusal::Allocation {
-                requested: match error {
-                    crate::declaration::StorageFailure::Allocation(request)
-                    | crate::declaration::StorageFailure::Capacity(request) => request.amount(),
-                },
-            })
-        }
-    }
-}
-
-#[implements("FR-137-AC-5", "FR-137-AC-6")]
-pub(crate) fn identity_result<T, E>(
-    result: Result<T, IdentityFailure<E>>,
-) -> Result<Result<T, IdentityRefusal>, FundingFailure<E>> {
-    match result {
-        Ok(value) => Ok(Ok(value)),
-        Err(IdentityFailure::Identity(error)) => Ok(Err(error)),
-        Err(IdentityFailure::Funding(error)) => Err(error),
-    }
-}
-
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-#[implements("FR-129-AC-1", "FR-129-AC-2", "FR-129-AC-3")]
-pub(crate) fn compound_unit_id_native<'a, E>(
-    terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
-    limits: Limits,
-    funding: &NativeFunding<'_, E>,
-) -> Result<UnitId, IdentityFailure<E>> {
-    let failure = RefCell::new(None);
-    let render = |value: &Integer, bound: usize| match funding.decimal_text(value, bound) {
-        Ok(result) => result,
-        Err(error) => {
-            *failure.borrow_mut() = Some(error);
-            Err(IntegerDecimalError::Allocation { requested: 0 })
-        }
-    };
-    let result = compound_unit_id_core(
-        terms,
-        limits,
-        funding,
-        |value| funding.integer(value).map_err(IdentityFailure::Funding),
-        &render,
-    );
-    if let Some(error) = failure.into_inner() {
-        return Err(IdentityFailure::Funding(error));
-    }
-    result
-}
-
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-#[implements("FR-129-AC-1", "FR-129-AC-2", "FR-129-AC-3")]
-fn compound_unit_id_core<'a, E>(
-    terms: impl IntoIterator<Item = (&'a NodeKey, &'a Integer)>,
-    limits: Limits,
-    funding: &NativeFunding<'_, E>,
-    copy_exponent: impl Fn(&Integer) -> Result<Integer, IdentityFailure<E>>,
-    render_exponent: &dyn Fn(&Integer, usize) -> Result<String, IntegerDecimalError>,
-) -> Result<UnitId, IdentityFailure<E>> {
+    scratch: &Scratch<'_>,
+) -> Result<Result<UnitId, IdentityRefusal>, Stop> {
     let mut retained = Vec::new();
-    funding.work(1)?;
-    let mut terms = terms.into_iter();
-    loop {
-        funding.work(1)?;
-        let Some(term) = terms.next() else { break };
-        funding.prepare_push_with_retention(
-            &mut retained,
-            filament_exact::ValueRetention::Temporary,
-        )?;
-        retained.push(term);
+    for term in terms {
+        scratch.push(&mut retained, term)?;
     }
-    funding
-        .canonical(|reservation| {
-            encode_with_reservation(
-                &mut CountingSink::default(),
-                &StructuralTerms::new(&retained, limits.max_bytes(), render_exponent),
-                limits,
-                reservation,
-            )
-        })?
-        .map_err(|error| match error {
-            Error::Allocation { requested } => IdentityFailure::Funding(FundingFailure::Storage(
-                crate::declaration::StorageFailure::Allocation(
-                    crate::declaration::StorageRequest::new(
-                        requested,
-                        crate::declaration::StorageUnit::Bytes,
-                    ),
-                ),
-            )),
-            error => IdentityFailure::Identity(error.into()),
-        })?;
-    // Exact capacity makes the final Vec-to-box ownership transfer a move;
-    // it cannot introduce an unadmitted shrink allocation.
-    let mut owned = funding.vector(retained.len())?;
-    funding.work(1)?;
-    let mut retained = retained.into_iter();
-    loop {
-        funding.work(1)?;
-        let Some((unit, exponent)) = retained.next() else {
-            break;
-        };
-        funding.work(1)?;
-        let unit = unit.clone();
-        let exponent = copy_exponent(exponent)?;
-        funding.push_with_retention(
-            &mut owned,
-            (unit, exponent),
-            filament_exact::ValueRetention::Kept,
-        )?;
+    let render_failure = RefCell::new(None);
+    let render = |value: &Integer| {
+        value
+            .to_decimal_text(scratch.bounds(), scratch.storage())
+            .map_err(|stop| {
+                *render_failure.borrow_mut() = Some(stop);
+                Error::Internal {
+                    invariant: "an exponent spelling was stopped by the caller's bounds",
+                }
+            })
+    };
+    let mut reservation = CanonicalReservation {
+        scratch,
+        failure: None,
+    };
+    let encoded = encode_with_reservation(
+        &mut CountingSink::default(),
+        &StructuralTerms::new(&retained, &render),
+        limits,
+        &mut reservation,
+    );
+    if let Some(stop) = reservation.failure.or_else(|| render_failure.into_inner()) {
+        return Err(stop);
     }
-    funding.work(1)?;
-    Ok(UnitId::compound(owned))
+    match encoded {
+        Ok(_) => {}
+        Err(Error::Allocation { requested }) => {
+            return Err(StorageFailure::Allocation(requested).into());
+        }
+        Err(error) => return Ok(Err(error.into())),
+    }
+    // Exact capacity makes the final ownership transfer a move; it cannot
+    // introduce an unadmitted shrink allocation.
+    let mut owned = scratch.vector(retained.len())?;
+    for (unit, exponent) in retained {
+        let exponent = scratch.integer(exponent)?;
+        scratch.push(&mut owned, (unit.clone(), exponent))?;
+    }
+    UnitId::from_compound_terms(owned, scratch.bounds(), scratch.storage()).map(Ok)
 }
 
 #[derive(Default)]
 struct CountingSink {
     bytes: u64,
-}
-
-#[implements("FR-129-AC-3")]
-fn integer_copy_refusal(error: IntegerCopyError) -> IdentityRefusal {
-    match error {
-        IntegerCopyError::Allocation { requested } => IdentityRefusal::Allocation { requested },
-    }
-}
-
-#[implements("FR-129-AC-3")]
-fn integer_decimal_encoder_error(error: IntegerDecimalError) -> Error {
-    match error {
-        IntegerDecimalError::Allocation { requested } => Error::Allocation { requested },
-        IntegerDecimalError::ByteLimit { .. } => Error::Internal {
-            invariant: "decimal byte limit requires a canonical prefix probe",
-        },
-        // No representable reservation can carry an output longer than usize.
-        IntegerDecimalError::OutputSizeOverflow => Error::Allocation {
-            requested: usize::MAX,
-        },
-    }
 }
 
 impl Sink for CountingSink {
@@ -1357,56 +1238,18 @@ impl Sink for CountingSink {
 
 struct StructuralTerms<'a> {
     terms: &'a [(&'a NodeKey, &'a Integer)],
-    bound: u64,
-    prefix_probe: Option<usize>,
-    render_exponent: &'a dyn Fn(&Integer, usize) -> Result<String, IntegerDecimalError>,
+    render_exponent: &'a dyn Fn(&Integer) -> Result<DecimalText, Error>,
 }
 
 impl<'a> StructuralTerms<'a> {
     fn new(
         terms: &'a [(&'a NodeKey, &'a Integer)],
-        bound: u64,
-        render_exponent: &'a dyn Fn(&Integer, usize) -> Result<String, IntegerDecimalError>,
+        render_exponent: &'a dyn Fn(&Integer) -> Result<DecimalText, Error>,
     ) -> Self {
         Self {
             terms,
-            bound,
-            prefix_probe: None,
             render_exponent,
         }
-    }
-
-    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-    #[implements("FR-129-AC-2")]
-    fn prefix_before_decimal<S: Sink + ?Sized>(
-        &self,
-        term_index: usize,
-        writer: &mut Writer<'_, S>,
-    ) -> Result<u64, Error> {
-        let mut counter = CountingSink::default();
-        let mut reservation = crate::model_transition::ReaderOnWriter {
-            writer,
-            failure: None,
-        };
-        let result = encode_with_reservation(
-            &mut counter,
-            &Self {
-                terms: self.terms,
-                bound: self.bound,
-                prefix_probe: Some(term_index),
-                render_exponent: self.render_exponent,
-            },
-            Limits::new(u64::MAX),
-            &mut reservation,
-        );
-        if let Some(error) = reservation.failure {
-            return Err(error);
-        }
-        result?;
-        // The probe adds an empty string and closes the term, array and root.
-        counter.bytes.checked_sub(5).ok_or(Error::Internal {
-            invariant: "a probed compound unit has an exponent string and three closing bytes",
-        })
     }
 }
 
@@ -1418,44 +1261,16 @@ impl Encode for StructuralTerms<'_> {
         writer.name("terms")?;
         writer.begin_array()?;
         writer.admit_work(WorkKind::DocumentVisit, 1)?;
-        let mut terms = self.terms.iter().enumerate();
+        let mut terms = self.terms.iter();
         loop {
             writer.admit_work(WorkKind::DocumentVisit, 1)?;
-            let Some((index, (unit, exponent))) = terms.next() else {
+            let Some((unit, exponent)) = terms.next() else {
                 break;
             };
             writer.begin_object()?;
             writer.name("exponent")?;
-            if self.prefix_probe == Some(index) {
-                writer.string("")?;
-                writer.end_object()?;
-                writer.end_array()?;
-                return writer.end_object();
-            }
-            // The writer measures the complete canonical preimage; the
-            // decimal bound avoids reserving more text than it can admit.
-            let decimal = match (self.render_exponent)(
-                exponent,
-                usize::try_from(self.bound).unwrap_or(usize::MAX),
-            ) {
-                Ok(decimal) => decimal,
-                Err(IntegerDecimalError::ByteLimit { required, .. }) => {
-                    let prefix = self.prefix_before_decimal(index, writer)?;
-                    let opening_quote = prefix.saturating_add(1);
-                    let required = if opening_quote > self.bound {
-                        opening_quote
-                    } else {
-                        opening_quote.saturating_add(u64::try_from(required).unwrap_or(u64::MAX))
-                    };
-                    return Err(Error::Limit(LimitExceeded {
-                        kind: LimitKind::CanonicalBytes,
-                        bound: self.bound,
-                        required,
-                    }));
-                }
-                Err(error) => return Err(integer_decimal_encoder_error(error)),
-            };
-            writer.string(&decimal)?;
+            let decimal = (self.render_exponent)(exponent)?;
+            writer.string(decimal.as_str())?;
             writer.name("unit")?;
             encode_node_id(writer, unit)?;
             writer.end_object()?;
@@ -1547,13 +1362,6 @@ pub struct CompoundUnit {
     dimension: Dimension,
 }
 
-impl Clone for CompoundUnit {
-    #[implements("FR-137-AC-6")]
-    fn clone(&self) -> Self {
-        permitting(|funding| self.copy_native(funding))
-    }
-}
-
 impl fmt::Debug for CompoundUnit {
     #[implements("FR-137-AC-6")]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1568,7 +1376,7 @@ impl fmt::Debug for CompoundUnit {
 impl PartialEq for CompoundUnit {
     #[implements("FR-137-AC-6")]
     fn eq(&self, other: &Self) -> bool {
-        crate::native_funding::permitting(|funding| self.same_with_funding(other, funding))
+        self.terms == other.terms
     }
 }
 
@@ -1581,47 +1389,36 @@ impl Hash for CompoundUnit {
 }
 
 impl CompoundUnit {
+    /// Copy this unit under the caller's bounds.
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn copy_native<E>(
-        &self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
+    pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         Ok(Self::new(
-            copy_terms(&self.terms, funding)?,
-            self.dimension.copy_native(funding)?,
+            copy_terms(&self.terms, scratch)?,
+            self.dimension.copy(scratch)?,
         ))
     }
 
+    /// Compound identity is its normalized terms alone; the separately
+    /// retained dimension is not an additional identity field.
     #[implements("FR-137-AC-2", "FR-137-AC-5")]
-    pub(crate) fn same_with_funding<E>(
-        &self,
-        other: &Self,
-        funding: &crate::native_funding::NativeFunding<'_, E>,
-    ) -> Result<bool, crate::native_funding::FundingFailure<E>> {
-        // Compound identity has always been its normalized terms alone; the
-        // separately retained dimension is not an additional identity field.
-        funding.same_index(&self.terms, &other.terms, &mut |a, b| {
-            a.compare_with_funding(b, &mut |request| funding.request(request))
-                .map(core::cmp::Ordering::is_eq)
-                .map_err(crate::native_funding::NativeFunding::native_failure)
-        })
+    pub(crate) fn same(&self, other: &Self, scratch: &Scratch<'_>) -> Result<bool, Stop> {
+        scratch.same_index(&self.terms, &other.terms, &mut |a, b| Ok(a == b))
     }
 
     #[cfg(test)]
     pub(crate) fn from_admitted(terms: Vec<(NodeKey, Integer)>, dimension: Dimension) -> Self {
-        crate::native_funding::permitting(|funding| {
-            Self::from_admitted_with_funding(terms, dimension, funding, &mut |_| {})
-        })
+        Self::new(terms.into_iter().collect(), dimension)
     }
 
+    /// A compound unit of admitted `terms`, indexed under the caller's bounds.
     #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn from_admitted_with_funding<E>(
+    pub(crate) fn admit(
         terms: Vec<(NodeKey, Integer)>,
         dimension: Dimension,
-        funding: &crate::native_funding::NativeFunding<'_, E>,
+        scratch: &Scratch<'_>,
         before_term: &mut impl FnMut(usize),
-    ) -> Result<Self, crate::native_funding::FundingFailure<E>> {
-        Ok(Self::new(funding.index(terms, before_term)?, dimension))
+    ) -> Result<Self, Stop> {
+        Ok(Self::new(scratch.index(terms, before_term)?, dimension))
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-6")]
@@ -1631,17 +1428,14 @@ impl CompoundUnit {
 
     /// The single-term compound unit `root^1` of a declared unit's root.
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn of_root_native<E>(
-        unit: &Unit,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
+    pub(crate) fn of_root(unit: &Unit, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         let mut terms = OrderedIndex::default();
-        funding.insert(
+        scratch.insert(
             &mut terms,
-            funding.node(&unit.root)?,
-            funding.constant_integer(1)?,
+            scratch.node(&unit.root)?,
+            scratch.constant_integer(1)?,
         )?;
-        Ok(Self::new(terms, unit.dimension.copy_native(funding)?))
+        Ok(Self::new(terms, unit.dimension.copy(scratch)?))
     }
 
     /// Ascending `(root unit, exponent)` terms.
@@ -1657,11 +1451,12 @@ impl CompoundUnit {
     }
 
     /// The structural compound-arm [`UnitId`] after its ordered terms pass
-    /// the [`IDENTITY_LIMITS`] encoding bound.
+    /// the `limits` encoding bound.
     ///
     /// # Errors
     ///
-    /// As [`compound_unit_id`].
+    /// The outer error is the kernel stop; the inner is the identity refusal
+    /// of [`compound_unit_id`].
     #[implements(
         "FR-129-AC-1",
         "FR-129-AC-2",
@@ -1669,58 +1464,50 @@ impl CompoundUnit {
         "FR-137-AC-2",
         "FR-137-AC-6"
     )]
-    pub fn id(&self) -> Result<UnitId, IdentityRefusal> {
-        compound_unit_id(self.terms.iter(), IDENTITY_LIMITS)
+    pub fn id(
+        &self,
+        limits: Limits,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Result<UnitId, IdentityRefusal>, Stop> {
+        self.identify(limits, &Scratch::new(bounds, storage))
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-    pub(crate) fn id_native<E>(
+    pub(crate) fn identify(
         &self,
         limits: Limits,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<UnitId, IdentityFailure<E>> {
-        funding.work(1)?;
-        compound_unit_id_native(self.terms.iter(), limits, funding)
+        scratch: &Scratch<'_>,
+    ) -> Result<Result<UnitId, IdentityRefusal>, Stop> {
+        compound_identity(self.terms.iter(), limits, scratch)
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn multiply_native<E>(
-        &self,
-        other: &Self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
+    pub(crate) fn multiply(&self, other: &Self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         Ok(Self::new(
-            combine(&self.terms, &other.terms, ExponentOperation::Add, funding)?,
-            self.dimension.multiply_native(&other.dimension, funding)?,
+            combine(&self.terms, &other.terms, ExponentOperation::Add, scratch)?,
+            self.dimension.multiply_with(&other.dimension, scratch)?,
         ))
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn divide_native<E>(
-        &self,
-        other: &Self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
+    pub(crate) fn divide(&self, other: &Self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         Ok(Self::new(
             combine(
                 &self.terms,
                 &other.terms,
                 ExponentOperation::Subtract,
-                funding,
+                scratch,
             )?,
-            self.dimension.divide_native(&other.dimension, funding)?,
+            self.dimension.divide_with(&other.dimension, scratch)?,
         ))
     }
 
     #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn power_native<E>(
-        &self,
-        exponent: &Integer,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
+    pub(crate) fn power(&self, exponent: &Integer, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         Ok(Self::new(
-            scale_exponents(&self.terms, exponent, funding)?,
-            self.dimension.power_native(exponent, funding)?,
+            scale_exponents(&self.terms, exponent, scratch)?,
+            self.dimension.power_with(exponent, scratch)?,
         ))
     }
 }
@@ -1728,8 +1515,30 @@ impl CompoundUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::semantic_node::IDENTITY_LIMITS;
     use alloc::vec;
+    use filament_exact::{Cancel, CancelCause, PhysicalStop, StorageClass, ValueLimits};
     use ix_trace_rs::trace;
+
+    fn bounds() -> Bounds {
+        Bounds::new(
+            ValueLimits {
+                integer_bits: 1024,
+                decimal_digits: 1024,
+                scale_expansion: 1024,
+                text_input_bytes: 1024,
+                text_scalars: 1024,
+                normalized_scalars: 1024,
+                unit_edges: 1024,
+                value_occurrences: 1024,
+            },
+            Cancel::new(),
+        )
+    }
+
+    fn storage() -> StorageBudget {
+        StorageBudget::new(StorageClass::Workspace, 1 << 30)
+    }
 
     fn id(byte: u8) -> NodeKey {
         crate::test_identity::node(u64::from(byte))
@@ -1752,14 +1561,16 @@ mod tests {
             value.hash(&mut state);
             state.finish()
         }
-        let input = vec![
-            (id(3), Integer::from(1_i64)),
-            (id(1), Integer::from(-2_i64)),
-            (id(3), Integer::from(7_i64)),
-        ];
-        let expected: BTreeMap<_, _> = input.clone().into_iter().collect();
-        let native = super::Dimension::from_admitted(input.clone());
-        let oracle = Dimension(expected.clone());
+        let input = || {
+            vec![
+                (id(3), Integer::from(1_i64)),
+                (id(1), Integer::from(-2_i64)),
+                (id(3), Integer::from(7_i64)),
+            ]
+        };
+        let expected: BTreeMap<_, _> = input().into_iter().collect();
+        let native = super::Dimension::from_admitted(input());
+        let oracle = Dimension(input().into_iter().collect());
         assert!(native
             .exponents()
             .eq(expected.iter().map(|(key, value)| (key.clone(), value))));
@@ -1767,7 +1578,7 @@ mod tests {
         assert_eq!(hash(&native), hash(&oracle));
         assert_eq!(alloc::format!("{native:?}"), alloc::format!("{oracle:?}"));
         assert_eq!(alloc::format!("{native:#?}"), alloc::format!("{oracle:#?}"));
-        let compound = super::CompoundUnit::from_admitted(input.clone(), native);
+        let compound = super::CompoundUnit::from_admitted(input(), native);
         let oracle = CompoundUnit {
             terms: expected,
             dimension: oracle,
@@ -1783,7 +1594,7 @@ mod tests {
             alloc::format!("{oracle:#?}")
         );
         let other_dimension =
-            super::CompoundUnit::from_admitted(input, super::Dimension::dimensionless());
+            super::CompoundUnit::from_admitted(input(), super::Dimension::dimensionless());
         assert_eq!(
             compound, other_dimension,
             "compound identity depends on root terms, not a repeated dimension witness"
@@ -1802,9 +1613,12 @@ mod tests {
         let first = id(1);
         let second = id(2);
         let terms = || [(&first, &one), (&second, &two)];
-        assert!(compound_unit_id(terms(), IDENTITY_LIMITS).is_ok());
-        let Err(IdentityRefusal::InputBytes { bound, required }) =
-            compound_unit_id(terms(), Limits::new(64))
+        assert!(matches!(
+            compound_unit_id(terms(), IDENTITY_LIMITS, &bounds(), &storage()),
+            Ok(Ok(_))
+        ));
+        let Ok(Err(IdentityRefusal::InputBytes { bound, required })) =
+            compound_unit_id(terms(), Limits::new(64), &bounds(), &storage())
         else {
             panic!("a two-term preimage is longer than 64 bytes");
         };
@@ -1821,218 +1635,165 @@ mod tests {
         let canonical = br#"{"terms":[{"exponent":"1","unit":{"ordinal":2,"package":"P","path":[{"ordinal":1,"package":"P","path":["inner"]},"outer"]}}]}"#;
         let required = u64::try_from(canonical.len()).unwrap();
         assert_eq!(
-            compound_unit_id([(&outer, &exponent)], Limits::new(required)),
-            Ok(UnitId::compound(vec![(outer.clone(), exponent.clone())]))
+            compound_unit_id(
+                [(&outer, &exponent)],
+                Limits::new(required),
+                &bounds(),
+                &storage()
+            ),
+            Ok(Ok(UnitId::from_compound_terms(
+                vec![(outer.clone(), Integer::one())],
+                &bounds(),
+                &storage()
+            )
+            .unwrap()))
         );
         assert_eq!(
-            compound_unit_id([(&outer, &exponent)], Limits::new(required - 1)),
-            Err(IdentityRefusal::InputBytes {
+            compound_unit_id(
+                [(&outer, &exponent)],
+                Limits::new(required - 1),
+                &bounds(),
+                &storage()
+            ),
+            Ok(Err(IdentityRefusal::InputBytes {
                 bound: required - 1,
                 required,
-            })
+            }))
         );
     }
 
-    /// Large signed exponents retain their exact decimal spellings in the
-    /// canonical preimage and the owned structural identity.
-    #[trace("TC-928", "FR-129-AC-1", "FR-129-AC-2")]
+    /// Ordered roots keep their exact exponents in the returned id, and the
+    /// measured preimage holds each exponent's full canonical decimal text.
+    #[trace("TC-728", "FR-129-AC-1")]
     #[test]
-    fn large_signed_exponent_preserves_canonical_bytes_and_byte_limit() {
-        let root = id(1);
-        let spellings = [
-            (
-                "1234567890123456789012345678901234567890",
-                b"\"exponent\":\"1234567890123456789012345678901234567890\"".as_slice(),
-            ),
-            (
-                "-1234567890123456789012345678901234567890",
-                b"\"exponent\":\"-1234567890123456789012345678901234567890\"".as_slice(),
-            ),
-        ];
-        for (spelling, exponent_member) in spellings {
-            let exponent: Integer = spelling.parse().unwrap();
-            let terms = [(&root, &exponent)];
-            let canonical = filament_canonical::to_vec(
-                &StructuralTerms::new(
-                    &terms,
-                    IDENTITY_LIMITS.max_bytes(),
-                    &Integer::try_to_decimal_string,
-                ),
-                IDENTITY_LIMITS,
+    fn a_large_negative_exponent_is_carried_exactly_and_measured_in_full() {
+        let (first, second) = (id(1), id(2));
+        let one = Integer::from(1_i64);
+        let wide = Integer::from(-(1_i128 << 100));
+        let narrow = Integer::from(-1_i64);
+        let identified = compound_unit_id(
+            [(&first, &one), (&second, &wide)],
+            IDENTITY_LIMITS,
+            &bounds(),
+            &storage(),
+        );
+        assert_eq!(
+            identified,
+            Ok(Ok(UnitId::from_compound_terms(
+                vec![
+                    (first.clone(), Integer::from(1_i64)),
+                    (second.clone(), Integer::from(-(1_i128 << 100)))
+                ],
+                &bounds(),
+                &storage()
             )
-            .unwrap();
-            assert!(canonical
-                .windows(exponent_member.len())
-                .any(|bytes| bytes == exponent_member));
+            .unwrap()))
+        );
+        let fit = |exponent: &Integer| -> u64 {
+            (0..4096_u64)
+                .find(|limit| {
+                    matches!(
+                        compound_unit_id(
+                            [(&first, &one), (&second, exponent)],
+                            Limits::new(*limit),
+                            &bounds(),
+                            &storage()
+                        ),
+                        Ok(Ok(_))
+                    )
+                })
+                .expect("the preimage fits 4096 bytes")
+        };
+        let decimal = "-1267650600228229401496703205376";
+        assert_eq!(
+            fit(&wide) - fit(&narrow),
+            u64::try_from(decimal.len() - "-1".len()).unwrap(),
+            "the preimage carries the full decimal exponent"
+        );
+    }
 
-            let required = u64::try_from(canonical.len()).unwrap();
-            assert_eq!(
-                compound_unit_id(terms, Limits::new(required)),
-                Ok(UnitId::compound(vec![(
-                    root.clone(),
-                    exponent.try_clone().unwrap()
-                )]))
-            );
-            assert_eq!(
-                compound_unit_id([(&root, &exponent)], Limits::new(required - 1)),
-                Err(IdentityRefusal::InputBytes {
-                    bound: required - 1,
-                    required,
-                })
-            );
-            let exponent_prefix = b"\"exponent\":\"";
-            let prefix_at = canonical
-                .windows(exponent_prefix.len())
-                .position(|bytes| bytes == exponent_prefix)
-                .unwrap();
-            let attempted =
-                u64::try_from(prefix_at + exponent_prefix.len() + spelling.len()).unwrap();
-            assert_eq!(
-                compound_unit_id([(&root, &exponent)], Limits::new(36)),
-                Err(IdentityRefusal::InputBytes {
-                    bound: 36,
-                    required: attempted,
-                })
+    /// The preimage with a large negative exponent fits exactly at its
+    /// complete canonical length `n`, and one byte under it refuses with
+    /// `InputBytes { bound: n - 1, required: n }` and no id.
+    #[trace("TC-728", "FR-129-AC-2")]
+    #[test]
+    fn one_byte_under_the_exact_fit_refuses_with_the_exact_requirement() {
+        let (first, second) = (id(1), id(2));
+        let (one, wide) = (Integer::from(1_i64), Integer::from(-(1_i128 << 100)));
+        let identify = |limit: u64| {
+            compound_unit_id(
+                [(&first, &one), (&second, &wide)],
+                Limits::new(limit),
+                &bounds(),
+                &storage(),
+            )
+        };
+        let exact = (0..4096_u64)
+            .find(|limit| matches!(identify(*limit), Ok(Ok(_))))
+            .expect("the preimage fits 4096 bytes");
+        assert!(exact > 0);
+        assert_eq!(
+            identify(exact - 1),
+            Ok(Err(IdentityRefusal::InputBytes {
+                bound: exact - 1,
+                required: exact,
+            }))
+        );
+    }
+
+    /// A storage bound too small for the exponent spelling or the term vector
+    /// stops with the kernel's storage stop, and a cancelled handle with its
+    /// cause; neither is an input refusal and no id is returned.
+    #[trace("TC-728", "FR-129-AC-3")]
+    #[test]
+    fn identity_construction_returns_the_kernel_stop_for_storage_and_cancellation() {
+        let (first, second) = (id(1), id(2));
+        let (one, wide) = (Integer::from(1_i64), Integer::from(-(1_i128 << 100)));
+        let terms = || [(&first, &one), (&second, &wide)];
+        let under = |bound: u64| {
+            compound_unit_id(
+                terms(),
+                IDENTITY_LIMITS,
+                &bounds(),
+                &StorageBudget::new(StorageClass::Workspace, bound),
+            )
+        };
+        let fit = (0..1 << 16)
+            .find(|bound| matches!(under(*bound), Ok(Ok(_))))
+            .expect("the identity fits 64 KiB");
+        assert!(fit > 0, "construction reserves storage");
+        for bound in 0..fit {
+            assert!(
+                matches!(
+                    under(bound),
+                    Err(Stop::Physical(PhysicalStop::WorkspaceLimit { bound: b, .. })) if b == bound
+                ),
+                "bound {bound} stops on the workspace limit"
             );
         }
-    }
-
-    /// A later exponent's byte-limit refusal includes every earlier term in
-    /// the canonical prefix, even though its decimal text is not allocated.
-    #[trace("TC-928", "FR-129-AC-1", "FR-129-AC-2")]
-    #[test]
-    fn later_exponent_limit_counts_the_prior_canonical_term() {
-        let first = id(1);
-        let second = id(2);
-        let one = Integer::one();
-        let mut spelling = "1234567890".repeat(50);
-        spelling.insert(0, '-');
-        let large: Integer = spelling.parse().unwrap();
-        let terms = [(&first, &one), (&second, &large)];
+        let cancel = Cancel::new();
+        cancel.cancel(CancelCause::Requested);
         assert_eq!(
-            compound_unit_id(terms, IDENTITY_LIMITS),
-            Ok(UnitId::compound(vec![
-                (first.try_clone().unwrap(), one.try_clone().unwrap(),),
-                (second.try_clone().unwrap(), large.try_clone().unwrap(),)
-            ]))
-        );
-        let canonical = filament_canonical::to_vec(
-            &StructuralTerms::new(
-                &terms,
-                IDENTITY_LIMITS.max_bytes(),
-                &Integer::try_to_decimal_string,
-            ),
-            IDENTITY_LIMITS,
-        )
-        .unwrap();
-        let expected = alloc::format!(
-            r#"{{"terms":[{{"exponent":"1","unit":{{"ordinal":0,"package":"fsv-test","path":["00000000000000000001"]}}}},{{"exponent":"{spelling}","unit":{{"ordinal":0,"package":"fsv-test","path":["00000000000000000002"]}}}}]}}"#
-        );
-        assert_eq!(canonical, expected.as_bytes());
-        let complete_len = u64::try_from(canonical.len()).unwrap();
-        assert!(compound_unit_id(terms, Limits::new(complete_len)).is_ok());
-        assert_eq!(
-            compound_unit_id(terms, Limits::new(complete_len - 1)),
-            Err(IdentityRefusal::InputBytes {
-                bound: complete_len - 1,
-                required: complete_len,
-            })
-        );
-        let marker = b"\"exponent\":\"";
-        let second_prefix = canonical
-            .windows(marker.len())
-            .enumerate()
-            .filter_map(|(at, bytes)| (bytes == marker).then_some(at))
-            .nth(1)
-            .unwrap();
-        let attempted = u64::try_from(second_prefix + marker.len() + spelling.len()).unwrap();
-        assert_eq!(
-            compound_unit_id(terms, Limits::new(200)),
-            Err(IdentityRefusal::InputBytes {
-                bound: 200,
-                required: attempted,
-            })
-        );
-    }
-
-    /// Typed failures substituted at the exact result boundaries travel
-    /// through the same core and refusal projection as the public call.
-    #[trace("TC-928", "FR-129-AC-3")]
-    #[test]
-    fn exponent_result_refusals_keep_the_requested_bytes() {
-        let root = id(1);
-        let exponent = Integer::one();
-        let terms = [(&root, &exponent)];
-        assert_eq!(
-            compound_unit_id_with(
-                terms,
+            compound_unit_id(
+                terms(),
                 IDENTITY_LIMITS,
-                |_| Err(IntegerCopyError::Allocation { requested: 4096 }),
-                Integer::try_to_decimal_string,
+                &Bounds::new(*bounds().limits(), cancel),
+                &storage(),
             ),
-            Err(IdentityRefusal::Allocation { requested: 4096 })
-        );
-        assert_eq!(
-            compound_unit_id_with(terms, IDENTITY_LIMITS, Integer::try_clone, |_, _| Err(
-                IntegerDecimalError::Allocation { requested: 8192 }
-            ),),
-            Err(IdentityRefusal::Allocation { requested: 8192 })
-        );
-    }
-
-    /// The failed request is the additional reservation, even after a term or
-    /// encoder event is already retained.
-    #[trace("TC-728", "FR-259-AC-2")]
-    #[test]
-    fn a_nonempty_identity_reservation_reports_additional_bytes() {
-        let key = id(1);
-        let exponent = Integer::one();
-        let mut terms = Vec::with_capacity(1);
-        terms.push((&key, &exponent));
-        let term_bytes = core::mem::size_of::<(&NodeKey, &Integer)>();
-        let term_denial = reserve_identity(
-            &mut terms,
-            1,
-            &mut |requested| Err(IdentityRefusal::Allocation { requested }),
-            |requested| IdentityRefusal::Allocation { requested },
-        );
-        assert_eq!(
-            term_denial,
-            Err(IdentityRefusal::Allocation {
-                requested: term_bytes
+            Err(Stop::Cancelled {
+                cause: CancelCause::Requested
             })
         );
-        assert_eq!(terms.len(), 1);
-
-        let mut events = Vec::with_capacity(1);
-        events.push(NodeEvent::EndArray);
-        let event_bytes = 3 * core::mem::size_of::<NodeEvent<'_>>();
-        let event_denial = reserve_identity(
-            &mut events,
-            3,
-            &mut |requested| Err(Error::Allocation { requested }),
-            |requested| Error::Allocation { requested },
-        );
-        assert!(matches!(
-            event_denial,
-            Err(Error::Allocation { requested }) if requested == event_bytes
-        ));
-        assert_eq!(events.len(), 1);
-
-        let mut spare = Vec::with_capacity(4);
-        spare.push(NodeEvent::EndArray);
-        reserve_identity(
-            &mut spare,
-            3,
-            &mut |_| -> Result<(), Error> { panic!("spare capacity makes no reservation") },
-            |requested| Error::Allocation { requested },
-        )
-        .unwrap();
-        assert_eq!(spare.len(), 1);
     }
 
     fn rational(numerator: i64) -> Rational {
-        Rational::from_integer(Integer::from(numerator))
+        Rational::from_parts(
+            &Integer::from(numerator),
+            &Integer::one(),
+            &bounds(),
+            &storage(),
+        )
+        .unwrap()
     }
 
     /// A dimension node cannot hold terms `check_terms` refuses, so
@@ -2136,7 +1897,8 @@ mod tests {
             .unwrap(),
         )]);
 
-        let graph = UnitGraph::from_checked_nodes(&dimensions, &units).unwrap();
+        let graph =
+            UnitGraph::from_checked_nodes(&dimensions, &units, &bounds(), &storage()).unwrap();
 
         assert!(!graph.dimension(length).unwrap().is_dimensionless());
         assert!(graph.dimension(number.clone()).unwrap().is_dimensionless());
@@ -2168,7 +1930,9 @@ mod tests {
                 .unwrap(),
             ),
         ]);
-        let graph = UnitGraph::from_checked_nodes(&dimensions, &BTreeMap::new()).unwrap();
+        let graph =
+            UnitGraph::from_checked_nodes(&dimensions, &BTreeMap::new(), &bounds(), &storage())
+                .unwrap();
         assert_eq!(
             graph
                 .dimension(area)
@@ -2188,10 +1952,15 @@ mod tests {
             .unwrap(),
         )]);
         assert_eq!(
-            UnitGraph::from_checked_nodes(&invalid_dimensions, &BTreeMap::new()),
-            Err(InvalidSemanticGraph {
+            UnitGraph::from_checked_nodes(
+                &invalid_dimensions,
+                &BTreeMap::new(),
+                &bounds(),
+                &storage()
+            ),
+            Err(UnitGraphError::Invalid(InvalidSemanticGraph {
                 cause: SemanticGraphCause::UnknownDimension
-            })
+            }))
         );
     }
 }

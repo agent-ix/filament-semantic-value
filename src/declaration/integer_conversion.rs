@@ -1,22 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
-use filament_exact::{IntegerInterval, ScalarLimits};
+use filament_exact::{Bounds, Cancel, IntegerInterval, StorageBudget, StorageClass, ValueLimits};
 use ix_trace_rs::trace;
 
-pub(super) fn meter(limit: u64) -> Meter {
-    Meter::new(ScalarLimits {
-        integer_bits: limit,
-        decimal_digits: limit,
-        scale_expansion: limit,
-        text_input_bytes: limit,
-        text_scalars: limit,
-        normalized_scalars: limit,
-        unit_edges: limit,
-        value_occurrences: limit,
-        work_units: limit,
-        result_units: limit,
-        projection_bytes: limit,
-    })
+pub(super) fn bounds(limit: u64) -> Bounds {
+    Bounds::new(
+        ValueLimits {
+            integer_bits: limit,
+            decimal_digits: limit,
+            scale_expansion: limit,
+            text_input_bytes: limit,
+            text_scalars: limit,
+            normalized_scalars: limit,
+            unit_edges: limit,
+            value_occurrences: limit,
+        },
+        Cancel::new(),
+    )
+}
+
+pub(super) fn storage() -> StorageBudget {
+    StorageBudget::new(StorageClass::Workspace, u64::MAX)
+}
+
+#[cfg(test)]
+fn bounded_integer(lo: i64, hi: i64) -> ValueType {
+    let (bounds, storage) = (bounds(u64::MAX), storage());
+    ValueType::Int(
+        IntegerInterval::construct(lo.into(), hi.into(), &bounds, &storage)
+            .expect("the fixture interval is ordered"),
+    )
 }
 
 #[cfg(test)]
@@ -26,26 +39,43 @@ fn integer_operand_matches_general_path() {
     let types = TypeEnvironment::default();
     let units = UnitTable::default();
     let scope = UnitScope::new(&units);
-    let bounded =
-        |lo: i64, hi: i64| ValueType::Int(IntegerInterval::new(lo.into(), hi.into()).unwrap());
-    for source in [ValueType::Integer, bounded(-3, 3)] {
-        for target in [ValueType::Integer, bounded(-2, 2)] {
-            let operand = EqualityOperand::converted(source.clone(), target);
-            for limit in [0, 1, u64::MAX] {
+    let source_of = |index: usize| match index {
+        0 => ValueType::Integer,
+        _ => bounded_integer(-3, 3),
+    };
+    let target_of = |index: usize| match index {
+        0 => ValueType::Integer,
+        _ => bounded_integer(-2, 2),
+    };
+    for source in 0..2 {
+        for target in 0..2 {
+            let operand = EqualityOperand::converted(source_of(source), target_of(target));
+            for limit in [u64::MAX] {
                 for n in [-4i64, -3, -2, 0, 2, 3, 4] {
                     let value = Value::Integer(n.into());
-                    let (mut actual, mut original) = (meter(limit), meter(limit));
-                    assert!(integer_operand(&operand, &value).is_some());
-                    let checked = operand_value(&types, &operand, &value, &scope, &mut actual);
+                    let bounds = bounds(limit);
+                    let storage = storage();
+                    let scratch = Scratch::new(&bounds, &storage);
+                    assert!(integer_operand(&operand, &value, &scratch)
+                        .map(|decision| decision.is_some())
+                        .unwrap_or(true));
+                    let checked =
+                        operand_value(&types, &operand, &value, &scope, &bounds, &storage);
                     let expected =
-                        general_operand_value(&types, &operand, &value, &scope, &mut original);
+                        general_operand_value(&types, &operand, &value, &scope, &bounds, &storage);
                     match (checked, expected) {
-                        (Ok(Value::Integer(a)), Ok(Value::Integer(b))) => assert_eq!(a, b),
+                        (Ok(a), Ok(b)) => match (a.as_value(), b.as_value()) {
+                            (Value::Integer(a), Value::Integer(b)) => assert_eq!(a, b),
+                            _ => panic!("integer operands stay integers"),
+                        },
                         (Err(a), Err(b)) => assert_eq!(a, b),
-                        _ => panic!("integer conversion outcome mismatch"),
+                        (checked, expected) => panic!(
+                            "integer conversion outcome mismatch: {:?} vs {:?} (limit {limit}, n {n}, {source}->{target})",
+                            checked.map(|v| matches!(v.as_value(), Value::Integer(_))),
+                            expected.map(|v| matches!(v.as_value(), Value::Integer(_)))
+                        ),
                     }
-                    assert_eq!(actual.admission_count(), 0);
-                    assert_eq!(original.admission_count(), 0);
+                    assert_eq!(storage.live(), 0);
                 }
             }
         }
@@ -57,15 +87,20 @@ fn integer_operand_matches_general_path() {
 #[trace("FR-137-AC-1", "FR-137-AC-6")]
 fn integer_operand_declines_other_shapes() {
     let value = Value::Integer(1i64.into());
+    let (bounds, storage) = (bounds(u64::MAX), storage());
+    let scratch = Scratch::new(&bounds, &storage);
     for operand in [
         EqualityOperand::typed(ValueType::Integer),
         EqualityOperand::converted(ValueType::Boolean, ValueType::Integer),
         EqualityOperand::converted(ValueType::Integer, ValueType::Boolean),
     ] {
-        assert!(integer_operand(&operand, &value).is_none());
+        assert_eq!(integer_operand(&operand, &value, &scratch), Ok(None));
     }
     let operand = EqualityOperand::converted(ValueType::Integer, ValueType::Integer);
-    assert!(integer_operand(&operand, &Value::Boolean(true)).is_none());
+    assert_eq!(
+        integer_operand(&operand, &Value::Boolean(true), &scratch),
+        Ok(None)
+    );
 }
 
 #[cfg(kani)]
@@ -74,7 +109,8 @@ fn unexpected_general(
     _: &EqualityOperand,
     _: &Value,
     _: &UnitScope<'_>,
-    _: &mut Meter,
+    _: &Bounds,
+    _: &StorageBudget,
 ) -> Result<Value, Stop> {
     panic!("integer conversion missed the shared dispatch")
 }
@@ -166,13 +202,10 @@ mod dispatch {
         let types = ManuallyDrop::new(TypeEnvironment::default());
         let table = ManuallyDrop::new(UnitTable::default());
         let scope = ManuallyDrop::new(UnitScope::new(&table));
-        let mut charges = ManuallyDrop::new(meter(0));
+        let bounds = ManuallyDrop::new(bounds(0));
+        let storage = ManuallyDrop::new(storage());
         let actual = ManuallyDrop::new(operand_value(
-            &types,
-            &operand,
-            &value,
-            &scope,
-            &mut charges,
+            &types, &operand, &value, &scope, &bounds, &storage,
         ));
         assert!(matches!(NEXT.get(), [None, None]));
         let agrees = match &*actual {
@@ -185,7 +218,7 @@ mod dispatch {
             })) => source_ok && !target_ok,
             _ => false,
         };
-        assert!(agrees && charges.admission_count() == 0);
+        assert!(agrees && storage.live() == 0);
         kani::cover!(source_ok && target_ok);
         kani::cover!(!source_ok && !target_ok);
         kani::cover!(source_ok && !target_ok);

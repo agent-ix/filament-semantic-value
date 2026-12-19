@@ -27,9 +27,8 @@ use alloc::collections::BTreeMap;
 use alloc::{string::String, vec::Vec};
 use core::cell::RefCell;
 use core::fmt;
-use core::hash::{Hash, Hasher};
 
-use filament_exact::{NodeKey, PathSegment};
+use filament_exact::{NodeKey, NodeKeyView, NodePathIter, PathSegmentView};
 use ix_trace_rs::implements;
 
 /// The node table of one formatting call, or the marker that keys are written
@@ -195,9 +194,36 @@ impl fmt::Debug for NodeKeyDebug<'_> {
             let at = self.1.table.borrow_mut().intern(self.0);
             at.fmt(f)
         } else {
-            self.0.fmt(f)
+            write_full(f, self.0)
         }
     }
+}
+
+/// Write `key` and every node nested in it in full, with an explicit work list
+/// so depth does not grow the call stack.
+fn write_full(f: &mut fmt::Formatter<'_>, key: &NodeKey) -> fmt::Result {
+    let open = |f: &mut fmt::Formatter<'_>, view: NodeKeyView<'_>| {
+        write!(f, "NodeKey({}:[", view.package())
+    };
+    let mut stack = alloc::vec![(key.view().ordinal(), key.view().path())];
+    open(f, key.view())?;
+    while let Some((ordinal, path)) = stack.last_mut() {
+        match path.next() {
+            Some(PathSegmentView::Text(text)) => write!(f, "{text:?},")?,
+            Some(PathSegmentView::Node(child)) => {
+                open(f, child)?;
+                stack.push((child.ordinal(), child.path()));
+            }
+            None => {
+                write!(f, "]:{ordinal})")?;
+                stack.pop();
+                if !stack.is_empty() {
+                    f.write_str(",")?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A map keyed by node identities whose values are [`DebugWith`]: each key is
@@ -306,7 +332,7 @@ where
 }
 
 /// The position of one node in a [`NodeTable`], written `#n`.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub struct NodeRef(usize);
 
 impl fmt::Debug for NodeRef {
@@ -315,42 +341,47 @@ impl fmt::Debug for NodeRef {
     }
 }
 
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum Segment {
     Text(String),
     Node(NodeRef),
+}
+
+/// One node's own package, direct segments and ordinal; nested nodes are
+/// named by position.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct Row {
+    package: String,
+    segments: Vec<Segment>,
+    ordinal: u64,
+}
+
+/// A node being read: its view, the segments still to visit and those read.
+struct Frame<'a> {
+    package: &'a str,
+    ordinal: u64,
+    rest: NodePathIter<'a>,
+    segments: Vec<Segment>,
+}
+
+impl<'a> Frame<'a> {
+    fn new(view: NodeKeyView<'a>) -> Self {
+        Self {
+            package: view.package(),
+            ordinal: view.ordinal(),
+            rest: view.path(),
+            segments: Vec::new(),
+        }
+    }
 }
 
 /// Every distinct node reachable from the keys interned into it, with its
 /// direct segments.
 #[derive(Default)]
 pub struct NodeTable {
-    nodes: Vec<NodeKey>,
-    segments: Vec<Vec<Segment>>,
-    /// Node positions by the key's structural hash; a bucket holds the
-    /// positions whose keys share that hash.
-    by_hash: BTreeMap<u64, Vec<usize>>,
-}
-
-/// Reads the `u64` a [`NodeKey`] hashes to.
-struct PassThrough(u64);
-
-impl Hasher for PassThrough {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = (self.0 << 8) | u64::from(*byte);
-        }
-    }
-}
-
-/// The cached hash used to order debug rows before structural collision fallback.
-pub fn structural_hash(key: &NodeKey) -> u64 {
-    let mut hasher = PassThrough(0);
-    key.hash(&mut hasher);
-    hasher.finish()
+    rows: Vec<Row>,
+    /// Node positions by the node's own package, segments and ordinal.
+    by_row: BTreeMap<Row, usize>,
 }
 
 impl NodeTable {
@@ -364,35 +395,42 @@ impl NodeTable {
     /// the call stack.
     #[implements("FR-140-AC-4", "FR-140-AC-6")]
     pub fn intern(&mut self, key: &NodeKey) -> NodeRef {
-        let mut pending = Vec::new();
-        let root = self.position(key, &mut pending);
-        while let Some(at) = pending.pop() {
-            let node = self.nodes[at].clone();
-            let mut direct = Vec::new();
-            for segment in node.path() {
-                direct.push(match segment {
-                    PathSegment::Text(text) => Segment::Text(text),
-                    PathSegment::Node(child) => {
-                        Segment::Node(NodeRef(self.position(&child, &mut pending)))
+        let mut stack = alloc::vec![Frame::new(key.view())];
+        loop {
+            let Some(frame) = stack.last_mut() else {
+                unreachable!("the root frame is popped last");
+            };
+            match frame.rest.next() {
+                Some(PathSegmentView::Text(text)) => {
+                    frame.segments.push(Segment::Text(text.into()))
+                }
+                Some(PathSegmentView::Node(child)) => stack.push(Frame::new(child)),
+                None => {
+                    let Some(done) = stack.pop() else {
+                        unreachable!("a frame was just read");
+                    };
+                    let at = self.position(Row {
+                        package: done.package.into(),
+                        segments: done.segments,
+                        ordinal: done.ordinal,
+                    });
+                    match stack.last_mut() {
+                        Some(parent) => parent.segments.push(Segment::Node(NodeRef(at))),
+                        None => return NodeRef(at),
                     }
-                });
+                }
             }
-            self.segments[at] = direct;
         }
-        NodeRef(root)
     }
 
     #[implements("FR-140-AC-5")]
-    fn position(&mut self, key: &NodeKey, pending: &mut Vec<usize>) -> usize {
-        let bucket = self.by_hash.entry(structural_hash(key)).or_default();
-        if let Some(at) = bucket.iter().copied().find(|at| self.nodes[*at] == *key) {
-            return at;
+    fn position(&mut self, row: Row) -> usize {
+        if let Some(at) = self.by_row.get(&row) {
+            return *at;
         }
-        let at = self.nodes.len();
-        bucket.push(at);
-        self.nodes.push(key.clone());
-        self.segments.push(Vec::new());
-        pending.push(at);
+        let at = self.rows.len();
+        self.by_row.insert(row.clone(), at);
+        self.rows.push(row);
         at
     }
 
@@ -408,25 +446,23 @@ struct Nodes<'a>(&'a NodeTable);
 impl fmt::Debug for Nodes<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut map = f.debug_map();
-        for (at, node) in self.0.nodes.iter().enumerate() {
-            map.entry(&NodeRef(at), &Row(node, &self.0.segments[at]));
+        for (at, row) in self.0.rows.iter().enumerate() {
+            map.entry(&NodeRef(at), row);
         }
         map.finish()
     }
 }
 
-struct Row<'a>(&'a NodeKey, &'a [Segment]);
-
-impl fmt::Debug for Row<'_> {
+impl fmt::Debug for Row {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:[", self.0.package())?;
-        for segment in self.1 {
+        write!(f, "{}:[", self.package)?;
+        for segment in &self.segments {
             match segment {
                 Segment::Text(text) => write!(f, "{text:?},")?,
                 Segment::Node(node) => write!(f, "{node:?},")?,
             }
         }
-        write!(f, "]:{}", self.0.ordinal())
+        write!(f, "]:{}", self.ordinal)
     }
 }
 
@@ -486,30 +522,6 @@ mod tests {
         node_parts("pkg", text, ordinal)
     }
 
-    /// A hash bucket only narrows candidates; distinct complete identities
-    /// remain distinct even when both candidates occupy the same bucket.
-    #[trace("TC-933", "FR-140-AC-5")]
-    #[test]
-    fn a_hash_collision_keeps_distinct_nodes_and_all_their_segments() {
-        let first = key("first", 7);
-        let second = key("second", 9);
-        let mut table = NodeTable::new();
-        let first_ref = table.intern(&first);
-        table
-            .by_hash
-            .entry(structural_hash(&second))
-            .or_default()
-            .push(first_ref.0);
-        let second_ref = table.intern(&second);
-        assert_ne!(first_ref.0, second_ref.0);
-        assert_eq!(table.intern(&first).0, first_ref.0);
-        assert_eq!(table.intern(&second).0, second_ref.0);
-        assert_eq!(
-            format!("{:?}", table.nodes()),
-            "{#0: pkg:[\"first\",]:7, #1: pkg:[\"second\",]:9}"
-        );
-    }
-
     struct Keys(NodeKey, NodeKey);
 
     impl DebugWith for Keys {
@@ -562,7 +574,10 @@ mod tests {
             }
         }
         let text = format!("{:?}", Root(Unthreaded(key("k", 1))));
-        assert!(text.contains("NodeKey(pkg:[\"k\",]:1)"), "{text}");
+        assert!(
+            text.contains("NodeKey { ordinal: 1, direct_segments: 1 }"),
+            "{text}"
+        );
         assert!(!text.contains("#0"), "{text}");
     }
 
@@ -619,6 +634,29 @@ mod tests {
         assert!(large < middle * 5 / 2, "{middle} -> {large}");
     }
 
+    /// Distinct keys that share a package and path keep distinct positions, and
+    /// interning either again returns its first position.
+    #[trace("TC-933", "FR-140-AC-5")]
+    #[test]
+    fn distinct_keys_keep_distinct_positions_and_a_repeat_returns_the_first() {
+        let (first, second, other_package) =
+            (key("k", 1), key("k", 2), node_parts("other", "k", 1));
+        let mut table = NodeTable::new();
+        let positions = [
+            table.intern(&first),
+            table.intern(&second),
+            table.intern(&other_package),
+        ];
+        assert_ne!(positions[0], positions[1]);
+        assert_ne!(positions[0], positions[2]);
+        assert_ne!(positions[1], positions[2]);
+        assert_eq!(table.intern(&second), positions[1]);
+        assert_eq!(table.intern(&first), positions[0]);
+        let text = format!("{:?}", table.nodes());
+        assert!(text.contains("pkg:[\"k\",]:1") && text.contains("pkg:[\"k\",]:2"));
+        assert!(text.contains("other:[\"k\",]:1"));
+    }
+
     #[trace("TC-933", "FR-140-AC-6")]
     #[test]
     fn a_deep_key_interns_on_a_small_stack_one_entry_per_node() {
@@ -628,7 +666,7 @@ mod tests {
                 let keys = chain(10_000);
                 let mut table = NodeTable::new();
                 table.intern(keys.last().unwrap());
-                assert_eq!(table.nodes.len(), 10_001);
+                assert_eq!(table.rows.len(), 10_001);
             })
             .expect("the thread starts")
             .join()
@@ -725,9 +763,25 @@ mod tests {
                 self.0.fmt_with(f, &self.1)
             }
         }
-        let occurrence = OccurrenceKey::declaration(key("k", 1));
-        let plain = format!("{occurrence:?}");
+        let (bounds, storage) = (
+            filament_exact::Bounds::new(
+                filament_exact::ValueLimits {
+                    integer_bits: 1024,
+                    decimal_digits: 1024,
+                    scale_expansion: 1024,
+                    text_input_bytes: 1024,
+                    text_scalars: 1024,
+                    normalized_scalars: 1024,
+                    unit_edges: 1024,
+                    value_occurrences: 1024,
+                },
+                filament_exact::Cancel::new(),
+            ),
+            filament_exact::StorageBudget::new(filament_exact::StorageClass::Workspace, 1 << 20),
+        );
+        let occurrence = OccurrenceKey::declaration(key("k", 1), &bounds, &storage).unwrap();
         let origin = format!("{:?}", occurrence.origin());
+        let plain = format!("OccurrenceKey {{ node: NodeKey(pkg:[\"k\",]:1), origin: {origin} }}");
         assert_eq!(
             format!("{:?}", Under(occurrence.clone(), DebugTable::shared())),
             format!("OccurrenceKey {{ node: #0, origin: {origin} }}")

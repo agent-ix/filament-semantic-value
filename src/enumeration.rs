@@ -7,9 +7,9 @@
 //! stale-key refusal) stays with the caller.
 
 use crate::declaration::OrderedIndex;
-use crate::native_funding::{permitting, FundingFailure, NativeFunding};
+use crate::scratch::Scratch;
 use alloc::collections::BTreeSet;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use triomphe::Arc;
@@ -17,20 +17,29 @@ use triomphe::Arc;
 use ix_trace_rs::implements;
 
 use crate::semantic_node::{InvalidSemanticGraph, SemanticGraphCause};
-use crate::stop::outcome_from_stop;
 use filament_exact::{
-    is_identifier, Charge, ChargePoint, ComparisonOperator, IllTyped, IllTypedCause, LimitKind,
-    Meter, NodeKey, Outcome, VariantId,
+    is_identifier, Bounds, ComparisonOperator, IllTyped, IllTypedCause, NodeKey, Outcome, Stop,
+    StorageBudget, VariantId,
 };
 
 /// Whether `members` is a schema member list: nonempty, distinct
 /// identifiers. The one statement of the rule, shared by
 /// [`EnumDeclaration::new`] and a caller's preimage readers.
-pub fn is_member_list(members: &[String]) -> bool {
+pub fn is_member_list(
+    members: &[String],
+    bounds: &Bounds,
+    storage: &StorageBudget,
+) -> Result<bool, Stop> {
     let distinct: BTreeSet<_> = members.iter().collect();
-    !members.is_empty()
-        && distinct.len() == members.len()
-        && members.iter().all(|case| is_identifier(case))
+    if members.is_empty() || distinct.len() != members.len() {
+        return Ok(false);
+    }
+    for case in members {
+        if !is_identifier(case, bounds, storage)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// An admitted enum declaration node: its key, its ordering and its member
@@ -48,39 +57,36 @@ pub struct EnumDeclaration {
 impl PartialEq for EnumDeclaration {
     #[implements("FR-137-AC-6")]
     fn eq(&self, other: &Self) -> bool {
-        permitting(|funding| self.same_with_funding(other, funding))
+        self.key == other.key
+            && self.ordered == other.ordered
+            && (Arc::ptr_eq(&self.members, &other.members) || self.members == other.members)
     }
 }
 impl Eq for EnumDeclaration {}
 
 impl EnumDeclaration {
     #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub(crate) fn same_with_funding<E>(
-        &self,
-        other: &Self,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<bool, FundingFailure<E>> {
-        if !funding.compare(&self.key, &other.key)?.is_eq() {
+    pub(crate) fn same(&self, other: &Self, scratch: &Scratch<'_>) -> Result<bool, Stop> {
+        if !scratch.compare(&self.key, &other.key)?.is_eq() {
             return Ok(false);
         }
-        funding.work(1)?;
         if self.ordered != other.ordered {
             return Ok(false);
         }
-        same_member_lists(&self.members, &other.members, funding)
+        same_member_lists(&self.members, &other.members, scratch)
     }
 
     #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn from_admitted_with_funding<E>(
+    pub(crate) fn admitted(
         key: NodeKey,
         ordered: bool,
         members: Vec<String>,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
+        scratch: &Scratch<'_>,
+    ) -> Result<Self, Stop> {
         Ok(Self {
             key,
             ordered,
-            members: funding.shared(members)?,
+            members: scratch.shared(members)?,
         })
     }
 
@@ -97,13 +103,15 @@ impl EnumDeclaration {
         key: NodeKey,
         ordered: bool,
         members: Vec<String>,
-    ) -> Result<Self, InvalidSemanticGraph> {
-        if !is_member_list(&members) {
-            return Err(InvalidSemanticGraph {
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Result<Self, InvalidSemanticGraph>, Stop> {
+        if !is_member_list(&members, bounds, storage)? {
+            return Ok(Err(InvalidSemanticGraph {
                 cause: SemanticGraphCause::NonCanonicalPreimage,
-            });
+            }));
         }
-        Self::sorted_if_unordered(key, ordered, members)
+        Ok(Self::sorted_if_unordered(key, ordered, members))
     }
 
     /// The declaration node `key` of a model-owned variant type (QSpec
@@ -144,7 +152,7 @@ impl EnumDeclaration {
         Ok(Self {
             key,
             ordered,
-            members: permitting(|funding| funding.shared(members)),
+            members: Arc::new(members),
         })
     }
 
@@ -175,22 +183,20 @@ impl EnumDeclaration {
     /// `filament.enum-member-node/v1` key for `case`, and nothing here checks
     /// it against the case (this crate mints and verifies no key). A wrong key gives
     /// a value whose `=` (member keys) and ordering (positions) disagree.
-    pub fn member(&self, case: &str, member: NodeKey) -> Result<EnumValue, InvalidSemanticGraph> {
-        let position = self
-            .members
-            .iter()
-            .position(|declared| declared == case)
-            .ok_or(InvalidSemanticGraph {
+    pub fn member(
+        &self,
+        case: &str,
+        member: NodeKey,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Result<EnumValue, InvalidSemanticGraph>, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        let Some(position) = self.members.iter().position(|declared| declared == case) else {
+            return Ok(Err(InvalidSemanticGraph {
                 cause: SemanticGraphCause::UndeclaredCase,
-            })?;
-        Ok(EnumValue {
-            declaration: self.key.clone(),
-            member,
-            ordered: self.ordered,
-            members: self.members.clone(),
-            position,
-            case: case.into(),
-        })
+            }));
+        };
+        EnumValue::admitted(self, member, position, scratch.text(case)?, &scratch).map(Ok)
     }
 }
 
@@ -198,6 +204,7 @@ impl EnumDeclaration {
 /// complete member list, plus the selected member identity and position.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumValue {
+    variant: VariantId,
     declaration: NodeKey,
     member: NodeKey,
     ordered: bool,
@@ -208,23 +215,43 @@ pub struct EnumValue {
 
 impl EnumValue {
     #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn from_admitted_with_funding<E>(
+    pub(crate) fn admitted(
         declaration: &EnumDeclaration,
         member: NodeKey,
         position: usize,
         case: String,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
-        let declaration_key = funding.node(&declaration.key)?;
-        funding.work(1)?;
+        scratch: &Scratch<'_>,
+    ) -> Result<Self, Stop> {
+        let declaration_key = scratch.node(&declaration.key)?;
         let members = Arc::clone(&declaration.members);
+        let variant = VariantId::construct(
+            declaration_key.clone(),
+            scratch.text(&case)?,
+            scratch.bounds(),
+            scratch.storage(),
+        )?;
         Ok(Self {
+            variant,
             declaration: declaration_key,
             member,
             ordered: declaration.ordered,
             members,
             position,
             case,
+        })
+    }
+
+    /// A copy whose every owned part is reserved from the scratch.
+    #[implements("FR-137-AC-4")]
+    pub(crate) fn copy(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        Ok(Self {
+            variant: scratch.variant(&self.variant)?,
+            declaration: scratch.node(&self.declaration)?,
+            member: scratch.node(&self.member)?,
+            ordered: self.ordered,
+            members: Arc::clone(&self.members),
+            position: self.position,
+            case: scratch.text(&self.case)?,
         })
     }
 
@@ -300,8 +327,7 @@ impl EnumValue {
     /// exact case name, with no digest or fresh node identity computation.
     /// The caller checks that the member node belongs to that declaration.
     pub fn variant(&self) -> VariantId {
-        VariantId::new(self.declaration.clone(), self.case.to_string())
-            .expect("admitted enumeration cases are nonempty")
+        self.variant.clone()
     }
 }
 
@@ -325,7 +351,7 @@ pub struct EnumMemberIndex(Arc<OrderedIndex<VariantId, EnumValue>>);
 impl Default for EnumMemberIndex {
     #[implements("FR-136-AC-1", "FR-136-AC-5", "FR-137-AC-6")]
     fn default() -> Self {
-        permitting(Self::empty_with_funding)
+        Self(Arc::new(OrderedIndex::default()))
     }
 }
 
@@ -341,45 +367,30 @@ impl fmt::Debug for EnumMemberIndex {
 
 impl EnumMemberIndex {
     #[implements("FR-136-AC-1", "FR-137-AC-3", "FR-137-AC-5")]
-    pub(crate) fn empty_with_funding<E>(
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Self, FundingFailure<E>> {
-        funding.shared(OrderedIndex::default()).map(Self)
+    pub(crate) fn empty(scratch: &Scratch<'_>) -> Result<Self, Stop> {
+        scratch.shared(OrderedIndex::default()).map(Self)
     }
 
-    #[implements("FR-136-AC-5", "FR-137-AC-5")]
-    pub(crate) fn record_with_funding<E>(
-        &mut self,
-        variant: VariantId,
-        member: EnumValue,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<(), FundingFailure<E>> {
-        self.record_with_storage(variant, member, funding, &mut |left, right| {
-            funding.compare(left, right)
-        })
-    }
-
-    /// Borrow the actual member after the original caller admits the native
-    /// index lookup and identity comparisons; no VariantId is copied.
+    /// Borrow the actual member under the caller's bounds; no VariantId is copied.
     /// # Errors
-    /// Returns the original caller or native storage failure.
+    /// Returns the kernel stop of a cancelled operation.
     #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub fn resolve_with_funding<E>(
+    pub fn resolve(
         &self,
         variant: &VariantId,
-        before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<Option<&EnumValue>, filament_exact::ValueFundingError<E>> {
-        self.resolve_native(variant, &NativeFunding::new(before))
-            .map_err(FundingFailure::into_value)
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Option<&EnumValue>, Stop> {
+        self.resolve_in(variant, &Scratch::new(bounds, storage))
     }
 
     #[implements("FR-137-AC-1", "FR-137-AC-5")]
-    pub(crate) fn resolve_native<E>(
+    pub(crate) fn resolve_in(
         &self,
         variant: &VariantId,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Option<&EnumValue>, FundingFailure<E>> {
-        funding.get(&self.0, variant)
+        scratch: &Scratch<'_>,
+    ) -> Result<Option<&EnumValue>, Stop> {
+        scratch.get(&self.0, variant)
     }
 
     /// Whether both indexes retain the same actual native map owner.
@@ -459,104 +470,58 @@ impl EnumMemberIndex {
         .fuse())
     }
 
-    #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
-    pub(crate) fn record_admitted(&mut self, variant: VariantId, member: EnumValue) {
-        permitting(|funding| self.record_with_funding(variant, member, funding))
-    }
-
-    #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
-    fn record_with_storage<E>(
-        &mut self,
-        variant: VariantId,
-        member: EnumValue,
-        funding: &NativeFunding<'_, E>,
-        compare: &mut impl FnMut(
-            &VariantId,
-            &VariantId,
-        ) -> Result<core::cmp::Ordering, FundingFailure<E>>,
-    ) -> Result<(), FundingFailure<E>> {
-        self.record_candidate(
-            (variant, member),
-            funding,
-            &mut |left, pair| compare(left, &pair.0),
-            Ok,
-        )
-    }
-
     #[implements("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
-    pub(crate) fn record_materialized<E>(
+    pub(crate) fn record_materialized(
         &mut self,
         variant: &VariantId,
-        funding: &NativeFunding<'_, E>,
-        build: impl FnOnce() -> Result<EnumValue, FundingFailure<E>>,
-    ) -> Result<(), FundingFailure<E>> {
+        scratch: &Scratch<'_>,
+        build: impl FnOnce() -> Result<EnumValue, Stop>,
+    ) -> Result<(), Stop> {
         self.record_candidate(
             variant,
-            funding,
-            &mut |left, right| funding.compare(left, *right),
-            |variant| Ok((funding.variant(variant)?, build()?)),
+            scratch,
+            &mut |left, right| scratch.compare(left, *right),
+            |variant| Ok((scratch.variant(variant)?, build()?)),
         )
     }
 
     #[implements("FR-136-AC-5", "FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
-    fn record_candidate<C, E>(
+    fn record_candidate<C>(
         &mut self,
         candidate: C,
-        funding: &NativeFunding<'_, E>,
-        compare: &mut impl FnMut(&VariantId, &C) -> Result<core::cmp::Ordering, FundingFailure<E>>,
-        build: impl FnOnce(C) -> Result<(VariantId, EnumValue), FundingFailure<E>>,
-    ) -> Result<(), FundingFailure<E>> {
-        funding.work(1)?;
+        scratch: &Scratch<'_>,
+        compare: &mut impl FnMut(&VariantId, &C) -> Result<core::cmp::Ordering, Stop>,
+        build: impl FnOnce(C) -> Result<(VariantId, EnumValue), Stop>,
+    ) -> Result<(), Stop> {
+        scratch.poll()?;
         if let Some(index) = Arc::get_mut(&mut self.0) {
             index.insert_candidate(
                 candidate,
-                &mut |amount| funding.work(amount),
+                &mut |_| scratch.poll(),
                 compare,
-                (|entries| funding.reserve(entries, 1), &mut |bytes| {
-                    funding.initialize(filament_exact::ValueRetention::Kept, bytes)
-                }),
+                |entries| scratch.reserve(entries, 1),
                 build,
                 crate::declaration::ExistingEntry::Replace,
             )?;
             return Ok(());
         }
         let mut detached = self.0.try_copy_with(
-            &mut || funding.work(1),
+            &mut || scratch.poll(),
             &mut |key, value| {
-                let key = funding.variant(key)?;
-                let declaration = funding.node(&value.declaration)?;
-                let member = funding.node(&value.member)?;
-                funding.work(1)?;
-                let members = Arc::clone(&value.members);
-                let case = funding.text(&value.case)?;
-                Ok((
-                    key,
-                    EnumValue {
-                        declaration,
-                        member,
-                        ordered: value.ordered,
-                        members,
-                        position: value.position,
-                        case,
-                    },
-                ))
+                let key = scratch.variant(key)?;
+                Ok((key, value.copy(scratch)?))
             },
-            (
-                |entries, additional| funding.reserve(entries, additional),
-                &mut |bytes| funding.initialize(filament_exact::ValueRetention::Kept, bytes),
-            ),
+            |entries, additional| scratch.reserve(entries, additional),
         )?;
         detached.insert_candidate(
             candidate,
-            &mut |amount| funding.work(amount),
+            &mut |_| scratch.poll(),
             compare,
-            (|entries| funding.reserve(entries, 1), &mut |bytes| {
-                funding.initialize(filament_exact::ValueRetention::Kept, bytes)
-            }),
+            |entries| scratch.reserve(entries, 1),
             build,
             crate::declaration::ExistingEntry::Replace,
         )?;
-        let root = funding.shared(detached)?;
+        let root = scratch.shared(detached)?;
         self.0 = root;
         Ok(())
     }
@@ -568,15 +533,30 @@ impl EnumMemberIndex {
     /// identical members (same declaration, same case) share one
     /// `VariantId`, so recording either is equivalent; with keys taken as
     /// given, the index is keyed by whatever key the caller admitted.
+    /// # Errors
+    /// The kernel stop of a cancelled operation or a denied growth; the index is unchanged.
     #[implements("FR-136-AC-2", "FR-136-AC-5", "FR-137-AC-6")]
-    pub fn record(&mut self, member: EnumValue) {
-        self.record_admitted(member.variant(), member);
+    pub fn record(
+        &mut self,
+        member: EnumValue,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<(), Stop> {
+        self.record_in(member, &Scratch::new(bounds, storage))
     }
 
-    /// The full checked member `variant` names, or `None` when it was never
-    /// recorded -- never re-derived by any other means (R-05).
-    pub fn resolve(&self, variant: VariantId) -> Option<&EnumValue> {
-        self.0.get(&variant)
+    #[implements("FR-136-AC-2", "FR-137-AC-4", "FR-137-AC-6")]
+    pub(crate) fn record_in(
+        &mut self,
+        member: EnumValue,
+        scratch: &Scratch<'_>,
+    ) -> Result<(), Stop> {
+        self.record_candidate(
+            (member.variant.clone(), member),
+            scratch,
+            &mut |left, right| scratch.compare(left, &right.0),
+            Ok,
+        )
     }
 
     /// The sub-index holding only the entries named by `variants`, silently
@@ -585,54 +565,56 @@ impl EnumMemberIndex {
     /// `Enum`-scheduled equality node, only the compared operands' own enum
     /// declaration -- an `EnumShape::variants()` iterator -- rather than a
     /// clone of the whole package's enum-member index.
-    pub fn filtered(&self, variants: impl IntoIterator<Item = VariantId>) -> Self {
-        let mut filtered = Self::default();
+    /// # Errors
+    /// The kernel stop of a cancelled operation or a denied growth.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn filtered(
+        &self,
+        variants: impl IntoIterator<Item = VariantId>,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Self, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        let mut filtered = Self::empty(&scratch)?;
         for variant in variants {
-            if let Some(member) = self.resolve(variant) {
-                filtered.record(member.clone());
+            scratch.poll()?;
+            if let Some(member) = self.resolve_in(&variant, &scratch)? {
+                filtered.record_in(member.copy(&scratch)?, &scratch)?;
             }
         }
-        filtered
+        Ok(filtered)
     }
 }
 
 /// Compare two enum values. Differing admitted declaration keys, ordered flags
 /// or complete member lists, and ordering over an unordered declaration, are
-/// ill-typed and consume nothing.
+/// ill-typed.
+///
+/// # Errors
+/// A cancelled or bounded operation is the `Stopped` outcome with the kernel
+/// stop unchanged; ordinary eligibility is the error.
 #[implements("FR-137-AC-1", "FR-137-AC-6")]
 pub fn compare_enum(
     operator: ComparisonOperator,
     left: &EnumValue,
     right: &EnumValue,
-    meter: &mut Meter,
+    bounds: &Bounds,
+    storage: &StorageBudget,
 ) -> Result<Outcome<bool>, IllTyped> {
-    permitting(|funding| compare_enum_native(operator, left, right, meter, funding))
-}
-
-/// Compare through the original enum schedule and native borrowed identity,
-/// list and result owners. Native control does not change semantic charges.
-/// # Errors
-/// The outer error preserves the first caller or native storage failure;
-/// the inner result preserves ordinary eligibility and semantic outcomes.
-#[implements("FR-137-AC-1", "FR-137-AC-5")]
-pub fn compare_enum_with_funding<E>(
-    operator: ComparisonOperator,
-    left: &EnumValue,
-    right: &EnumValue,
-    meter: &mut Meter,
-    before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-) -> Result<Result<Outcome<bool>, IllTyped>, filament_exact::ValueFundingError<E>> {
-    compare_enum_native(operator, left, right, meter, &NativeFunding::new(before))
-        .map_err(FundingFailure::into_value)
+    match compare_enum_in(operator, left, right, &Scratch::new(bounds, storage)) {
+        Ok(Ok(holds)) => Ok(Outcome::Completed(holds)),
+        Ok(Err(ill_typed)) => Err(ill_typed),
+        Err(stop) => Ok(Outcome::Stopped(stop)),
+    }
 }
 
 #[implements("FR-137-AC-1", "FR-137-AC-5")]
-fn same_member_lists<E>(
+fn same_member_lists(
     left: &Arc<Vec<String>>,
     right: &Arc<Vec<String>>,
-    funding: &NativeFunding<'_, E>,
-) -> Result<bool, FundingFailure<E>> {
-    funding.work(1)?;
+    scratch: &Scratch<'_>,
+) -> Result<bool, Stop> {
+    scratch.poll()?;
     if left.len() != right.len() {
         return Ok(false);
     }
@@ -640,8 +622,7 @@ fn same_member_lists<E>(
         return Ok(true);
     }
     for position in 0..left.len() {
-        funding.work(1)?;
-        if !funding
+        if !scratch
             .compare(left[position].as_str(), right[position].as_str())?
             .is_eq()
         {
@@ -652,14 +633,13 @@ fn same_member_lists<E>(
 }
 
 #[implements("FR-137-AC-1", "FR-137-AC-5")]
-pub(crate) fn compare_enum_native<E>(
+pub(crate) fn compare_enum_in(
     operator: ComparisonOperator,
     left: &EnumValue,
     right: &EnumValue,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Result<Outcome<bool>, IllTyped>, FundingFailure<E>> {
-    if !funding
+    scratch: &Scratch<'_>,
+) -> Result<Result<bool, IllTyped>, Stop> {
+    if !scratch
         .compare(&left.declaration, &right.declaration)?
         .is_eq()
     {
@@ -667,52 +647,31 @@ pub(crate) fn compare_enum_native<E>(
             cause: IllTypedCause::DistinctEnumDeclarations,
         }));
     }
-    funding.work(1)?;
-    if left.ordered != right.ordered || !same_member_lists(&left.members, &right.members, funding)?
+    if left.ordered != right.ordered || !same_member_lists(&left.members, &right.members, scratch)?
     {
         return Ok(Err(IllTyped {
             cause: IllTypedCause::DistinctEnumDeclarations,
         }));
     }
-    funding.work(1)?;
     if operator.is_ordering() && !left.ordered {
         return Ok(Err(IllTyped {
             cause: IllTypedCause::UnorderedEnumOrdering,
         }));
     }
-    crate::native_funding::FundedStop::split(compare(operator, left, right, meter, funding))
-        .map(|result| Ok(outcome_from_stop(result)))
-}
-
-#[implements("FR-137-AC-1", "FR-137-AC-5")]
-fn compare<E>(
-    operator: ComparisonOperator,
-    left: &EnumValue,
-    right: &EnumValue,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<bool, crate::native_funding::FundedStop<E>> {
-    for read in 1..=2 {
-        funding.charge(
-            meter,
-            Charge::new(ChargePoint::EnumIdentityRead).size(LimitKind::ValueOccurrences, read),
-        )?;
-    }
     let ordering = if operator.is_ordering() {
-        funding.work(1)?;
+        scratch.poll()?;
         left.position.cmp(&right.position)
     } else {
-        funding.compare(&left.member, &right.member)?
+        scratch.compare(&left.member, &right.member)?
     };
-    funding.charge(meter, Charge::new(ChargePoint::EnumResultRetain).results(1))?;
-    Ok(operator.holds(ordering))
+    Ok(Ok(operator.holds(ordering)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
-    use filament_exact::ScalarLimits;
+    use filament_exact::{Cancel, CancelCause, PhysicalStop, StorageClass, ValueLimits};
     use ix_trace_rs::trace;
 
     #[allow(
@@ -732,7 +691,7 @@ mod tests {
     }
 
     fn indexed_cases() -> EnumMemberIndex {
-        let ordered = EnumDeclaration::new(key(1), true, cases(&["Z", "A"])).unwrap();
+        let ordered = declare(key(1), true, cases(&["Z", "A"])).unwrap();
         let model = EnumDeclaration::model_owned(key(2), cases(&["Gold Plus", "é"])).unwrap();
         let mut index = EnumMemberIndex::default();
         for (declaration, case, member) in [
@@ -741,7 +700,10 @@ mod tests {
             (&model, "Gold Plus", 5),
             (&ordered, "A", 4),
         ] {
-            index.record(declaration.member(case, key(member)).unwrap());
+            record(
+                &mut index,
+                declaration.test_member(case, key(member)).unwrap(),
+            );
         }
         index
     }
@@ -810,24 +772,26 @@ mod tests {
             .pin_with_admission(&mut || Ok::<_, ()>(()))
             .unwrap();
         let mut modified = original.clone();
-        let variant = VariantId::new(key(1), "A").unwrap();
-        let old = pin.resolve(variant.clone()).unwrap();
+        let variant = variant_of(key(1), "A").unwrap();
+        let old = member_of(&pin, &variant).unwrap();
         let members = old
             .pin_declaration_members_with_admission(&mut || Ok::<_, ()>(()))
             .unwrap();
-        let replacement = EnumDeclaration::new(key(1), true, cases(&["Z", "A"]))
+        let replacement = declare(key(1), true, cases(&["Z", "A"]))
             .unwrap()
-            .member("A", key(9))
+            .test_member("A", key(9))
             .unwrap();
-        modified.record(replacement);
+        record(&mut modified, replacement);
         assert!(!modified.shares_storage_with(&pin));
         assert!(original.shares_storage_with(&pin));
-        assert_eq!(pin.resolve(variant.clone()).unwrap().member_ref(), &key(4));
-        assert_eq!(modified.resolve(variant).unwrap().member_ref(), &key(9));
-        let unchanged = VariantId::new(key(1), "Z").unwrap();
+        assert_eq!(member_of(&pin, &variant).unwrap().member_ref(), &key(4));
+        assert_eq!(
+            member_of(&modified, &variant).unwrap().member_ref(),
+            &key(9)
+        );
+        let unchanged = variant_of(key(1), "Z").unwrap();
         assert!(Arc::ptr_eq(
-            modified
-                .resolve(unchanged)
+            member_of(&modified, &unchanged)
                 .unwrap()
                 .declaration_members_owner(),
             &members
@@ -847,101 +811,143 @@ mod tests {
         drop(original);
         drop(pin);
         assert_eq!(&*members, cases(&["Z", "A"]).as_slice());
-        let filtered = modified.filtered([VariantId::new(key(1), "A").unwrap()]);
+        let filtered = modified
+            .filtered(
+                [variant_of(key(1), "A").unwrap()],
+                &bounds(),
+                &storage(1 << 20),
+            )
+            .unwrap();
         assert_eq!(filtered.entries().count(), 1);
         assert_eq!(filtered.entries().next().unwrap().1.member_ref(), &key(9));
     }
 
+    fn declare(
+        key: NodeKey,
+        ordered: bool,
+        members: Vec<String>,
+    ) -> Result<EnumDeclaration, InvalidSemanticGraph> {
+        EnumDeclaration::new(key, ordered, members, &bounds(), &storage(1 << 20))
+            .expect("generous bounds")
+    }
+
+    trait TestMember {
+        fn test_member(
+            &self,
+            case: &str,
+            member: NodeKey,
+        ) -> Result<EnumValue, InvalidSemanticGraph>;
+    }
+
+    impl TestMember for EnumDeclaration {
+        fn test_member(
+            &self,
+            case: &str,
+            member: NodeKey,
+        ) -> Result<EnumValue, InvalidSemanticGraph> {
+            self.member(case, member, &bounds(), &storage(1 << 20))
+                .expect("generous bounds")
+        }
+    }
+
+    fn bounds() -> Bounds {
+        Bounds::new(
+            ValueLimits {
+                integer_bits: 1024,
+                decimal_digits: 1024,
+                scale_expansion: 1024,
+                text_input_bytes: 1024,
+                text_scalars: 1024,
+                normalized_scalars: 1024,
+                unit_edges: 1024,
+                value_occurrences: 1024,
+            },
+            Cancel::new(),
+        )
+    }
+
+    fn variant_of(owner: NodeKey, case: &str) -> Result<VariantId, Stop> {
+        VariantId::construct(owner, case.into(), &bounds(), &storage(1 << 20))
+    }
+
+    fn member_of<'i>(index: &'i EnumMemberIndex, variant: &VariantId) -> Option<&'i EnumValue> {
+        index
+            .resolve(variant, &bounds(), &storage(1 << 20))
+            .expect("generous bounds")
+    }
+
+    fn record(index: &mut EnumMemberIndex, member: EnumValue) {
+        index
+            .record(member, &bounds(), &storage(1 << 20))
+            .expect("generous bounds");
+    }
+
+    fn storage(bound: u64) -> StorageBudget {
+        StorageBudget::new(StorageClass::Workspace, bound)
+    }
+
     #[trace("FR-136-AC-2", "FR-136-AC-4", "FR-137-AC-6")]
     #[test]
-    fn controlled_native_detachment_is_transactional_at_every_work_and_block_request() {
-        use filament_exact::ValueFundingRequest;
+    fn detachment_is_transactional_at_every_storage_bound() {
         fn replacement() -> (VariantId, EnumValue) {
-            let value = EnumDeclaration::new(key(1), true, cases(&["Z", "A"]))
+            let value = declare(key(1), true, cases(&["Z", "A"]))
                 .unwrap()
-                .member("A", key(9))
+                .test_member("A", key(9))
                 .unwrap();
             (value.variant(), value)
         }
         let original = indexed_cases();
-        let mut trace = Vec::new();
-        let mut changed = original.clone();
-        let (variant, value) = replacement();
-        let mut before = |request| {
-            trace.push(request);
-            Ok::<_, CallerDenial>(())
-        };
-        let funding = NativeFunding::new(&mut before);
-        assert!(changed
-            .record_with_storage(variant, value, &funding, &mut |left, right| {
-                funding.work(1)?;
-                Ok(left.cmp(right))
-            })
-            .is_ok());
-        assert!(!changed.shares_storage_with(&original));
-        assert_eq!(
-            changed
-                .resolve(VariantId::new(key(1), "A").unwrap())
-                .unwrap()
-                .member_ref(),
-            &key(9)
-        );
-        drop(changed);
-        assert!(trace
-            .iter()
-            .any(|event| matches!(event, ValueFundingRequest::Reserve { .. })));
-        for stop in 0..trace.len() {
+        let bounds = bounds();
+        let mut passed_at = None;
+        for bytes in 0..4096_u64 {
+            let budget = storage(bytes);
             let mut changed = original.clone();
-            let (variant, value) = replacement();
-            let mut calls = 0;
-            let mut consumed = 17_u64;
-            let stop_prefix = 17 + u64::try_from(stop).unwrap();
-            let mut denied = false;
-            let expected_blocks = trace[..stop]
-                .iter()
-                .filter(|request| matches!(request, ValueFundingRequest::Reserve { .. }))
-                .count();
-            let measured = allocation_counter::measure(|| {
-                let mut before = |request| {
-                    assert!(!denied, "no request follows the original first refusal");
-                    assert_eq!(request, trace[calls]);
-                    calls += 1;
-                    if consumed == stop_prefix {
-                        denied = true;
-                        return Err(CallerDenial::Cancelled(consumed));
-                    }
-                    consumed += 1;
-                    Ok(())
-                };
-                let funding = NativeFunding::new(&mut before);
-                assert!(
-                    matches!(changed.record_with_storage(variant, value, &funding, &mut |left, right| {
-                    funding.work(1)?;
-                    Ok(left.cmp(right))
-                }), Err(FundingFailure::Caller(CallerDenial::Cancelled(prefix))) if prefix == stop_prefix)
+            let (_, value) = replacement();
+            let result = changed.record_in(value, &Scratch::new(&bounds, &budget));
+            assert_eq!(budget.live(), 0, "every lease is released");
+            if result.is_ok() {
+                passed_at = Some(bytes);
+                assert!(!changed.shares_storage_with(&original));
+                assert_eq!(
+                    member_of(&changed, &variant_of(key(1), "A").unwrap())
+                        .unwrap()
+                        .member_ref(),
+                    &key(9)
                 );
-            });
-            assert_eq!(calls, stop + 1);
-            assert_eq!(consumed, stop_prefix);
-            assert_eq!(measured.count_total, u64::try_from(expected_blocks).unwrap(),
-                "every native block matches a prior grant; no hidden copy, shrink or failure-cleanup allocation");
+                break;
+            }
+            assert!(matches!(
+                result,
+                Err(Stop::Physical(PhysicalStop::WorkspaceLimit { .. }))
+            ));
             assert!(
                 changed.shares_storage_with(&original),
                 "a denied detached root is never published"
             );
             assert_eq!(changed, original);
-            assert_eq!(
-                Arc::strong_count(
-                    original
-                        .entries()
-                        .next()
-                        .unwrap()
-                        .1
-                        .declaration_members_owner()
-                ),
-                2
-            );
         }
+        assert!(passed_at.is_some());
+    }
+
+    #[trace("FR-136-AC-4")]
+    #[test]
+    fn a_cancelled_record_leaves_the_index_unchanged() {
+        let original = indexed_cases();
+        let bounds = bounds();
+        bounds.cancel().cancel(CancelCause::Requested);
+        let budget = storage(1 << 20);
+        let mut changed = original.clone();
+        let value = declare(key(1), true, cases(&["Z", "A"]))
+            .unwrap()
+            .test_member("A", key(9))
+            .unwrap();
+        assert_eq!(
+            changed.record_in(value, &Scratch::new(&bounds, &budget)),
+            Err(Stop::Cancelled {
+                cause: CancelCause::Requested
+            })
+        );
+        assert!(changed.shares_storage_with(&original));
     }
 
     #[trace("FR-136-AC-3")]
@@ -963,13 +969,11 @@ mod tests {
         ];
         let variants: Vec<_> = expected
             .iter()
-            .map(|(declaration, _, case, _, _, _)| {
-                VariantId::new(declaration.clone(), *case).unwrap()
-            })
+            .map(|(declaration, _, case, _, _, _)| variant_of(declaration.clone(), case).unwrap())
             .collect();
         let resolved: Vec<_> = variants
             .iter()
-            .map(|variant| index.resolve(variant.clone()).unwrap())
+            .map(|variant| member_of(&index, variant).unwrap())
             .collect();
         let measured = allocation_counter::measure(|| {
             assert_eq!(index.entries().len(), expected.len());
@@ -1141,15 +1145,15 @@ mod tests {
             cases(&["b", "a", "a"]),
         ] {
             assert_eq!(
-                EnumDeclaration::new(key(1), false, members),
+                declare(key(1), false, members),
                 refused(SemanticGraphCause::NonCanonicalPreimage)
             );
         }
         assert_eq!(
-            EnumDeclaration::new(key(1), false, cases(&["Ready", "Done"])),
+            declare(key(1), false, cases(&["Ready", "Done"])),
             refused(SemanticGraphCause::UnsortedUnorderedMembers)
         );
-        let ordered = EnumDeclaration::new(key(1), true, cases(&["Ready", "Done"])).unwrap();
+        let ordered = declare(key(1), true, cases(&["Ready", "Done"])).unwrap();
         assert!(ordered.is_ordered());
         assert_eq!(ordered.key(), key(1));
         assert_eq!(ordered.members(), cases(&["Ready", "Done"]).as_slice());
@@ -1157,15 +1161,15 @@ mod tests {
 
     #[test]
     fn a_member_carries_its_declaration_position_and_case() {
-        let status = EnumDeclaration::new(key(1), true, cases(&["Ready", "Done"])).unwrap();
-        let done = status.member("Done", key(3)).unwrap();
+        let status = declare(key(1), true, cases(&["Ready", "Done"])).unwrap();
+        let done = status.test_member("Done", key(3)).unwrap();
         assert_eq!(done.declaration(), key(1));
         assert_eq!(done.member(), key(3));
         assert_eq!(done.position(), 1);
         assert!(done.is_ordered());
         assert_eq!(done.case(), "Done");
         assert_eq!(
-            status.member("Closed", key(4)).unwrap_err().cause,
+            status.test_member("Closed", key(4)).unwrap_err().cause,
             SemanticGraphCause::UndeclaredCase
         );
     }
@@ -1181,14 +1185,17 @@ mod tests {
         assert_eq!(declaration.key(), key(1));
         assert_eq!(declaration.members(), sorted.as_slice());
         for (rank, case) in sorted.iter().enumerate() {
-            let value = declaration.member(case, key(10 + rank as u8)).unwrap();
+            let value = declaration.test_member(case, key(10 + rank as u8)).unwrap();
             assert_eq!(value.case(), case.as_str());
             assert_eq!(value.position(), rank);
             assert_eq!(value.declaration(), key(1));
             assert!(!value.is_ordered());
         }
         assert_eq!(
-            declaration.member("gold plus", key(9)).unwrap_err().cause,
+            declaration
+                .test_member("gold plus", key(9))
+                .unwrap_err()
+                .cause,
             SemanticGraphCause::UndeclaredCase
         );
     }
@@ -1228,36 +1235,27 @@ mod tests {
         let first = EnumDeclaration::model_owned(key(1), names.clone()).unwrap();
         let second = EnumDeclaration::model_owned(key(1), names).unwrap();
         assert_eq!(first, second);
-        let left = first.member("Gold Plus", key(5)).unwrap();
-        let right = second.member("Gold Plus", key(5)).unwrap();
+        let left = first.test_member("Gold Plus", key(5)).unwrap();
+        let right = second.test_member("Gold Plus", key(5)).unwrap();
         assert_eq!(left, right);
         assert_eq!(left.variant(), right.variant());
-        let other = first.member("Silver", key(6)).unwrap();
+        let other = first.test_member("Silver", key(6)).unwrap();
         assert_ne!(left, other);
         let mut index = EnumMemberIndex::default();
-        index.record(left.clone());
-        index.record(other.clone());
-        assert_eq!(index.resolve(left.variant()), Some(&left));
-        assert_eq!(index.resolve(other.variant()).unwrap().case(), "Silver");
-        let mut meter = Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 1024,
-            projection_bytes: 0,
-        });
+        record(&mut index, left.clone());
+        record(&mut index, other.clone());
+        assert_eq!(member_of(&index, &left.variant()), Some(&left));
         assert_eq!(
-            compare_enum(ComparisonOperator::Equal, &left, &right, &mut meter),
+            member_of(&index, &other.variant()).unwrap().case(),
+            "Silver"
+        );
+        let (bounds, budget) = (bounds(), storage(1 << 20));
+        assert_eq!(
+            compare_enum(ComparisonOperator::Equal, &left, &right, &bounds, &budget),
             Ok(Outcome::Completed(true))
         );
         assert_eq!(
-            compare_enum(ComparisonOperator::Less, &left, &other, &mut meter),
+            compare_enum(ComparisonOperator::Less, &left, &other, &bounds, &budget),
             Err(IllTyped {
                 cause: IllTypedCause::UnorderedEnumOrdering
             })
@@ -1269,74 +1267,76 @@ mod tests {
     fn the_identifier_path_still_refuses_non_identifier_cases() {
         for members in [cases(&["Gold Plus"]), cases(&["2x"]), cases(&[""])] {
             assert_eq!(
-                EnumDeclaration::new(key(1), false, members),
+                declare(key(1), false, members),
                 refused(SemanticGraphCause::NonCanonicalPreimage)
             );
         }
-        assert!(!is_member_list(&cases(&["Gold Plus"])));
+        assert!(!is_member_list(&cases(&["Gold Plus"]), &bounds(), &storage(1 << 20)).unwrap());
     }
 
     #[trace("FR-131-AC-1", "FR-131-AC-2", "FR-131-AC-3", "FR-131-AC-4")]
     #[test]
     fn enum_comparison_requires_equal_admitted_declaration_structure() {
-        let original = EnumDeclaration::new(key(1), true, cases(&["A", "B"])).unwrap();
-        let changed = EnumDeclaration::new(key(1), true, cases(&["A", "C"])).unwrap();
-        let reordered = EnumDeclaration::new(key(1), true, cases(&["B", "A"])).unwrap();
-        let other_owner = EnumDeclaration::new(key(2), true, cases(&["A", "B"])).unwrap();
-        let unordered = EnumDeclaration::new(key(1), false, cases(&["A", "B"])).unwrap();
-        let equal = EnumDeclaration::new(key(1), true, cases(&["A", "B"])).unwrap();
-        let left = original.member("A", key(3)).unwrap();
+        let original = declare(key(1), true, cases(&["A", "B"])).unwrap();
+        let changed = declare(key(1), true, cases(&["A", "C"])).unwrap();
+        let reordered = declare(key(1), true, cases(&["B", "A"])).unwrap();
+        let other_owner = declare(key(2), true, cases(&["A", "B"])).unwrap();
+        let unordered = declare(key(1), false, cases(&["A", "B"])).unwrap();
+        let equal = declare(key(1), true, cases(&["A", "B"])).unwrap();
+        let left = original.test_member("A", key(3)).unwrap();
         assert_eq!(left.declaration_members(), cases(&["A", "B"]).as_slice());
-        let mut meter = Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 1024,
-            projection_bytes: 0,
-        });
+        let bounds = bounds();
+        let budget = storage(1 << 20);
 
         for declaration in [&changed, &reordered, &other_owner, &unordered] {
-            let right = declaration.member("A", key(3)).unwrap();
-            let before = meter.admission_count();
+            let right = declaration.test_member("A", key(3)).unwrap();
             assert_eq!(
-                compare_enum(ComparisonOperator::Equal, &left, &right, &mut meter),
+                compare_enum(ComparisonOperator::Equal, &left, &right, &bounds, &budget),
                 Err(IllTyped {
                     cause: IllTypedCause::DistinctEnumDeclarations
                 })
             );
-            assert_eq!(meter.admission_count(), before);
         }
-        let unordered_value = unordered.member("A", key(3)).unwrap();
+        let unordered_value = unordered.test_member("A", key(3)).unwrap();
         assert_eq!(
             compare_enum(
                 ComparisonOperator::Less,
                 &left,
                 &unordered_value,
-                &mut meter
+                &bounds,
+                &budget
             ),
             Err(IllTyped {
                 cause: IllTypedCause::DistinctEnumDeclarations
             })
         );
-        assert_eq!(meter.admission_count(), 0);
 
-        let right = equal.member("A", key(3)).unwrap();
+        let right = equal.test_member("A", key(3)).unwrap();
         assert_eq!(
-            compare_enum(ComparisonOperator::Equal, &left, &right, &mut meter),
+            compare_enum(ComparisonOperator::Equal, &left, &right, &bounds, &budget),
             Ok(Outcome::Completed(true))
         );
-        assert_eq!(meter.admission_count(), 3);
-        let later = equal.member("B", key(4)).unwrap();
+        let later = equal.test_member("B", key(4)).unwrap();
         assert_eq!(
-            compare_enum(ComparisonOperator::Less, &left, &later, &mut meter),
+            compare_enum(ComparisonOperator::Less, &left, &later, &bounds, &budget),
             Ok(Outcome::Completed(true))
         );
-        assert_eq!(meter.admission_count(), 6);
+        assert_eq!(budget.live(), 0);
+    }
+
+    #[trace("FR-131-AC-1")]
+    #[test]
+    fn a_cancelled_comparison_reports_the_cancel_cause_unchanged() {
+        let declaration = declare(key(1), true, cases(&["A", "B"])).unwrap();
+        let left = declaration.test_member("A", key(3)).unwrap();
+        for cause in [CancelCause::Requested, CancelCause::Deadline] {
+            let bounds = bounds();
+            bounds.cancel().cancel(cause);
+            let budget = storage(1 << 20);
+            assert_eq!(
+                compare_enum(ComparisonOperator::Equal, &left, &left, &bounds, &budget),
+                Ok(Outcome::Stopped(Stop::Cancelled { cause }))
+            );
+        }
     }
 }

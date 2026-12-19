@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Public reservation control for real type-environment admission boundaries.
-
-use std::cell::{Cell, RefCell};
+//! Storage bounds on real type-environment admission boundaries: a denied
+//! reservation names its size in bytes and the same call succeeds once the
+//! reported bytes are allowed.
 
 mod common;
 
-use filament_exact::{Integer, NodeKey, OptionValue, Value, ValueType};
+use filament_exact::{
+    Integer, Needed, NodeKey, PhysicalStop, Stop, StorageBudget, Value, ValueType,
+};
 use filament_semantic_value::declaration::{
-    CompositeDeclaration, CompositeShape, EnvironmentFailure, FieldDeclaration,
-    ReservationDecision, StorageRequest, StorageUnit, TypeEnvironment, TypeEnvironmentLimits,
+    CompositeDeclaration, CompositeShape, EnvironmentError, FieldDeclaration, TypeEnvironment,
+    TypeEnvironmentLimits,
 };
 use ix_trace_rs::trace;
 
@@ -32,182 +34,102 @@ fn declaration() -> CompositeDeclaration {
     )
 }
 
-/// The public callback receives the actual registry request and the chosen
-/// classification is returned as the ordinary type-environment error.
-#[trace("FR-108-AC-1", "QSL-1150")]
-#[test]
-fn constructor_reservation_controls_return_allocation_and_capacity() {
-    for (decision, is_capacity) in [
-        (ReservationDecision::AllocationDenied, false),
-        (ReservationDecision::CapacityExceeded, true),
-    ] {
-        let seen = Cell::new(None);
-        let result = TypeEnvironment::new_with_reservation([declaration()], [], &|request| {
-            seen.set(Some(request));
-            decision
-        });
-        let request = StorageRequest::new(1, StorageUnit::AdditionalElements);
-        assert_eq!(seen.get(), Some(request));
-        assert_eq!(
-            result,
-            Err(if is_capacity {
-                EnvironmentFailure::Capacity(request)
-            } else {
-                EnvironmentFailure::Allocation(request)
-            })
-        );
-    }
-
-    assert_eq!(
-        TypeEnvironment::new([declaration()], [])
-            .expect("ordinary admission still reaches the allocator")
-            .composites()
-            .count(),
-        1
-    );
-}
-
-/// Membership injection reaches the live worklist reservation while checking
-/// a present option; it does not substitute a prebuilt error or value.
-#[trace("FR-109-AC-5", "QSL-1150")]
-#[test]
-fn membership_reservation_controls_return_allocation_and_capacity() {
-    let environment = TypeEnvironment::new([], []).expect("empty environment admits");
-    let expected = ValueType::option(ValueType::Integer);
-    let value = OptionValue::present(ValueType::Integer, Value::Integer(Integer::from(3_i64)))
-        .expect("the fixture option is well-typed");
-
-    for (decision, is_capacity) in [
-        (ReservationDecision::AllocationDenied, false),
-        (ReservationDecision::CapacityExceeded, true),
-    ] {
-        let seen = Cell::new(None);
-        let result = environment.admits_with_reservation(&expected, &value, &|request| {
-            seen.set(Some(request));
-            decision
-        });
-        let request = StorageRequest::new(1, StorageUnit::AdditionalElements);
-        assert_eq!(seen.get(), Some(request));
-        assert_eq!(
-            result,
-            Err(if is_capacity {
-                EnvironmentFailure::Capacity(request)
-            } else {
-                EnvironmentFailure::Allocation(request)
-            })
-        );
-    }
-
-    assert!(environment
-        .admits(&expected, &value)
-        .expect("ordinary membership remains available"));
-}
-
-/// The bounded constructor exposes the same real reservation policy.
-#[trace("QSL-1150")]
-#[test]
-fn bounded_constructor_uses_the_public_reservation_control() {
-    let seen = Cell::new(None);
-    let result = TypeEnvironment::bounded_with_reservation(
+fn admit(storage: &StorageBudget) -> Result<TypeEnvironment, EnvironmentError> {
+    TypeEnvironment::bounded(
         [declaration()],
         [],
         TypeEnvironmentLimits::default(),
-        &|request| {
-            seen.set(Some(request));
-            ReservationDecision::Permit
-        },
+        &common::bounds(),
+        storage,
     )
-    .expect("permit reaches the allocator");
-    assert_eq!(
-        seen.get(),
-        Some(StorageRequest::new(1, StorageUnit::AdditionalElements))
-    );
-    assert_eq!(result.composites().count(), 1);
 }
 
-/// The path-vector reservation preserves a capacity classification after the
-/// membership walk has permitted its separate worklist reservation.
-#[trace("QSL-1150")]
-#[test]
-fn membership_preserves_capacity_at_a_retained_path_reservation() {
-    let environment = TypeEnvironment::new([], []).expect("empty environment admits");
-    let expected = ValueType::option(ValueType::Integer);
-    let value = OptionValue::present(ValueType::Integer, Value::Integer(Integer::from(3_i64)))
-        .expect("the fixture option is well-typed");
-    let seen = RefCell::new(Vec::new());
-    let result = environment.admits_with_reservation(&expected, &value, &|request| {
-        let mut seen = seen.borrow_mut();
-        seen.push(request);
-        if seen.len() == 1 {
-            ReservationDecision::Permit
-        } else {
-            ReservationDecision::CapacityExceeded
-        }
-    });
-    let request = StorageRequest::new(1, StorageUnit::AdditionalElements);
-    assert_eq!(seen.borrow().as_slice(), [request, request]);
-    assert_eq!(result, Err(EnvironmentFailure::Capacity(request)));
-}
-
-#[trace("FR-108-AC-1")]
-#[test]
-fn record_environment_admission_scales_without_per_root_scratch_reservations() {
-    let mut exceeds_reservation_bound = false;
-    for count in [128_u64, 512, 2_048] {
-        let declarations = || {
-            (0..count)
-                .map(|n| {
-                    CompositeDeclaration::new(
-                        common::node(n),
-                        format!("R{n}"),
-                        CompositeShape::Record(vec![FieldDeclaration::new(
-                            "value",
-                            ValueType::Integer,
-                            filament_exact::Presence::Required,
-                        )]),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let reservations = Cell::new(0_usize);
-        let started = std::time::Instant::now();
-        let environment = TypeEnvironment::new_with_reservation(declarations(), [], &|_| {
-            reservations.set(reservations.get() + 1);
-            ReservationDecision::Permit
-        })
-        .expect("independent records admit");
-        assert_eq!(
-            environment.composites().count(),
-            usize::try_from(count).unwrap()
-        );
-        std::println!(
-            "records={count} reservations={} elapsed={:?}",
-            reservations.get(),
-            started.elapsed()
-        );
-        exceeds_reservation_bound |= reservations.get() >= usize::try_from(count).unwrap() * 21;
-        let attempted = Cell::new(0);
-        let denied_request = Cell::new(None);
-        let denied = TypeEnvironment::new_with_reservation(declarations(), [], &|request| {
-            attempted.set(attempted.get() + 1);
-            if attempted.get() == reservations.get() {
-                denied_request.set(Some(request));
-                ReservationDecision::AllocationDenied
-            } else {
-                ReservationDecision::Permit
-            }
-        });
-        let request = denied_request
-            .get()
-            .expect("the final production reservation was reached");
-        assert_eq!(denied, Err(EnvironmentFailure::Allocation(request)));
-        assert_eq!(attempted.get(), reservations.get());
-        let retry = TypeEnvironment::new(declarations(), [])
-            .expect("denial publishes no partial environment");
-        assert_eq!(retry, environment);
+/// The bytes a workspace-limit stop reports, with the bound it was checked against.
+fn denied_bytes(error: &EnvironmentError) -> (u64, u64) {
+    match error {
+        EnvironmentError::Stopped(Stop::Physical(PhysicalStop::WorkspaceLimit {
+            bound,
+            requested: Needed::Exact(needed),
+            ..
+        })) => (*bound, *needed),
+        other => panic!("expected a workspace limit stop, got {other:?}"),
     }
-    assert!(
-        !exceeds_reservation_bound,
-        "scratch paths must be reused across independent roots"
-    );
+}
+
+/// A bound of zero denies the first registry reservation; allowing the
+/// reported bytes admits, and one byte less than the final need still stops.
+#[trace("FR-108-AC-1", "QSL-1150")]
+#[test]
+fn constructor_storage_stop_reports_bytes_and_exact_fit_admits() {
+    let mut bound = 0;
+    let mut stops = 0;
+    let admitted = loop {
+        let storage = common::storage_of(bound);
+        match admit(&storage) {
+            Ok(environment) => {
+                assert_eq!(storage.live(), 0, "a success leaves nothing leased");
+                break environment;
+            }
+            Err(error) => {
+                let (checked, needed) = denied_bytes(&error);
+                assert_eq!(checked, bound);
+                assert!(needed > bound, "the stop names a larger byte need");
+                assert_eq!(storage.live(), 0, "a stop leaves nothing leased");
+                bound = needed;
+                stops += 1;
+            }
+        }
+    };
+    assert!(stops >= 1);
+    assert_eq!(admitted.composites().count(), 1);
+    let one_less = common::storage_of(bound - 1);
+    let error = admit(&one_less).expect_err("one byte under the final need must stop");
+    assert_eq!(denied_bytes(&error), (bound - 1, bound));
+}
+
+/// Membership reserves its worklist from the same budget; the denial is the
+/// kernel stop in bytes, and the unchanged call then admits.
+#[trace("FR-109-AC-5", "QSL-1150")]
+#[test]
+fn membership_storage_stop_reports_bytes_and_retry_admits() {
+    let key = common::node(8);
+    let environment = TypeEnvironment::bounded(
+        [CompositeDeclaration::new(
+            key.clone(),
+            "Cell",
+            CompositeShape::Tuple(vec![ValueType::Integer]),
+        )],
+        [],
+        TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &common::storage(),
+    )
+    .expect("tuple environment admits");
+    let expected = ValueType::Composite(key.clone());
+    let value = environment
+        .tuple(
+            key,
+            vec![Value::Integer(Integer::from(3_i64))],
+            &common::bounds(),
+            &common::storage(),
+        )
+        .expect("matching tuple");
+
+    let mut bound = 0;
+    loop {
+        let storage = common::storage_of(bound);
+        match environment.admits(&expected, &value, &common::bounds(), &storage) {
+            Ok(admitted) => {
+                assert!(admitted);
+                break;
+            }
+            Err(error) => {
+                let (checked, needed) = denied_bytes(&error);
+                assert_eq!(checked, bound);
+                assert!(needed > bound);
+                assert_eq!(storage.live(), 0);
+                bound = needed;
+            }
+        }
+    }
 }

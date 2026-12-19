@@ -11,7 +11,7 @@ use crate::enumeration::{EnumDeclaration, EnumMemberIndex};
 use crate::quantity::UnitTable;
 
 /// A selected affine conversion edge, in original source-to-root order.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct EqualityUnitEdgeDescriptor {
     /// Original target unit identity.
     pub target: NodeKey,
@@ -22,7 +22,7 @@ pub struct EqualityUnitEdgeDescriptor {
 }
 
 /// Producer-retained facts of a resolved unit; these descriptors grant no admission.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum EqualityUnitForm {
     /// A declared unit with its already selected conversion path. Its key comes
     /// from the admitted UnitId; its root is the last target, or that key for an empty path.
@@ -43,7 +43,7 @@ pub enum EqualityUnitForm {
 }
 
 /// One original resolved-unit row used by the equality.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct EqualityUnitDescriptor {
     /// Original producer-issued identity; materialization never recomputes it.
     pub id: UnitId,
@@ -85,7 +85,7 @@ pub struct EqualityEnumMemberDescriptor {
 /// turns it into an [`AdmittedEqualityDecision`]. Operand types must be the
 /// original joined Exact witnesses, including Text, Enum, Quantity and Plan
 /// forms; a partial type projection is not a substitute for a missing witness.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct EqualityDecisionDescriptor {
     /// Original equality application and exact occurrence.
     pub location: Location,
@@ -127,7 +127,7 @@ pub struct EqualityDecisionDescriptor {
 ///     AdmittedEqualityDecision { checked, location, units, enum_declarations, enum_members }
 /// }
 /// ```
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct AdmittedEqualityDecision {
     checked: CheckedEquality,
     location: Location,
@@ -195,10 +195,10 @@ impl EqualityOperand {
 }
 
 impl CheckedEquality {
-    /// Adopt the completed retained value without checking, folding, selecting
+    /// Borrow the completed retained value without checking, folding, selecting
     /// a schedule, filtering members or consulting a type environment.
-    pub fn from_admitted_decision(decision: &AdmittedEqualityDecision) -> Self {
-        decision.checked.clone()
+    pub fn from_admitted_decision(decision: &AdmittedEqualityDecision) -> &Self {
+        &decision.checked
     }
 }
 

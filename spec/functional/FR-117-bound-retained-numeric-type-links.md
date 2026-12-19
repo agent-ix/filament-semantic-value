@@ -16,8 +16,8 @@ relationships:
 ## Description
 
 When supplied membership compares retained `Int` or `Rational` type links,
-`filament-semantic-value` SHALL use the caller's authenticated finite magnitude
-ceiling `B` and the bounded cancellable equality operations owned by
+`filament-semantic-value` SHALL use the caller's `Bounds` (its `integer_bits` limit and
+cancellation handle) and the bounded cancellable equality operations owned by
 [QExact FR-381](ix://agent-ix/filament-exact/FR-381). This comparison is distinct
 from numeric value membership under QExact FR-380.
 
@@ -25,12 +25,12 @@ from numeric value membership under QExact FR-380.
 
 - Borrowed actual and expected type chains, the caller's cumulative
   supplied-membership work budget, rooted path arena and original `Cancel`.
-- A finite configured magnitude-bit ceiling `B` supplied by the caller's
-  authoritative carrier for this invocation. Authenticity means that the
-  ceiling came from that carrier; it does not assert that any operand fits B.
-  The same B applies to all four Integer or eight Rational endpoints reached
-  by the invocation. FSV's direct API does not infer B from the logical-work
-  ceiling or a value-only measurement.
+- The caller's `Bounds`: its `integer_bits` limit is the magnitude ceiling of every
+  Integer or Rational endpoint of a compared link, and its cancellation handle
+  is the original `Cancel`. The caller still configures the numeric ceiling `B`
+  of value membership; without it a paired link is the unsupported helper.
+  FSV's direct API does not infer B from the logical-work ceiling or a value-only
+  measurement.
 
 ## Outputs
 
@@ -47,8 +47,8 @@ from numeric value membership under QExact FR-380.
    A denied event SHALL prevent the equality helper from running and retain
    the caller's cumulative successful spend.
 2. For paired `Int` links, FSV SHALL pass the borrowed expected and actual
-   `IntegerInterval` values, in that order, with the configured `B` and
-   original `Cancel` to QExact's bounded interval equality operation. For
+   `IntegerInterval` values, in that order, with the caller's `Bounds` to
+   QExact's bounded interval equality operation. For
    paired `Rational` links, it SHALL pass borrowed expected and actual
    `RationalDomain` values in the same order. Their expected-first endpoint
    order, 4/8 endpoint checks, finite comparison/storage envelope and cancellation points belong
@@ -80,8 +80,8 @@ from numeric value membership under QExact FR-380.
 | ID | Criteria | Verification |
 | --- | --- | --- |
 | FR-117-AC-1 | In Option and Collection chains with paired Int or Rational links, the independently enumerated event sequence charges exactly one `TypeLinkComparison` for each compared pair, passes expected then actual to the helper, and retains the correct argument-rooted, zero-based link locus. At N-1 the denied event prevents helper entry; at N it can enter. | Test |
-| FR-117-AC-2 | With configured B, equal retained domains continue and a completed unequal domain returns invalid type at the compared link. At B >= 1, every endpoint at B completes; one-over-B on either side produces typed unsupported size with QSpec's expected-first operand position, measured bits, B and rooted locus, never unequal or supplied work-budget exhaustion. With B = 1, zero-valued endpoints (one bit) complete; with B = 0 they refuse at the first expected endpoint. | Test |
-| FR-117-AC-3 | Pre-cancellation and cancellation during an admitted longest numeric comparison return the original cause at the link locus before another step/result; cumulative successful spend equals the independently enumerated prior events plus the one initiating event. A reachable kernel capacity or actual allocation denial retains its typed request and locus. Evaluator charges remain unchanged. | Test |
+| FR-117-AC-2 | With the caller's `integer_bits` limit L, equal retained domains continue and a completed unequal domain returns invalid type at the compared link. At L >= 1, every endpoint of L bits completes; an endpoint of L + 1 bits on either side stops with the kernel `ValueLimit` of `IntegerBits` naming L and the measured bits at the rooted locus, never unequal or supplied work-budget exhaustion. With L = 1, zero-valued endpoints (one bit) complete; with L = 0 they stop. | Test |
+| FR-117-AC-3 | Pre-cancellation and cancellation during an admitted longest numeric comparison return the original cause at the link locus before another step/result; cumulative successful spend equals the independently enumerated prior events plus the one initiating event. A reachable kernel capacity or actual allocation denial retains its typed request and locus. | Test |
 | FR-117-AC-4 | Without a configured caller B, a permitted paired numeric type link returns `UnsupportedHelper::NumericDomain` at its rooted locus after one type-link event, without equality work. Event denial and cancellation from the caller's original `Cancel` retain their established precedence; FSV's direct API introduces no numeric default. | Test |
 | FR-117-AC-5 | Inspection verifies that the FSV call invokes the separate QExact FR-381 equality operation, applies one authentic B to all 4/8 endpoints, and neither falls through to unbounded `ValueType` equality nor copies borrowed-limb algorithms. | Inspection |
 

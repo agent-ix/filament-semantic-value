@@ -39,7 +39,7 @@ through the public supplied-admission path using the published exact-kernel
    response gap and temporary-storage use. Verify at most `2ceil(B / 32)`
    limb-pair steps and constant auxiliary storage without allocation or
    native-size conversion, as [exact FR-382](ix://agent-ix/filament-exact/FR-382)
-   requires. Check evaluator charges before and after refusal.
+   requires.
 4. Repeat a paired Decimal link through FSV's direct no-B admission path,
    with a permitted event, denied event and cancelled event. Inspect the
    production call for expected-first operands, original B and Cancel, and

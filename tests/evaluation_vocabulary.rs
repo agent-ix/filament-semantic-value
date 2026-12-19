@@ -128,7 +128,6 @@ fn undefined_cause_renders_its_prefix_then_the_reason() {
 #[test]
 #[trace("TC-926", "FR-126-AC-5")]
 fn supplied_stop_names_its_field_and_wraps_as_a_stop() {
-    assert_eq!(SuppliedLimitKind::WorkUnits.field(), "work_units");
     assert_eq!(
         SuppliedLimitKind::ValueOccurrences.field(),
         "value_occurrences"

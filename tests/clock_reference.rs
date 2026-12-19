@@ -5,17 +5,18 @@
 #![cfg(feature = "json-object")]
 
 mod common;
+#[path = "common/quantity.rs"]
+mod support;
 
 use filament_exact::{
-    from_admitted, from_admitted_map, Cancel, ClockPlaceReference, CollectionKind, CollectionType,
-    FieldValue, IllTypedCause, Integer, MapType, Meter, ObjectId, ObjectReference, OptionValue,
-    Outcome, Presence, Reservation, ReservationDenied, ScalarLimits, UnionMember, UniverseId,
-    Value, ValueType,
+    from_admitted, from_admitted_map, ClockPlaceReference, CollectionKind, CollectionType,
+    FieldValue, IllTypedCause, Integer, MapType, ObjectId, ObjectReference, OptionValue, Outcome,
+    Presence, UnionMember, UniverseId, Value, ValueType,
 };
 use filament_semantic_value::declaration::{
-    CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentFailure, EqualityOperand,
-    EqualityOperator, FieldDeclaration, ObjectTypeDeclaration, TypeEnvironment,
-    UnionMemberDeclaration,
+    CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentError, EnvironmentFailure,
+    EqualityOperand, EqualityOperator, FieldDeclaration, ObjectTypeDeclaration, TypeEnvironment,
+    TypeEnvironmentLimits, UnionMemberDeclaration,
 };
 use filament_semantic_value::enumeration::EnumMemberIndex;
 use filament_semantic_value::object_closure::ObjectClosure;
@@ -45,18 +46,15 @@ fn place_text(k: &str) -> String {
     )
 }
 
-struct AllowAllReservations;
-
-impl Reservation for AllowAllReservations {
-    fn reserve(&mut self, _bytes: usize) -> Result<(), ReservationDenied> {
-        Ok(())
-    }
-}
-
 fn clock(universe: UniverseId, k: &str) -> Value {
     Value::ClockReference(
-        ClockPlaceReference::new(universe, &place_text(k), &mut AllowAllReservations)
-            .expect("canonical place id"),
+        ClockPlaceReference::new(
+            universe,
+            &place_text(k),
+            &support::bounds(),
+            &support::storage(),
+        )
+        .expect("canonical place id"),
     )
 }
 
@@ -95,20 +93,21 @@ fn object_reference(key: &str) -> ObjectReference {
     )
 }
 
-fn meter() -> Meter {
-    Meter::new(ScalarLimits {
-        integer_bits: 1_000,
-        decimal_digits: 1_000,
-        scale_expansion: 1_000,
-        text_input_bytes: 1_000,
-        text_scalars: 1_000,
-        normalized_scalars: 1_000,
-        unit_edges: 1_000,
-        value_occurrences: 1_000,
-        work_units: 1_000,
-        result_units: 1_000,
-        projection_bytes: 0,
-    })
+fn new_environment(
+    composites: impl IntoIterator<Item = CompositeDeclaration>,
+    objects: impl IntoIterator<Item = ObjectTypeDeclaration>,
+) -> Result<TypeEnvironment, EnvironmentFailure> {
+    match TypeEnvironment::bounded(
+        composites,
+        objects,
+        TypeEnvironmentLimits::default(),
+        &support::bounds(),
+        &support::storage(),
+    ) {
+        Ok(environment) => Ok(environment),
+        Err(EnvironmentError::Failure(failure)) => Err(failure),
+        Err(EnvironmentError::Stopped(stop)) => panic!("admission stopped: {stop:?}"),
+    }
 }
 
 fn declaring_environment() -> Result<TypeEnvironment, EnvironmentFailure> {
@@ -117,7 +116,7 @@ fn declaring_environment() -> Result<TypeEnvironment, EnvironmentFailure> {
         UnionMember::from_admitted(union.clone(), "Armed").unwrap(),
         vec![clock_type()],
     );
-    TypeEnvironment::new(
+    new_environment(
         [
             CompositeDeclaration::new(
                 common::node(1),
@@ -172,7 +171,7 @@ fn clock_reference_is_an_admitted_leaf_in_every_declaration_position() {
 #[trace("TC-932", "FR-135-AC-1")]
 #[test]
 fn clock_reference_names_no_object_type_to_resolve() {
-    let refusal = TypeEnvironment::new(
+    let refusal = new_environment(
         [],
         [ObjectTypeDeclaration::new(
             common::effective(1),
@@ -213,7 +212,8 @@ fn admit(
         &mut arena,
         at,
         &mut budget,
-        &Cancel::new(),
+        &support::bounds(),
+        &support::storage(),
     );
     (result, at)
 }
@@ -296,8 +296,15 @@ fn equality(
 fn equality_follows_the_kernel_decision_for_clock_references() {
     let environment = declaring_environment().unwrap();
     let checked = equality(&environment, &clock_type(), &clock_type()).expect("same type");
-    let evaluate =
-        |left: &Value, right: &Value| checked.evaluate(&environment, left, right, &mut meter());
+    let evaluate = |left: &Value, right: &Value| {
+        checked.evaluate(
+            &environment,
+            left,
+            right,
+            &support::bounds(),
+            &support::storage(),
+        )
+    };
     let one = common::universe(1);
     let two = common::universe(2);
     assert_eq!(
@@ -325,7 +332,7 @@ fn equality_follows_the_kernel_decision_for_clock_references() {
 }
 
 fn holder_types(attribute: ValueType) -> TypeEnvironment {
-    TypeEnvironment::new(
+    new_environment(
         [],
         [ObjectTypeDeclaration::new(
             common::effective(1),

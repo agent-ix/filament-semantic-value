@@ -27,20 +27,15 @@ identity, and refuses invalid or over-limit ancestry.
    and parent's distinct `ValueType::Composite` keys.
 3. Attempt a two-node composite-supertype cycle and a declaration with an
    unknown supertype. Then admit a one-edge chain with `ancestor_steps` set to
-   zero and a valid chain with insufficient `work_units`.
+   zero.
 4. Query a sealed union by its final key, query a record declaration, and
    query object conformance through a multi-level ancestry chain using the
-   caller-funded APIs. Record callback order and stop once with a typed budget
-   denial and once with a typed cancellation; also complete each query with
-   sufficient caller work.
-5. Admit a union declaration through `TypeEnvironment::bounded_with_work`.
-   Record each exact charge passed to the permission callback, deny one charge
-   with a typed caller error, and repeat with sufficient permission but a zero
-   native work ceiling.
+   query APIs. Stop once with a pre-cancelled handle; also complete each query with
+   a live handle.
+5. Admit a union declaration through `TypeEnvironment::bounded` with a pre-cancelled handle and again with a live handle.
 6. Keep an `ObjectTypeDeclaration` available to the caller, borrow its key,
-   find the admitted declaration with `object_type_ref`, and issue a funded
-   conformance query with the borrowed key. Deny its first comparison with a
-   typed caller error.
+   find the admitted declaration with `object_type_ref`, and issue a
+   conformance query with the borrowed key under a pre-cancelled handle.
 
 ## Expected Results
 
@@ -52,15 +47,11 @@ identity, and refuses invalid or over-limit ancestry.
 3. The cycle and missing key are rejected before an environment is returned.
    Each exhausted ceiling returns its corresponding typed limit failure with
    no partial environment.
-4. Each callback runs immediately before one native key comparison. A denial
-   or cancellation is returned unchanged and no later comparison occurs.
-   Sufficient work returns the same declaration or conformance result as the
+4. Each query polls cancellation before one native key comparison. A cancellation
+   is returned as the recorded `Stop::Cancelled` and no later comparison occurs.
+   A live handle returns the same declaration or conformance result as the
    existing convenience methods, preserving union final-key resolution and
    native lookup order.
-5. Owning admission requests caller permission immediately before each native
-   work charge that passes the native cancellation and limit checks. The typed
-   caller denial is unchanged; when the native ceiling is reached first, the
-   original `EnvironmentLimit` remains and the callback is not invoked.
-6. Borrowed lookup returns the admitted original type, and the conformance
-   callback's typed denial is returned unchanged before the first comparison;
+5. Admission returns `Stop::Cancelled` with the recorded cause for the pre-cancelled handle and the admitted environment for the live one; the original `EnvironmentLimit` remains when a ceiling is reached.
+6. Borrowed lookup returns the admitted original type, and the cancellation is returned before the first comparison;
    neither key is cloned by this path.

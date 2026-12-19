@@ -12,15 +12,17 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::declaration::{Component, ConstructionCause, ConstructionRefusal, TypeEnvironment};
-use filament_exact::{FieldValue, NodeKey, Value, VariantId};
+use crate::declaration::{
+    Component, ConstructionCause, ConstructionError, ConstructionRefusal, TypeEnvironment,
+};
+use filament_exact::{Bounds, FieldValue, NodeKey, Stop, StorageBudget, Value, VariantId};
 
 /// A graph-local node name.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct GraphNodeId(pub u64);
 
 /// One slot of a graph node.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum GraphSlot {
     /// An already completed value.
     Value(Value),
@@ -33,7 +35,7 @@ pub enum GraphSlot {
 }
 
 /// A constructor node.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum GraphNode {
     /// A record of `declaration`.
     Record {
@@ -76,7 +78,7 @@ impl GraphNode {
 }
 
 /// A named containment graph.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct ValueGraph {
     nodes: BTreeMap<GraphNodeId, GraphNode>,
 }
@@ -122,113 +124,232 @@ impl ValueGraph {
     }
 }
 
+/// Why building a graph produced no value: a refusal naming its node, or the
+/// kernel stop (cancellation, a bound or an allocator denial) unchanged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GraphError {
+    /// The graph or one of its constructors is refused.
+    Refused(GraphRefusal),
+    /// The build stopped.
+    Stopped(Stop),
+}
+
+impl From<GraphRefusal> for GraphError {
+    fn from(refusal: GraphRefusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<Stop> for GraphError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
 enum Visit {
     Enter(GraphNodeId),
     Exit(GraphNodeId),
 }
 
 impl TypeEnvironment {
-    /// Build the finite value rooted at `root`.
-    pub fn build(&self, graph: &ValueGraph, root: GraphNodeId) -> Result<Value, GraphRefusal> {
-        let mut built: BTreeMap<GraphNodeId, Value> = BTreeMap::new();
+    /// Build the finite value rooted at `root`, consuming the graph. A node
+    /// used once hands its value to its container; a node used by several
+    /// containers is shared through the kernel's bounded value copy.
+    pub fn build(
+        &self,
+        mut graph: ValueGraph,
+        root: GraphNodeId,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Value, GraphError> {
         let mut on_path = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut order = Vec::new();
         let mut visits = vec![Visit::Enter(root)];
         while let Some(visit) = visits.pop() {
+            bounds.poll()?;
             match visit {
                 Visit::Enter(id) => {
-                    if built.contains_key(&id) {
+                    if seen.contains(&id) {
+                        if on_path.contains(&id) {
+                            return Err(GraphRefusal {
+                                node: id,
+                                cause: GraphCause::ContainmentCycle,
+                            }
+                            .into());
+                        }
                         continue;
-                    }
-                    if on_path.contains(&id) {
-                        return Err(GraphRefusal {
-                            node: id,
-                            cause: GraphCause::ContainmentCycle,
-                        });
                     }
                     let node = graph.nodes.get(&id).ok_or(GraphRefusal {
                         node: id,
                         cause: GraphCause::UnknownNode,
                     })?;
+                    seen.insert(id);
                     on_path.insert(id);
                     visits.push(Visit::Exit(id));
                     visits.extend(node.children().map(Visit::Enter));
                 }
                 Visit::Exit(id) => {
                     on_path.remove(&id);
-                    let value = graph
-                        .nodes
-                        .get(&id)
-                        .ok_or(GraphCause::UnknownNode)
-                        .and_then(|node| self.construct(node, &built))
-                        .map_err(|cause| GraphRefusal { node: id, cause })?;
-                    built.insert(id, value);
+                    order.push(id);
                 }
             }
         }
-        built.remove(&root).ok_or(GraphRefusal {
-            node: root,
-            cause: GraphCause::UnknownNode,
-        })
+        let mut uses: BTreeMap<GraphNodeId, usize> = BTreeMap::new();
+        for id in &order {
+            if let Some(node) = graph.nodes.get(id) {
+                for child in node.children() {
+                    *uses.entry(child).or_default() += 1;
+                }
+            }
+        }
+        let mut built: BTreeMap<GraphNodeId, Value> = BTreeMap::new();
+        for id in order {
+            bounds.poll()?;
+            let node = graph.nodes.remove(&id).ok_or(GraphRefusal {
+                node: id,
+                cause: GraphCause::UnknownNode,
+            })?;
+            let value = match self.construct(node, &mut built, &mut uses, bounds, storage) {
+                Ok(value) => value,
+                Err(ConstructError::Cause(cause)) => {
+                    return Err(GraphRefusal { node: id, cause }.into())
+                }
+                Err(ConstructError::Stopped(stop)) => return Err(stop.into()),
+            };
+            built.insert(id, value);
+        }
+        built
+            .remove(&root)
+            .ok_or(GraphRefusal {
+                node: root,
+                cause: GraphCause::UnknownNode,
+            })
+            .map_err(GraphError::from)
     }
 
-    fn construct<'g>(
+    fn construct(
         &self,
-        node: &'g GraphNode,
-        built: &BTreeMap<GraphNodeId, Value>,
-    ) -> Result<Value, GraphCause> {
-        let resolve = |slot: &GraphSlot| match slot {
-            GraphSlot::Value(value) => Ok(FieldValue::Present(value.clone())),
-            GraphSlot::Node(id) => built
-                .get(id)
-                .map(|value| FieldValue::Present(value.clone()))
-                .ok_or(GraphCause::UnknownNode),
-            GraphSlot::Absent => Ok(FieldValue::Absent),
-            GraphSlot::Null => Ok(FieldValue::Null),
+        node: GraphNode,
+        built: &mut BTreeMap<GraphNodeId, Value>,
+        uses: &mut BTreeMap<GraphNodeId, usize>,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Value, ConstructError> {
+        let mut resolve = |slot: GraphSlot| -> Result<FieldValue, ConstructError> {
+            match slot {
+                GraphSlot::Value(value) => Ok(FieldValue::Present(value)),
+                GraphSlot::Node(id) => {
+                    let remaining = uses.entry(id).or_default();
+                    *remaining = remaining.saturating_sub(1);
+                    let value = if *remaining == 0 {
+                        built.remove(&id)
+                    } else {
+                        match built.get(&id) {
+                            Some(value) => Some(copy_shared(value, bounds)?),
+                            None => None,
+                        }
+                    };
+                    value
+                        .map(FieldValue::Present)
+                        .ok_or(ConstructError::Cause(GraphCause::UnknownNode))
+                }
+                GraphSlot::Absent => Ok(FieldValue::Absent),
+                GraphSlot::Null => Ok(FieldValue::Null),
+            }
         };
-        let fields = |fields: &'g [(String, GraphSlot)]| {
-            fields
-                .iter()
-                .map(|(name, slot)| resolve(slot).map(|value| (name.as_str(), value)))
-                .collect::<Result<Vec<_>, _>>()
+        let refused = |refusal: ConstructionError| match refusal {
+            ConstructionError::Refused(refusal) => {
+                ConstructError::Cause(GraphCause::Construction(refusal))
+            }
+            ConstructionError::Stopped(stop) => ConstructError::Stopped(stop),
         };
-        let union_variant = match node {
-            GraphNode::Union { variant, .. } => Some(variant.clone()),
-            GraphNode::Record { .. } | GraphNode::Tuple { .. } => None,
-        };
-        let constructed = match node {
+        match node {
             GraphNode::Record {
                 declaration,
-                fields: supplied,
-            } => self.record(declaration.clone(), fields(supplied)?),
+                mut fields,
+            } => {
+                let mut resolved = Vec::with_capacity(fields.len());
+                for (name, slot) in &mut fields {
+                    let slot = core::mem::replace(slot, GraphSlot::Absent);
+                    resolved.push((name.as_str(), resolve(slot)?));
+                }
+                self.record(declaration, resolved, bounds, storage)
+                    .map_err(refused)
+            }
             GraphNode::Tuple {
                 declaration,
                 positions,
-            }
-            | GraphNode::Union {
-                declaration,
-                positions,
-                ..
             } => {
-                let mut values = Vec::with_capacity(positions.len());
-                for (index, slot) in positions.iter().enumerate() {
-                    let cause = match resolve(slot)? {
-                        FieldValue::Present(value) => {
-                            values.push(value);
-                            continue;
-                        }
-                        FieldValue::Absent | FieldValue::Null => ConstructionCause::TypeMismatch,
-                    };
-                    return Err(GraphCause::Construction(ConstructionRefusal {
-                        component: Component::Position(index),
-                        cause,
-                    }));
-                }
-                match union_variant {
-                    Some(variant) => self.union(declaration.clone(), variant, values),
-                    None => self.tuple(declaration.clone(), values),
-                }
+                let values = positions_values(positions, &mut resolve)?;
+                self.tuple(declaration, values, bounds, storage)
+                    .map_err(refused)
             }
-        };
-        constructed.map_err(GraphCause::Construction)
+            GraphNode::Union {
+                declaration,
+                variant,
+                positions,
+            } => {
+                let values = positions_values(positions, &mut resolve)?;
+                self.union(declaration, variant, values, bounds, storage)
+                    .map_err(refused)
+            }
+        }
     }
+}
+
+/// Why one node's construction produced no value.
+enum ConstructError {
+    Cause(GraphCause),
+    Stopped(Stop),
+}
+
+impl From<Stop> for ConstructError {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
+/// The present values of tuple or union positions; absence and `null` refuse
+/// at their position.
+fn positions_values(
+    positions: Vec<GraphSlot>,
+    resolve: &mut impl FnMut(GraphSlot) -> Result<FieldValue, ConstructError>,
+) -> Result<Vec<Value>, ConstructError> {
+    let mut values = Vec::with_capacity(positions.len());
+    for (index, slot) in positions.into_iter().enumerate() {
+        match resolve(slot)? {
+            FieldValue::Present(value) => values.push(value),
+            FieldValue::Absent | FieldValue::Null => {
+                return Err(ConstructError::Cause(GraphCause::Construction(
+                    ConstructionRefusal {
+                        component: Component::Position(index),
+                        cause: ConstructionCause::TypeMismatch,
+                    },
+                )))
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// A second owner of a value another container also holds. Every node built
+/// from the graph is a shared composite, union, option, collection or map
+/// frame: the owner count is raised and no payload is copied.
+fn copy_shared(value: &Value, bounds: &Bounds) -> Result<Value, Stop> {
+    bounds.poll()?;
+    Ok(match value {
+        Value::Option(shared) => Value::Option(shared.clone()),
+        Value::Composite(shared) => Value::Composite(shared.clone()),
+        Value::Union(shared) => Value::Union(shared.clone()),
+        Value::Collection(shared) => Value::Collection(shared.clone()),
+        Value::Map(shared) => Value::Map(shared.clone()),
+        _ => {
+            return Err(Stop::Semantic(filament_exact::SemanticStop::Refused(
+                filament_exact::Refusal::CheckedInvariant {
+                    cause: filament_exact::CheckedInvariantCause::ValueKindMismatch,
+                },
+            )))
+        }
+    })
 }

@@ -3,10 +3,12 @@
 
 mod common;
 
-use filament_exact::{Integer, Origin, Rational, Role};
+use filament_exact::{
+    Bounds, Cancel, Integer, Origin, Rational, Role, StorageBudget, StorageClass, ValueLimits,
+};
 use filament_semantic_value::bound::{
     DomainKey, DomainKind, InvalidTimedInterval, InvertedInterval, TemporalInterval, TemporalUpper,
-    TimedInterval,
+    TimedInterval, TimedIntervalError,
 };
 use filament_semantic_value::identity_limits::{IdentityLimits, DEFAULT_IDENTITY_INPUT_BYTES};
 use filament_semantic_value::memory::MemoryModelName;
@@ -18,6 +20,36 @@ use filament_semantic_value::provenance::OccurrenceKey;
 use filament_semantic_value::selection::ProfileSelection;
 use filament_semantic_value::temporal::{StateClauseKind, TemporalNodeId, TemporalOperator};
 use ix_trace_rs::trace;
+
+fn bounds() -> Bounds {
+    Bounds::new(
+        ValueLimits {
+            integer_bits: 1024,
+            decimal_digits: 1024,
+            scale_expansion: 1024,
+            text_input_bytes: 1024,
+            text_scalars: 1024,
+            normalized_scalars: 1024,
+            unit_edges: 1024,
+            value_occurrences: 1024,
+        },
+        Cancel::new(),
+    )
+}
+
+fn storage() -> StorageBudget {
+    StorageBudget::new(StorageClass::Workspace, 1 << 20)
+}
+
+fn whole(value: i64) -> Rational {
+    Rational::from_parts(
+        &Integer::from(value),
+        &Integer::from(1_i64),
+        &bounds(),
+        &storage(),
+    )
+    .unwrap()
+}
 
 #[trace("TC-436", "FR-097-AC-1", "FR-097-AC-9")]
 #[test]
@@ -43,7 +75,17 @@ fn domain_values_keep_structural_keys_and_exact_wire_spelling() {
         path: vec![2, 1],
     };
     assert!(local < later_path);
-    assert_eq!(local.to_string(), format!("{}/2/0", common::node(1)));
+    let (bounds, storage) = (bounds(), storage());
+    assert_eq!(
+        local.render(&bounds, &storage).unwrap(),
+        format!(
+            "{}/2/0",
+            common::node(1)
+                .to_identity_text(&bounds, &storage)
+                .unwrap()
+                .as_str()
+        )
+    );
 
     let kinds = [
         (DomainKind::Collection, "collection"),
@@ -78,9 +120,10 @@ fn step_interval_values_retain_order_and_open_end_semantics() {
 #[trace("TC-689", "FR-234-AC-2")]
 #[test]
 fn bounded_timed_intervals_validate_bounds_and_endpoint_semantics() {
-    let zero = Rational::from_integer(Integer::zero());
-    let one = Rational::from_integer(Integer::one());
-    let timed = TimedInterval::new(zero.clone(), true, one.clone(), false).unwrap();
+    let zero = whole(0);
+    let one = whole(1);
+    let (bounds, storage) = (bounds(), storage());
+    let timed = TimedInterval::new(whole(0), true, whole(1), false, &bounds, &storage).unwrap();
     assert_eq!(timed.lower(), &zero);
     assert!(timed.lower_closed());
     assert_eq!(timed.upper(), Some(&one));
@@ -88,38 +131,43 @@ fn bounded_timed_intervals_validate_bounds_and_endpoint_semantics() {
     assert!(timed.is_bounded());
     assert!(!timed.is_whole());
     assert!(!timed.is_punctual());
-    assert!(timed.contains(&zero));
-    assert!(!timed.contains(&one));
-    assert!(!timed.reaches(&one));
+    assert!(timed.contains(&zero, &bounds, &storage).unwrap());
+    assert!(!timed.contains(&one, &bounds, &storage).unwrap());
+    assert!(!timed.reaches(&one, &bounds, &storage).unwrap());
     assert_eq!(
-        TimedInterval::new(one.clone(), false, one.clone(), true),
-        Err(InvalidTimedInterval::EmptyOpenEnd)
+        TimedInterval::new(whole(1), false, whole(1), true, &bounds, &storage),
+        Err(TimedIntervalError::Invalid(
+            InvalidTimedInterval::EmptyOpenEnd
+        ))
     );
     assert_eq!(
-        TimedInterval::new(one.clone(), true, zero, true),
-        Err(InvalidTimedInterval::Inverted)
+        TimedInterval::new(whole(1), true, whole(0), true, &bounds, &storage),
+        Err(TimedIntervalError::Invalid(InvalidTimedInterval::Inverted))
     );
 }
 
 #[trace("TC-2623", "FR-943-AC-1")]
 #[test]
 fn timed_intervals_keep_the_open_upper_end() {
-    let zero = Rational::from_integer(Integer::zero());
-    let one = Rational::from_integer(Integer::one());
+    let _zero = whole(0);
+    let one = whole(1);
+    let (bounds, storage) = (bounds(), storage());
     assert_eq!(
-        TimedInterval::unbounded(Rational::from_integer(Integer::from(-1_i64)), true),
-        Err(InvalidTimedInterval::NegativeLower)
+        TimedInterval::unbounded(whole(-1), true, &bounds),
+        Err(TimedIntervalError::Invalid(
+            InvalidTimedInterval::NegativeLower
+        ))
     );
-    let unbounded = TimedInterval::unbounded(one.clone(), false).unwrap();
+    let unbounded = TimedInterval::unbounded(whole(1), false, &bounds).unwrap();
     assert_eq!(unbounded.lower(), &one);
     assert!(!unbounded.lower_closed());
     assert_eq!(unbounded.upper(), None);
     assert!(!unbounded.upper_closed());
     assert!(!unbounded.is_bounded());
-    assert!(!unbounded.contains(&one));
-    assert!(unbounded.contains(&Rational::from_integer(Integer::from(2_u64))));
-    assert!(unbounded.reaches(&one));
-    assert!(TimedInterval::unbounded(zero.clone(), true)
+    assert!(!unbounded.contains(&one, &bounds, &storage).unwrap());
+    assert!(unbounded.contains(&whole(2), &bounds, &storage).unwrap());
+    assert!(unbounded.reaches(&one, &bounds, &storage).unwrap());
+    assert!(TimedInterval::unbounded(whole(0), true, &bounds)
         .unwrap()
         .is_whole());
 }
@@ -163,31 +211,46 @@ fn identity_limits_keep_the_published_default_and_caller_bound() {
 #[test]
 fn occurrence_keys_distinguish_node_role_and_ordinal() {
     let node = common::node(9);
-    let origin = Origin::new(Role::new("expression"), 2);
+    let (bounds, storage) = (bounds(), storage());
+    let role = |name: &str| Role::construct(name.to_owned(), &bounds, &storage).unwrap();
+    let origin_of = |name: &str, ordinal: u64| {
+        Origin::construct(role(name), ordinal, &bounds, &storage).unwrap()
+    };
+    let origin = origin_of("expression", 2);
     let occurrence = OccurrenceKey::new(node.clone(), origin.clone());
     assert_eq!(occurrence.node(), &node);
     assert_eq!(occurrence.origin(), &origin);
     assert_eq!(occurrence, OccurrenceKey::new(node.clone(), origin));
-    assert_eq!(occurrence.to_string(), format!("({}, expression, 2)", node));
-    assert_ne!(
-        occurrence,
-        OccurrenceKey::new(common::node(10), Origin::new(Role::new("expression"), 2))
+    assert_eq!(
+        occurrence.render(&bounds, &storage).unwrap(),
+        format!(
+            "({}, expression, 2)",
+            node.to_identity_text(&bounds, &storage).unwrap().as_str()
+        )
     );
     assert_ne!(
         occurrence,
-        OccurrenceKey::new(node.clone(), Origin::new(Role::new("reference"), 2))
+        OccurrenceKey::new(common::node(10), origin_of("expression", 2))
     );
     assert_ne!(
         occurrence,
-        OccurrenceKey::new(node.clone(), Origin::new(Role::new("expression"), 3))
+        OccurrenceKey::new(node.clone(), origin_of("reference", 2))
+    );
+    assert_ne!(
+        occurrence,
+        OccurrenceKey::new(node.clone(), origin_of("expression", 3))
     );
     assert_eq!(
-        OccurrenceKey::generated(node.clone()).origin(),
-        &Origin::new(Role::new("generated"), 0)
+        OccurrenceKey::generated(node.clone(), &bounds, &storage)
+            .unwrap()
+            .origin(),
+        &origin_of("generated", 0)
     );
     assert_eq!(
-        OccurrenceKey::declaration(node).origin(),
-        &Origin::new(Role::new("declaration"), 0)
+        OccurrenceKey::declaration(node, &bounds, &storage)
+            .unwrap()
+            .origin(),
+        &origin_of("declaration", 0)
     );
 }
 

@@ -36,13 +36,12 @@ a configured environment limit, and canonical identity-preimage allocation.
    construction; it SHALL retain the existing key order and lookup results.
 2. When a fallible storage reservation during type-environment admission fails
    because allocation is denied, the admission SHALL
-   return a distinct allocation member of `EnvironmentFailure`. It SHALL
-   preserve the actual request passed to that reservation in its native unit
-   (bytes or additional elements), with the unit identified. The admission SHALL
+   return the kernel `Stop::Physical(Allocation { requested_bytes })`. It SHALL
+   report the byte size of the refused request, never an element count. The admission SHALL
    measure that request at the failing boundary without deriving it from a
    configured limit, current collection length, or unrelated allocation.
 3. If arithmetic needed to size or represent a reservation overflows, then
-   admission SHALL return a distinct capacity/size failure rather than label
+   admission SHALL return `Stop::Physical(Capacity)` rather than label
    it a measured allocator denial. Any conversion to bytes SHALL use checked
    arithmetic; a failed conversion SHALL preserve its own overflow reason.
 4. When admission stops for either storage failure, the environment SHALL
@@ -50,21 +49,21 @@ a configured environment limit, and canonical identity-preimage allocation.
    attempt with the same declarations after removing the denial SHALL produce
    the same complete environment as an attempt with no prior denial.
 5. A storage failure SHALL NOT be converted into `InvalidDeclaration`,
-   `EnvironmentLimitKind::WorkUnits`, `EnvironmentLimitKind::AncestorSteps`,
+   `EnvironmentLimitKind::AncestorSteps`,
    `IdentityRefusal::Allocation`, cancellation, or a checked-invariant cause.
-   Existing budget and input failures SHALL retain their original typed
-   fields and charge points. Any public helper that projects
-   `EnvironmentFailure` SHALL retain the new storage cases as distinct typed
+   Existing ceiling and input failures SHALL retain their original typed
+   fields. Any public helper that projects
+   `EnvironmentError` SHALL retain the storage stops as distinct typed
    outcomes rather than manufacture a limit or declaration refusal.
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 | --- | --- | --- |
-| FR-108-AC-1 | At an actual fallible registry, index, or traversal reservation boundary after the storage redesign, an injected allocator denial returns the allocation member of `EnvironmentFailure` with the exact request amount and its byte or additional-element unit. No configured bound, setting, or declaration cause is present. The same declaration set admits when the denial is removed. | Test |
-| FR-108-AC-2 | A reservation-size arithmetic or representation overflow returns a distinct capacity/size failure and is never reported as a measured allocator denial. A representable request preserves its original amount and unit through checked conversion where conversion is needed. | Test |
+| FR-108-AC-1 | At an actual fallible registry, index, or traversal reservation boundary after the storage redesign, an injected allocator denial returns `Stop::Physical(Allocation)` with the byte size of the request. No configured bound, setting, or declaration cause is present. The same declaration set admits when the denial is removed. | Test |
+| FR-108-AC-2 | A reservation-size arithmetic or representation overflow returns a distinct capacity/size failure and is never reported as a measured allocator denial. A representable request reports the requested size in bytes through checked conversion. | Test |
 | FR-108-AC-3 | Denial during descriptor, index, key-join, or traversal construction exposes no partly admitted environment. Retrying the same declarations after removing the denial yields the complete deterministic registry and member links. | Test |
-| FR-108-AC-4 | The existing exact `work_units` and `ancestor_steps` N-1/N controls retain their original limit kind, configured bound, and counter; invalid declarations, cancellation, canonical `IdentityRefusal::Allocation`, and released checked-invariant causes retain their established classifications. | Test |
+| FR-108-AC-4 | The existing exact `ancestor_steps` N-1/N control retains its limit kind, configured bound and counter; invalid declarations, cancellation, canonical `IdentityRefusal::Allocation`, and released checked-invariant causes retain their established classifications. | Test |
 | FR-108-AC-5 | Every allocation-bearing growth path reachable from authored declarations during environment admission uses fallible construction and the new carrier; no ordinary `BTreeMap`/`BTreeSet` insertion, allocating clone, `Arc::new`, or unchecked vector growth remains on those paths. The replacement retains deterministic key order, lookup results, and work accounting. | Inspection |
 
 ## Dependencies
@@ -74,13 +73,13 @@ a configured environment limit, and canonical identity-preimage allocation.
   or an outcome for this carrier. QSL-678 owns specification of the caller's
   public resource payload and its criterion and test case. The intended
   downstream outcome is distinct from malformed input, configured-budget
-  exhaustion, and cancellation, with no evaluation or evaluation charge
+  exhaustion, and cancellation, with no evaluation
   before denial. This FSV requirement does not define the FSL result shape.
 - [FSL FR-259](ix://agent-ix/filament-spec-language/FR-259) governs canonical
   identity-reader and encoder allocation failure. Its `IdentityRefusal`
   mapping does not classify registry storage failure.
 - The FSV admission carrier is limited to type-environment admission storage.
-  It does not revise union shape or member-sealing rules, scalar charge
+  It does not revise union shape or member-sealing rules, scalar limit
   points, or the released checked-invariant cause catalog.
 - FSV's current `TypeEnvironment` uses infallible tree insertion and several
   other infallible allocation sites. Those paths require a storage redesign;

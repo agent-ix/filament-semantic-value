@@ -67,10 +67,10 @@ this specification update does not claim the existing tests pass them.
   category `InternalFailure`, stage `S6a`, invariant `broken`, named values
   `[("node", "n1")]`.
 - Step 4: `absent-key` without a prefix and `value/absent-key` with it.
-- Step 5: `work_units`, `value_occurrences` and `scale_expansion` for the
-  three kernel counters; `supplied.admission_work_units`,
+- Step 5: `value_occurrences` and `scale_expansion` for the
+  two kernel counters; `supplied.admission_work_units`,
   `supplied.conversion_work_units` and `supplied.numeric_magnitude_bits` for
-  the three supplied counters, and the same two work-unit names from
+  the three supplied counters, and the same two names from
   `SuppliedPhase::field`; `limit` is `Some` for the `Limit` stop, naming
   `supplied.admission_work_units`, and `None` for the `Cancelled` stop, which
   converts to `SuppliedFailure::Stop`.
