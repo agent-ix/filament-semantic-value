@@ -1349,7 +1349,7 @@ mod tests {
         assert!(!same(&base, &closure("abc", &[1])));
 
         for cause in [CancelCause::Requested, CancelCause::Deadline] {
-            let tripped = Bounds::new(bounds().limits().clone(), Cancel::new());
+            let tripped = Bounds::new(*bounds().limits(), Cancel::new());
             tripped.cancel().cancel(cause);
             let budget = storage(1 << 30);
             let stopped = base
