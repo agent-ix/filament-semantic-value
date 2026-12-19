@@ -10,7 +10,6 @@ use crate::scratch::Scratch;
 use alloc::boxed::Box;
 #[cfg(test)]
 use alloc::vec;
-#[cfg(test)]
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -231,10 +230,35 @@ impl IdentifiedUnit {
     /// The kernel stop of the caller's bounds; no copied byte stays reserved.
     #[implements("FR-137-AC-4", "FR-137-AC-5")]
     pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        self.copy_in(&Scratch::new(bounds, storage))
+    }
+
+    /// Copy every unit of `units` under one lease, so the bytes live at once
+    /// are the sum of the copies and the result vector.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds or storage budget; no copied byte
+    /// stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy_all(
+        units: &[Self],
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Vec<Self>, Stop> {
         let scratch = Scratch::new(bounds, storage);
+        let mut copied = scratch.vector(units.len())?;
+        for unit in units {
+            let unit = unit.copy_in(&scratch)?;
+            scratch.push(&mut copied, unit)?;
+        }
+        Ok(copied)
+    }
+
+    fn copy_in(&self, scratch: &Scratch<'_>) -> Result<Self, Stop> {
         Ok(Self {
             id: scratch.unit_id(&self.id)?,
-            unit: self.unit.copy(&scratch)?,
+            unit: self.unit.copy(scratch)?,
         })
     }
 

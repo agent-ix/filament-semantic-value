@@ -529,3 +529,45 @@ fn a_cancelled_environment_copy_is_the_observed_cause() {
         assert_eq!(storage.live(), 0);
     }
 }
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn copying_all_units_holds_every_copy_at_once() {
+    const COUNT: usize = 16;
+    let bounds = common::bounds();
+    let unit = identified_units().remove(0);
+    let one = admitting_bound(|s| {
+        IdentifiedUnit::checked_copy_all(std::slice::from_ref(&unit), &bounds, s)
+    });
+    let units: Vec<IdentifiedUnit> = (0..COUNT)
+        .map(|_| unit.checked_copy(&bounds, &common::storage()).unwrap())
+        .collect();
+    let all = admitting_bound(|s| IdentifiedUnit::checked_copy_all(&units, &bounds, s));
+    assert!(
+        all >= COUNT as u64 * one,
+        "the bound {all} for {COUNT} units covers {COUNT} single-unit bounds of {one}"
+    );
+    let storage = common::storage();
+    assert_eq!(
+        IdentifiedUnit::checked_copy_all(&units, &bounds, &storage).unwrap(),
+        units
+    );
+    assert_eq!(storage.live(), 0);
+}
+
+#[trace("FR-137-AC-5")]
+#[test]
+fn a_cancelled_copy_of_all_units_is_the_observed_cause() {
+    let cancel = filament_exact::Cancel::new();
+    cancel.cancel(CancelCause::Deadline);
+    let bounds = common::bounds_with(&cancel);
+    let storage = common::storage();
+    let units = identified_units();
+    assert_eq!(
+        IdentifiedUnit::checked_copy_all(&units, &bounds, &storage).unwrap_err(),
+        Stop::Cancelled {
+            cause: CancelCause::Deadline
+        }
+    );
+    assert_eq!(storage.live(), 0);
+}
