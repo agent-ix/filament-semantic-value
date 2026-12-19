@@ -223,6 +223,21 @@ impl IdentifiedUnit {
         Ok(unit.identify(limits, scratch)?.map(|id| Self { id, unit }))
     }
 
+    /// Copy this identified unit under the caller's bounds and storage
+    /// budget. The id is kept as computed; it is not identified again.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds; no copied byte stays reserved.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        Ok(Self {
+            id: scratch.unit_id(&self.id)?,
+            unit: self.unit.copy(&scratch)?,
+        })
+    }
+
     /// The unit's kernel id.
     pub fn id(&self) -> UnitId {
         self.id.clone()

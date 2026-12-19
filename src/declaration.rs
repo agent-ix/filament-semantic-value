@@ -1506,6 +1506,35 @@ fn try_extend_clone<T: Clone>(
     Ok(())
 }
 
+/// Copy `source` element by element, each growth reserved under `scratch`.
+fn copy_vec<T, U>(
+    source: &[T],
+    scratch: &Scratch<'_>,
+    mut copy: impl FnMut(&T) -> Result<U, Stop>,
+) -> Result<Vec<U>, Stop> {
+    let mut copied = scratch.vector(source.len())?;
+    for item in source {
+        let item = copy(item)?;
+        scratch.push(&mut copied, item)?;
+    }
+    Ok(copied)
+}
+
+/// Copy an ordered index entry by entry in its own key order.
+fn copy_index<K: Ord, V, K2: Ord, V2>(
+    source: &OrderedIndex<K, V>,
+    scratch: &Scratch<'_>,
+    mut key: impl FnMut(&K) -> Result<K2, Stop>,
+    mut value: impl FnMut(&V) -> Result<V2, Stop>,
+) -> Result<OrderedIndex<K2, V2>, Stop> {
+    let mut entries = scratch.vector(source.entries.len())?;
+    for (k, v) in &source.entries {
+        let entry = (key(k)?, value(v)?);
+        scratch.push(&mut entries, entry)?;
+    }
+    Ok(OrderedIndex { entries })
+}
+
 fn try_clone_field_ref(value: &FieldRef, scratch: &Scratch<'_>) -> Result<FieldRef, Stop> {
     Ok(FieldRef {
         owner: scratch.effective(&value.owner)?,
@@ -2199,6 +2228,89 @@ impl TypeEnvironment {
             scratch.push(&mut all_objects, declaration)?;
         }
         Ok(Self::bounded(all_composites, all_objects, limits, bounds, storage)?.with_units(table))
+    }
+
+    /// Copy this environment, its declarations, derived indexes and units,
+    /// under the caller's bounds and storage budget.
+    ///
+    /// The copy reproduces the admitted state as held; it re-runs no
+    /// admission, so it refuses nothing a copy of an admitted environment
+    /// could not.
+    ///
+    /// # Errors
+    ///
+    /// The kernel stop of the caller's bounds or storage budget; no copied
+    /// byte stays reserved after a failure.
+    #[implements("FR-137-AC-4", "FR-137-AC-5")]
+    pub fn checked_copy(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<Self, Stop> {
+        let scratch = Scratch::new(bounds, storage);
+        Ok(Self {
+            composites: copy_index(
+                &self.composites,
+                &scratch,
+                |k| scratch.node(k),
+                |v| v.copy_in(&scratch),
+            )?,
+            composite_ancestry: copy_index(
+                &self.composite_ancestry,
+                &scratch,
+                |k| scratch.node(k),
+                |v| copy_vec(v, &scratch, |n| scratch.node(n)),
+            )?,
+            object_types: copy_index(
+                &self.object_types,
+                &scratch,
+                |k| scratch.effective(k),
+                |v| v.copy_in(&scratch),
+            )?,
+            ancestry: Ancestry {
+                positions: copy_index(
+                    &self.ancestry.positions,
+                    &scratch,
+                    |k| scratch.effective(k),
+                    |v| Ok(*v),
+                )?,
+                ancestors: copy_vec(&self.ancestry.ancestors, &scratch, |row| {
+                    copy_vec(row, &scratch, |p| Ok(*p))
+                })?,
+            },
+            effective: copy_index(
+                &self.effective,
+                &scratch,
+                |k| scratch.effective(k),
+                |v| copy_vec(v, &scratch, |p| Ok(*p)),
+            )?,
+            attribute_slots: copy_vec(&self.attribute_slots, &scratch, |slot| {
+                Ok(AttributeSlot {
+                    owner: scratch.effective(&slot.owner)?,
+                    field_index: slot.field_index,
+                    members: copy_vec(&slot.members, &scratch, |p| Ok(*p))?,
+                    identity: slot.identity,
+                })
+            })?,
+            field_keys: copy_vec(&self.field_keys, &scratch, |(owner, index)| {
+                Ok((scratch.effective(owner)?, *index))
+            })?,
+            units: self.units.copy_in(&scratch)?,
+            union_members: copy_index(
+                &self.union_members,
+                &scratch,
+                |(node, variant)| Ok((scratch.node(node)?, scratch.variant(variant)?)),
+                |v| Ok(*v),
+            )?,
+            union_keys: copy_index(
+                &self.union_keys,
+                &scratch,
+                |k| scratch.node(k),
+                |v| scratch.node(v),
+            )?,
+            union_handles: copy_index(
+                &self.union_handles,
+                &scratch,
+                |k| scratch.node(k),
+                |v| scratch.node(v),
+            )?,
+        })
     }
 
     /// Begin admission for FSL's model assembly under the same limits and
