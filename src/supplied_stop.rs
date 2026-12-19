@@ -139,8 +139,6 @@ pub enum SuppliedLimitKind {
     AdmissionWorkUnits,
     /// H: cumulative conversion helper events.
     ConversionWorkUnits,
-    /// FR-098's converted nodes C, bounded by `work_units`.
-    WorkUnits,
     /// The semantic occurrence count, bounded by `value_occurrences`.
     ValueOccurrences,
     /// A decimal quantity magnitude's power-of-ten expansion, bounded by
@@ -158,7 +156,6 @@ impl SuppliedLimitKind {
         match self {
             Self::AdmissionWorkUnits => ADMISSION_WORK_UNITS,
             Self::ConversionWorkUnits => CONVERSION_WORK_UNITS,
-            Self::WorkUnits => "work_units",
             Self::ValueOccurrences => "value_occurrences",
             Self::ScaleExpansion => "scale_expansion",
             Self::NumericMagnitudeBits => NUMERIC_MAGNITUDE_BITS,
