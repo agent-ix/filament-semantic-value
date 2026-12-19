@@ -56,12 +56,10 @@ identity and no value; both belong to QExact.
 
 ## Behavior
 
-1. **Map in the IEEE containment walk.** `contains_ieee`, in its plain and its
-   metered form, SHALL descend a `Map` link to its value type `V`, so
+1. **Map in the IEEE containment walk.** `contains_ieee` SHALL descend a `Map` link to its value type `V`, so
    `contains_ieee` is true for a `Float32` or `Float64` reached through any
    number of `Option`, `Collection` and `Map` links, including
-   `Option<Map<Text, Float64>>`. The metered form charges and reserves for a
-   `Map` link exactly as for a `Collection` link.
+   `Option<Map<Text, Float64>>`. A `Map` link is treated exactly as a `Collection` link.
 2. **Map is not refused for IEEE content.** `filament-semantic-value` SHALL NOT
    refuse in its declaration type-refusal walk a `Map` whose value type contains `Float32` or `Float64`.
    `Map<Text, Float64>` is a valid declared type. QSpec FR-149 admits
@@ -71,15 +69,13 @@ identity and no value; both belong to QExact.
    contains both a `Map` and an IEEE float at any depth. A `Set` or `Bag`
    whose element is a map over floats therefore remains refused.
 3. **Map in the declaration type-refusal walk.** `filament-semantic-value` SHALL,
-   in its type-refusal walk, plain and metered, push a `Map` link's value type and apply every refusal to
+   in its type-refusal walk push a `Map` link's value type and apply every refusal to
    it that it applies inside `Option` and `Collection`: a `Population` inside a
    map's value type is refused `OperatorIneligible`; an unknown `Composite` is
    refused `UnknownDeclaration`; a `Reference` whose target is not a model
-   object type is refused `Type(TypeMismatch)`. `filament-semantic-value` SHALL give the plain and
-   metered walks the same cause and the same first cause.
+   object type is refused `Type(TypeMismatch)`. `filament-semantic-value` SHALL report the same first cause as before.
 4. **Map in the union-link and cycle-edge walks.** The union-member position
-   walk SHALL descend a `Map` link to its value type, charging one unit per
-   link as for `Option` and `Collection`. The cycle-edge walk SHALL descend a
+   walk SHALL descend a `Map` link to its value type, polling cancellation once per link as for `Option` and `Collection`. The cycle-edge walk SHALL descend a
    `Map` link to its value type and keep every `Composite` reached through it
    as a recursion edge. A `Map` link's escape follows its bound as a
    `Collection` link's does: the descent is escaping when the inherited
@@ -90,7 +86,7 @@ identity and no value; both belong to QExact.
    empty is therefore accepted, and one whose only cycle passes through
    `Map<Text, Self>[1, n]` is refused as a non-escaping cycle.
 5. **BoundedQuantity is a leaf in every declaration walk.** `contains_ieee`
-   (plain and metered), the type-refusal walk (plain and metered), the
+   , the type-refusal walk, the
    union-link walk and the cycle-edge walk SHALL treat `BoundedQuantity` as a
    leaf that has no nested type, is not IEEE, is never refused, and adds no
    edge, exactly as `Quantity(U)`. A unit named by a `BoundedQuantity` is not
@@ -208,8 +204,7 @@ identity and no value; both belong to QExact.
     the result; a completed `true` continues the walk and a completed `false`
     returns the established invalid-type cause at the link locus. Cancellation
     keeps the original cause. The comparison never falls through to unmeasured
-    `ValueType` equality, charges the initiating event once, adds no evaluator
-    debit, and adds no logical event for a measure or comparison step.
+    `ValueType` equality, counts the initiating event once, and adds no logical event for a measure or comparison step.
 13. **Wildcards are not an implementation.** Every `ValueType` match this
     requirement names SHALL list `Map` and `BoundedQuantity` explicitly where
     the behaviour above is not that of an existing arm, so that a future
@@ -222,10 +217,10 @@ identity and no value; both belong to QExact.
 
 | ID | Criteria | Verification |
 | --- | --- | --- |
-| FR-127-AC-1 | `contains_ieee` and its metered form return true for `Map<Text, Float64>`, `Option<Map<Text, Float32>>`, `Map<Text, Option<Sequence<Float64>>>` and a record field of such a type, and false for `Map<Text, Integer>`, `Map<Text, BoundedQuantity>` and a map of a record without a float. The metered form's charge for a `Map` link equals its charge for the corresponding `Collection` link. | Test (TC-927) |
-| FR-127-AC-2 | Declaring a record field of type `Map<Text, Float64>`, `Option<Map<Text, Float32>>` and `Sequence<Map<Text, Float64>>` is accepted in plain and metered declaration admission, while `Set<Map<Text, Float64>>` is refused `OperatorIneligible` because its element type contains both a `Map` and an IEEE float. | Test (TC-927) |
-| FR-127-AC-3 | A `Map` whose value type is `Population`, `Option<Population>` or `Sequence<Population>` is refused `OperatorIneligible`; one whose value type is an unregistered `Composite` is refused `UnknownDeclaration` with that key; one whose value type is a `Reference` to a non-object type is refused `Type(TypeMismatch)`; each in the plain and the metered walk with the same cause, and the same type inside `Option` and `Collection` gives the same cause. | Test (TC-927) |
-| FR-127-AC-4 | A union member position of `Map<Text, Integer>`, `Option<Map<Text, Composite>>` and `Map<Text, Map<Text, Boolean>>` is walked to its leaf without error, charging one unit per link; a work budget one unit below that charge stops with the established work limit. | Test (TC-927) |
+| FR-127-AC-1 | `contains_ieee` returns true for `Map<Text, Float64>`, `Option<Map<Text, Float32>>`, `Map<Text, Option<Sequence<Float64>>>` and a record field of such a type, and false for `Map<Text, Integer>`, `Map<Text, BoundedQuantity>` and a map of a record without a float. | Test (TC-927) |
+| FR-127-AC-2 | Declaring a record field of type `Map<Text, Float64>`, `Option<Map<Text, Float32>>` and `Sequence<Map<Text, Float64>>` is accepted in declaration admission, while `Set<Map<Text, Float64>>` is refused `OperatorIneligible` because its element type contains both a `Map` and an IEEE float. | Test (TC-927) |
+| FR-127-AC-3 | A `Map` whose value type is `Population`, `Option<Population>` or `Sequence<Population>` is refused `OperatorIneligible`; one whose value type is an unregistered `Composite` is refused `UnknownDeclaration` with that key; one whose value type is a `Reference` to a non-object type is refused `Type(TypeMismatch)`; and the same type inside `Option` and `Collection` gives the same cause. | Test (TC-927) |
+| FR-127-AC-4 | A union member position of `Map<Text, Integer>`, `Option<Map<Text, Composite>>` and `Map<Text, Map<Text, Boolean>>` is walked to its leaf without error, polling cancellation once per link; a pre-cancelled handle stops at the first link with the recorded cause. | Test (TC-927) |
 | FR-127-AC-5 | A record that refers to itself only through `Map<Text, Self>` and through `Map<Text, Self>[0, 4]` is accepted; one that refers to itself only through `Map<Text, Self>[1, 4]` is refused as a non-escaping cycle, as `Sequence<Self>[1, 4]` is; `Option<Map<Text, Self>[1, 4]>` is accepted because the `Option` escapes; and a named edge reached through a map keeps its recorded name. | Test (TC-927) |
 | FR-127-AC-6 | `BoundedQuantity` over a unit, bounded and unbounded and inverted, is accepted as a record field, an `Option` payload, a `Collection` element and a `Map` value; `contains_ieee` is false for each; it adds no cycle edge; it is never refused; and a `BoundedQuantity` equal to itself is admitted by `admits_equality_conversion`. The conversions in and out of a bounded type are the subject of AC-13. | Test (TC-927) |
 | FR-127-AC-7 | `integer_source_admits` returns false for `Int[0, 10]` against a `Map<Text, Integer>` target and against a `BoundedQuantity` target, and the existing rows for the other targets are unchanged. | Test (TC-927) |
@@ -233,7 +228,7 @@ identity and no value; both belong to QExact.
 | FR-127-AC-9 | At `BoundedQuantity` over `U` with bounds `[0, 100]`, membership admits quantities in `U` of magnitude 0, 50 and 100, and refuses magnitude -1 and 101 with cause `Payload`, a magnitude-50 quantity in another unit with cause `Type`, and a text, boolean and option value with cause `Kind`; with `[None, 100]` and `[0, None]` the open side admits any magnitude; with inverted `[5, 3]` every value refuses; the event count at each is one `ValueVisit`. | Test (TC-927) |
 | FR-127-AC-10 | In supplied membership, an `Option` value whose retained payload type is a `Map` type against an expected `Option` of an equal `Map` type is admitted; against an expected `Map` with a different bound (including `None` against `Some(0, max)`), a different value type, or a `Collection` of the same element, it is invalid type at the compared link. With a numeric `Int` value type inside the map the comparison takes its own `TypeLinkComparison` event per pair, uses the configured numeric bound, and returns `UnsupportedHelper::NumericDomain` when none is configured, as for the same `Int` inside a `Collection`. | Test (TC-927) |
 | FR-127-AC-11 | An `Option` value whose retained payload type is a `BoundedQuantity` is admitted against an expected equal `BoundedQuantity` and refused invalid type against one differing only in unit, only in minimum, only in maximum, or only in bound presence, and against `Quantity(U)`, the bound comparison following Behavior 12 and AC-17. | Test (TC-927) |
-| FR-127-AC-12 | Inspection verifies that these `ValueType` matches name `Map` and `BoundedQuantity` explicitly or are pinned by AC-8 and AC-9 where the generic arm already gives the behaviour: in `src/declaration.rs` the union-link descent, plain and metered `contains_ieee`, plain and metered type-refusal walks, cycle-edge walk, `integer_source_admits`, `admits_equality_conversion`, `check_equality_in`'s schedule selection, `TypeEnvironment::same_type` and `TypeEnvironment::runtime_type`; and in `src/declaration/membership.rs` `leaf_cause`, `same_type_walk` and `admit_occurrence`. | Inspection |
+| FR-127-AC-12 | Inspection verifies that these `ValueType` matches name `Map` and `BoundedQuantity` explicitly or are pinned by AC-8 and AC-9 where the generic arm already gives the behaviour: in `src/declaration.rs` the union-link descent, `contains_ieee`, the type-refusal walk, cycle-edge walk, `integer_source_admits`, `admits_equality_conversion`, `check_equality_in`'s schedule selection, `TypeEnvironment::same_type` and `TypeEnvironment::runtime_type`; and in `src/declaration/membership.rs` `leaf_cause`, `same_type_walk` and `admit_occurrence`. | Inspection |
 | FR-127-AC-13 | `admits_equality_conversion` admits `BoundedQuantity(U, [0, 10])`, `BoundedQuantity(U, [None, None])` and inverted `BoundedQuantity(U, [5, 3])` to `Quantity(U)`; admits `BoundedQuantity(U, bounds)` to `Quantity(V)` exactly when `Quantity(U)` to `Quantity(V)` is admitted and refuses it when it is not or when either unit is unresolved; admits a bounded type to an equal bounded type (identity) and refuses it to a bounded type over the same unit with different bounds; refuses `Quantity(U)` to `BoundedQuantity(U, bounds)`; and the conversion never consults the bounds, so it admits the same rows for bounds that no value satisfies. | Test (TC-927) |
 | FR-127-AC-14 | `check_equality_in` refuses `OperatorIneligible` an equality whose operand is `Map<Text, Integer>` against an equal `Map<Text, Integer>`, `Option<Map<Text, Boolean>>`, `Sequence<Map<Text, Boolean>>`, and a record whose field is a map, and one whose conversion target contains a map; with no schedule selected and no unit resolved. | Test (TC-927) |
 | FR-127-AC-15 | `check_equality_in` over `BoundedQuantity(U, [0, 10])` against `BoundedQuantity(U, [0, 10])`, against `BoundedQuantity(U, [5, 20])`, against `BoundedQuantity(U, [11, 5])` and against `Quantity(U)` selects `EqualitySchedule::Quantity`; against a quantity of another unit of the same dimension it refuses `DistinctUnits`, of another dimension `IncompatibleDimensions`, and over an unresolved unit `TypeMismatch`; evaluating it on `50 U` against `3 U` compares exact values and ignores the bounds; `Option<BoundedQuantity(U, [0, 10])>` against `Option<BoundedQuantity(U, [0, 10])>` is accepted by the plan schedule, while it against `Option<Quantity(U)>`, against `Option<BoundedQuantity(U, [0, 20])>` and against `Option<BoundedQuantity(V, [0, 10])>` refuses `TypeMismatch`, as do the same pairs in a `Sequence` element. Records carrying those field pairs are distinct record types and refuse `TypeMismatch` by declaration-key identity (`same_type` on `Composite` compares keys; QExact FR-376 decides composite values of different declarations by key alone), while one record type against itself selects the plan schedule: within one type environment a composite key has one declaration, so the equality check never compares field types, and a field's own bound compatibility is enforced at the `Option` and `Sequence` level wherever `same_type` descends. | Test (TC-927) |

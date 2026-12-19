@@ -52,4 +52,4 @@ that can reach the new failure uses the carrier.
 
 Planned for the IR-713 implementation. FSL's consumer test and criterion are
 owned in `agent-ix/filament-spec-language` under FR-082; this FSV test case does
-not claim to verify FSL evaluation or charge behavior.
+not claim to verify FSL evaluation behavior.

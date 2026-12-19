@@ -86,7 +86,7 @@ retain strict declaration checking.
    the caller-side precondition: it follows all required variance and
    refinement checks after actual checked clause and fact admission, every
    owning writer lineage, the all-model conformance barrier, and full
-   failure collection under the same meter. Any FSV
+   failure collection under the same bounds. Any FSV
    declaration or resource failure reached during completion SHALL retain its
    original typed result. FSV SHALL NOT treat the FSL verdict as permission
    to skip effective-slot, lineage, name, or value-type safety checks.

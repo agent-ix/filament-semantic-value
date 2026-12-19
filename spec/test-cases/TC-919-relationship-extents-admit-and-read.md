@@ -175,8 +175,8 @@ FR-119-AC-1 through FR-119-AC-26. This is a planned FSV counterpart of
    manifest fields, no `resolve` on `PartialPopulationRows`, and no conversion
    of partial rows into a closed manifest. Check read-only accessors for state,
    rows in `P` order, `source_rows` and stop. Use read instrumentation and
-   structural clones to check equal repeated results, zero allocations and
-   charges, and no mutation across `complete`, `targets`, `sources` and
+   structural clones to check equal repeated results, zero allocations
+   and no mutation across `complete`, `targets`, `sources` and
    `resolve`. Inspect read signatures and bodies for no object-field, population
    member-list, path, clock or global access, and allocation-free reads. Inspect
    that only the transient manifest types borrow the environment. Inspect

@@ -32,7 +32,7 @@ declaration admission and semantic evaluation.
 
 1. The supplied-membership interface SHALL borrow the expected type and value
    and accept the caller's mutable budget and cancellation handle without an
-   evaluation `Meter`. Nested calls and subsequent arguments in the same
+   evaluation context. Nested calls and subsequent arguments in the same
    supplied-admission invocation SHALL reuse that budget and handle. The traversal SHALL NOT instantiate a replacement budget or cancellation handle.
 2. When a logical event below is requested, the traversal SHALL poll the original
    cancellation handle and request one unit from its supplied-membership
@@ -77,7 +77,7 @@ declaration admission and semantic evaluation.
    configured ceiling, successful cumulative spend, next requested amount and
    logical event/locus. Cancellation SHALL have its own typed classification.
    Invalid input SHALL retain its membership cause and locus. The supplied-membership interface SHALL NOT project these results as an
-   evaluated `FunctionCall`, authored-declaration failure, or fabricated semantic charge.
+   evaluated `FunctionCall`, authored-declaration failure, or fabricated semantic result.
 8. When traversal-worklist storage growth is requested, the traversal SHALL use fallible
    reservation and checked size arithmetic. An actual allocator denial SHALL
    retain the request and its native byte/additional-element unit; overflow SHALL have a distinct capacity/size classification. A stopped traversal SHALL publish no partial admission result.
@@ -132,7 +132,7 @@ caller/admission input bound and the helper operation it constrains.
 | FR-109-AC-3 | Cancellation through the caller's original handle stops the next permitted response boundary with typed cancellation, no further traversal events and no replacement handle. Cancellation is not reported as work exhaustion or invalid input. | Test |
 | FR-109-AC-4 | Invalid kind/type and member/payload failures permitted by the owning supported-family contracts return their typed membership cause and locus, never a partial admission. Released nested construction custody is preserved; a helper cannot manufacture extra payload visits. | Test |
 | FR-109-AC-5 | An actual fallible supplied-worklist reservation denial reports its measured request and native unit; checked-size overflow has its own classification. Neither becomes a traversal limit, declaration-storage failure or invalid value. Retry after removing the denial yields the same membership outcome. | Test |
-| FR-109-AC-6 | The supplied-membership path in `src/supplied_membership.rs` charges each reachable logical event once to the caller's cumulative supplied-admission budget and passes the original budget and cancellation handle through shared helpers. It neither debits a conversion budget nor constructs an evaluation meter or evaluated `FunctionCall` result. A denied event retains the successful supplied spend and its typed admission locus. | Test |
+| FR-109-AC-6 | The supplied-membership path in `src/supplied_membership.rs` charges each reachable logical event once to the caller's cumulative supplied-admission budget and passes the original budget and cancellation handle through shared helpers. It neither debits a conversion budget nor constructs an evaluation context or evaluated `FunctionCall` result. A denied event retains the successful supplied spend and its typed admission locus. | Test |
 | FR-109-AC-7 | Each claimed supported helper path has a source-backed input bound, finite comparison/arithmetic and temporary-storage bound, cancellation response boundary and fallible storage route where needed. Decimal caller qualification establishes admitted `B >= max(bits(c), bits(lo), bits(hi))` and `S >=` the actual alignment shift and uses the authoritative fallible kernel helper; the implemented union path still requires inspection of its helper premises. Logical-event totals alone do not establish helper premises. | Inspection |
 | FR-109-AC-8 | An integrated Decimal membership call at its owning value-visit event preserves one cumulative supplied budget and original cancellation handle. With source-backed `B,S`, reachable inclusive membership, nonmembership, N/N-1 and cancellation retain the owning phase/locus without a fifth helper event, per-limb debit or partial admission. A separate FSV projection test passes constructed typed kernel capacity and allocation failures through the same production error mapping and checks their distinct supplied-admission causes and rooted locus; actual kernel failure mechanisms are verified by exact-kernel TC-920, not claimed reachable through the public FSV call. A caller lacking either admitted bound does not claim Decimal support or choose a numeric default. | Test |
 | FR-109-AC-9 | At the process arena-ID boundary, the last issuable identifier creates one ordinary arena and the next and later requests return the same one-unit `ArenaIdentifiers` capacity error without reusing an ID. The supplied-run constructor maps that error to admission phase with zero consumed work and no parameter, event or locus; no run, arena or token escapes. An internal counter-controlled test exercises the production construction and mapping paths without mutating the process counter or claiming a public exhaustion trigger. | Test |
@@ -146,13 +146,13 @@ caller/admission input bound and the helper operation it constrains.
 - [FSL FR-321](ix://agent-ix/filament-spec-language/FR-321) owns public supplied
   union admission; [FSL FR-322](ix://agent-ix/filament-spec-language/FR-322) owns
   semantic evaluation. The event/API contract must align with QSL-681 before
-  consumer implementation; evaluation's existing charge schedule is unchanged.
+  consumer implementation.
 - [FSL FR-098](ix://agent-ix/filament-spec-language/FR-098) retains ownership of
   per-argument converted-node and occurrence bounds, without evaluator debit.
   This requirement does not reinterpret converted nodes as membership events.
 - [FSL FR-486](ix://agent-ix/filament-spec-language/FR-486) owns the evaluator
-  meter and charge-sequence control, conversion phase allocation, and
-  `FunctionCall` projection formerly combined in FR-109-AC-6. Its FR-486-AC-5 also carries the evaluator-charge clause removed from FR-109-AC-8; FSV retains the supplied-budget and typed-projection portions.
+  evaluation-context control, conversion phase allocation, and
+  `FunctionCall` projection formerly combined in FR-109-AC-6. FSV retains the supplied-budget and typed-projection portions.
 - FSL owns `supplied.admission_work_units`,
   `supplied.conversion_work_units`, defaults and public typed phase projection.
   The authoritative runtime request/result envelope is owned by

@@ -41,10 +41,9 @@ conformance.
    continue to reject reverse and unrelated declarations. The accepted value
    retains `sub` as its declaration key, and equality conversion remains based
    on exact composite type identity.
-5. FSV SHALL charge composite graph validation and ancestor-closure work
-   against the environment's `work_units` ceiling.
+5. FSV SHALL poll the caller's cancellation handle once per step of composite graph validation and ancestor-closure, and a cancellation SHALL be the recorded `Stop::Cancelled`.
 6. FSV SHALL return the established typed limit failure whenever a composite
-   ancestry walk or closure exceeds `ancestor_steps` or `work_units`.
+   ancestry walk or closure exceeds `ancestor_steps`.
 7. FSV SHALL validate and close composite ancestry with an explicit worklist
    rather than native recursion.
 8. `TypeEnvironment::admits` SHALL check the contents of a value against its
@@ -110,80 +109,45 @@ conformance.
     are equal belongs to the kernel's composite equality. `CheckedEquality::evaluate`
     takes the `TypeEnvironment` that checked the equality and passes it to
     `operand_value`.
-14. `admits` takes no `work_units` charge and reports no limit. It walks a
+14. `admits` takes the caller's `Bounds` and `StorageBudget`. It walks a
     value the caller already holds, once, in time linear in the value's
-    occurrences, with an explicit worklist and no recursion, and the
-    environment's ceiling bounds admission of declarations, not of supplied
-    values. Charging the occurrences of a built or decoded value is the
-    caller's, through the value-accounting charge it already makes at
-    construction and replay; the answer stays a `bool`.
+    occurrences, with an explicit worklist and no recursion, polling
+    cancellation once per item; its worklist reserves from the storage budget.
+    The result is `Result<bool, EnvironmentError>`: a stop is a kernel `Stop`.
 15. `admits` SHALL refuse a union value at a record or tuple composite slot,
     including a union value that carries that record's or tuple's key, at any
     depth. FSV declares no union shape in this requirement, so no declaration
     admits one.
-16. `TypeEnvironment::composite_with_work` SHALL request one caller-owned work
-    event immediately before each key comparison in its native lookup path.
-17. `TypeEnvironment::conforms_with_work` SHALL request one caller-owned work
-    event immediately before each key comparison in its native lookup path.
-18. A caller-work callback error SHALL be returned unchanged and SHALL stop
-    the lookup before the comparison for which work was refused.
-19. A successful funded query SHALL preserve the result and comparison order
-    of its native lookup, including union final-key resolution, reflexivity,
-    and unknown-key behavior.
-20. The funded queries SHALL charge work through the callback at the actual
-    comparisons; they SHALL NOT estimate comparison counts or reproduce the
-    lookup for the caller.
-21. The existing `composite` and `conforms` convenience methods SHALL use the
-    same lookup paths without a work callback.
-22. Caller-funded query work SHALL be separate from the environment's
-    admission `work_units` ceiling.
-23. `TypeEnvironment::bounded_with_work` SHALL request caller permission with
-    the exact charge immediately before each charge that passes the native
-    cancellation and work-limit checks. On caller denial, the method returns
-    the callback's typed error unchanged and leaves the environment budget
-    unchanged; native limits, cancellation and declaration refusals retain
-    their existing failures.
-24. `ObjectTypeDeclaration::key_ref`, `TypeEnvironment::object_type_ref` and
-    `TypeEnvironment::conforms_with_work_ref` SHALL let callers locate the
-    original declaration and fund conformance using borrowed identities. The
-    query invokes the caller before the first comparison and propagates its
-    typed denial unchanged without cloning either key.
-25. `TypeEnvironment::runtime_type_is_representable_with_work` SHALL determine whether
-    `runtime_type` can resolve a type without constructing a replacement type,
-    wrapper, descriptor or declaration key. It SHALL walk option, collection
-    and map wrappers by reference and use the same declaration and sealed-union
-    resolution policy as `runtime_type`. For every admitted input,
-    `runtime_type_is_representable_with_work(type, callback)` SHALL equal
-    `runtime_type(type).is_some()`. It SHALL request caller-owned work
-    immediately before each native key comparison and caller-owned storage
-    immediately before any scratch allocation required by the native lookup;
-    typed caller denial, cancellation and physical allocation failure SHALL
-    remain distinct and SHALL stop further work. It SHALL NOT turn a denied
-    lookup into absence or estimate work or storage.
+16. `TypeEnvironment::composite` and `conforms` SHALL poll the caller's cancellation handle before each key comparison in their native lookup and SHALL return the recorded `Stop::Cancelled` on cancellation, with the lookup stopped before that comparison.
+17. A successful query SHALL preserve the result and comparison order of its native lookup, including union final-key resolution, reflexivity, and unknown-key behavior. The queries SHALL NOT estimate comparison counts or reproduce the lookup for the caller.
+18. `TypeEnvironment::bounded` SHALL take `Bounds` and `StorageBudget` and return `Result<_, EnvironmentError>`; native limits and declaration refusals retain their existing failures and cancellation is `Stop::Cancelled`.
+19. Environment admission SHALL NOT take a work ceiling or expose spent work.
+20. `ObjectTypeDeclaration::key_ref`, `TypeEnvironment::object_type_ref` and `TypeEnvironment::conforms_ref` SHALL let callers locate the original declaration and test conformance using borrowed identities, without cloning either key.
+21. `TypeEnvironment::runtime_type_is_representable` SHALL determine whether `runtime_type` can resolve a type without constructing a replacement type, wrapper, descriptor or declaration key, walking option, collection and map wrappers by reference with the same resolution policy as `runtime_type`. For every admitted input it SHALL equal `runtime_type(type).is_some()`. It polls cancellation per key comparison and reserves scratch from the storage budget; cancellation and allocation failure are the kernel `Stop`.
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 | --- | --- | --- |
 | FR-113-AC-1 | Given a three-level composite chain, the direct child admits at its parent and grandparent type boundaries. A parent value is not admitted as the child, and an unrelated composite value is not admitted as the parent. The admitted child's `CompositeValue` retains its exact child `NodeKey`; equality conversion between distinct composite keys remains unavailable. | Test (TC-912) |
-| FR-113-AC-2 | A missing composite supertype and a composite supertype cycle are refused with their typed declaration causes. A chain exceeding `ancestor_steps` and closure work exceeding `work_units` stop at the configured typed limit; no partial environment is returned. | Test (TC-912) |
+| FR-113-AC-2 | A missing composite supertype and a composite supertype cycle are refused with their typed declaration causes. A chain exceeding `ancestor_steps` stops at the configured typed limit; no partial environment is returned. | Test (TC-912) |
 | FR-113-AC-3 | With a chain parent `P`, intermediate `M`, child `C` (a grandchild of `P`) and an unrelated record `U`, built with the trusted constructors (`from_admitted`, `form`, `from_admitted_slots`) because the kernel's checked constructors are exact, `admits` accepts an `Option<P>`, a `Sequence`, `Set`, `Bag` or `OrderedSet` of `P`, each keeping its key; the top-level `C` at `P` and `M` already passes. It refuses the same `Option` and collection containers holding a `U`, a `P` at a `C`-typed or `M`-typed version, and `Option<C>` or `Sequence<C>` at `Option<P>` or `Sequence<P>` as a declared type. The refusals for a nonconforming element inside a container whose recorded element type is `P` are the cases only this requirement adds. | Test (TC-913) |
 | FR-113-AC-4 | `Option<Sequence<Option<P>>>` holding a `C` innermost is admitted, and one `U` among conforming elements refuses the whole value. `TypeEnvironment::evaluate_record` and `TypeEnvironment::evaluate_tuple` with a member that completes to a `C` at a `P` member succeed with the child kept, and with a `U` stop with `DeferredResultNotAdmitted`. Record and tuple construction holding a `U` refuses with `TypeMismatch` at the field or position. | Test (TC-913) |
 | FR-113-AC-5 | `operand_value` admits a composite operand of source type `P` holding a `C` or an `M` unchanged and with its own key, and an `Option<P>` or `Sequence<P>` operand holding one. It refuses a `P` operand holding `U`, and a `P` value at source type `C`, with `EqualityOperandSourceNotAdmitted`. A `Reference<T>` operand is still checked by kind only. | Test (TC-913) |
 | FR-113-AC-6 | A `Set<P>` or `Bag<P>` holding a `C` and a `P` of equal shared fields has two elements and is admitted. This vector rests on the filament-exact collection and equality behavior of FR-376 to FR-378. | Test (TC-913) |
 | FR-113-AC-7 | A `Reference<T>` inside an `Option` payload or collection element is admitted only when the reference's object type is `T` or conforms to `T`: an `Option<Reference<T>>` or `Sequence<Reference<T>>` holding a reference to a subtype object is admitted, and one holding a reference to an unrelated object type, or a supertype object at a subtype `T`, is refused although the recorded payload or element type matches. | Test (TC-913) |
 | FR-113-AC-8 | A union value whose declaration key is a record's or tuple's key is refused by `admits` at that composite type, at a record field typed by it, at a tuple position typed by it, and inside an `Option` payload. Record and tuple construction refuse a member holding it with `TypeMismatch`. | Test (TC-913) |
-| FR-113-AC-9 | A composite query invokes the caller callback immediately before every key comparison in the native composite lookup, including union final-key resolution. | Test (TC-912) |
-| FR-113-AC-10 | An object-conformance query invokes the caller callback immediately before every key comparison in the native conformance lookup, including reflexive and proper-ancestor queries. | Test (TC-912) |
-| FR-113-AC-11 | A callback's typed denial or cancellation is returned unchanged and prevents the refused comparison and all later comparisons. | Test (TC-912) |
-| FR-113-AC-12 | With sufficient caller work, composite and object-conformance queries preserve their native results and comparison order, including unknown-key behavior. | Test (TC-912) |
-| FR-113-AC-13 | The funded queries charge at actual comparisons through the callback and do not estimate comparison counts or reproduce the lookup. | Test (TC-912) |
-| FR-113-AC-14 | The existing `composite` and `conforms` convenience methods use the same lookup paths without a work callback. | Test (TC-912) |
-| FR-113-AC-15 | Caller-funded query work is separate from the environment's admission `work_units` ceiling. | Test (TC-912) |
-| FR-113-AC-16 | `bounded_with_work` requests permission immediately before each charge that passes native cancellation and work-limit checks, returns a typed caller denial unchanged without charging that event, and preserves the existing typed environment limit without invoking the callback when the native ceiling is reached first. | Test (TC-912) |
-| FR-113-AC-17 | A caller obtains the original declaration identity by reference, finds that declaration through `object_type_ref`, and calls `conforms_with_work_ref` without cloning either key before the callback. A callback denial is propagated unchanged before the first comparison. | Test (TC-912) |
+| FR-113-AC-9 | A composite query polls cancellation before every key comparison in the native composite lookup, including union final-key resolution. | Test (TC-912) |
+| FR-113-AC-10 | An object-conformance query polls cancellation before every key comparison in the native conformance lookup, including reflexive and proper-ancestor queries. | Test (TC-912) |
+| FR-113-AC-11 | A cancellation observed by a query is returned as the recorded `Stop::Cancelled` and prevents the refused comparison and all later comparisons. | Test (TC-912) |
+| FR-113-AC-12 | Composite and object-conformance queries preserve their native results and comparison order, including unknown-key behavior. | Test (TC-912) |
+| FR-113-AC-13 | The queries do not estimate comparison counts or reproduce the lookup. | Test (TC-912) |
+| FR-113-AC-14 | The `composite` and `conforms` methods share one lookup path. | Test (TC-912) |
+| FR-113-AC-15 | Environment admission takes no work ceiling and exposes no spent work. | Test (TC-912) |
+| FR-113-AC-16 | `bounded` returns the kernel `Stop::Cancelled` with the recorded cause for a cancelled handle, and preserves the typed environment limit and declaration refusals. | Test (TC-912) |
+| FR-113-AC-17 | A caller obtains the original declaration identity by reference, finds that declaration through `object_type_ref`, and calls `conforms_ref` without cloning either key. | Test (TC-912) |
 
-| FR-113-AC-18 | For primitive, nested Option/collection/map, record, tuple, sealed-union, unsealed-union and missing-declaration types, the caller-funded representability query returns exactly whether `runtime_type` returns `Some`, without materializing resolved output. Each work/storage denial occurs at the exact requested boundary, returns the original denial or cancellation, and prevents subsequent comparisons or allocations; physical allocation failure remains distinguishable. | Test (TC-912) |
+| FR-113-AC-18 | For primitive, nested Option/collection/map, record, tuple, sealed-union, unsealed-union and missing-declaration types, the representability query returns exactly whether `runtime_type` returns `Some`, without materializing resolved output. A cancellation or storage denial returns the kernel `Stop`, prevents subsequent comparisons or allocations, and an allocator failure stays distinguishable. | Test (TC-912) |
 
 ## Dependencies
 

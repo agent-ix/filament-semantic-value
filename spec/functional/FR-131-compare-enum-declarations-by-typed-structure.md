@@ -23,14 +23,14 @@ other than the selected case.
 
 - Two enum values built from admitted declarations, each with a caller-supplied
   declaration key, ordered flag, and complete ordered member list.
-- A comparison operator and meter.
+- A comparison operator, `Bounds` and `StorageBudget`.
 
 ## Behavior
 
 1. `filament-semantic-value` SHALL retain its declaration's complete member list
    through `EnumDeclaration::member`
    in the resulting `EnumValue`, in the same order and with exact case names.
-2. Before performing the member comparison or charging the meter,
+2. Before performing the member comparison,
    `filament-semantic-value` SHALL compare through `compare_enum` the operands'
    admitted declaration keys, ordered flags, and
    complete member lists. If any component differs, it SHALL return
@@ -42,10 +42,10 @@ other than the selected case.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-131-AC-1 | Two values made from declarations with the same admitted key and ordered flag, but member lists `['A', 'B']` and `['A', 'C']`, yield `DistinctEnumDeclarations` for `=` even when both selected cases are `A`; the meter has no new charges. | Test |
-| FR-131-AC-2 | Two ordered declarations with the same admitted key and members `['A', 'B']` and `['B', 'A']` yield `DistinctEnumDeclarations` for `=` even when both selected cases are `A`; the meter has no new charges. | Test |
-| FR-131-AC-3 | Two otherwise identical declarations with different caller-admitted, owner-sensitive typed `NodeKey` values yield `DistinctEnumDeclarations` for `=`; the meter has no new charges. | Test |
-| FR-131-AC-4 | Two declarations with equal admitted keys, ordered flags, and exact ordered member lists admit comparison: equal selected member keys make `=` true, and the existing ordering behavior and charge schedule apply. A difference only in the ordered flag yields `DistinctEnumDeclarations` before ordering refusal or charges. | Test |
+| FR-131-AC-1 | Two values made from declarations with the same admitted key and ordered flag, but member lists `['A', 'B']` and `['A', 'C']`, yield `DistinctEnumDeclarations` for `=` even when both selected cases are `A`; nothing is consumed. | Test |
+| FR-131-AC-2 | Two ordered declarations with the same admitted key and members `['A', 'B']` and `['B', 'A']` yield `DistinctEnumDeclarations` for `=` even when both selected cases are `A`; nothing is consumed. | Test |
+| FR-131-AC-3 | Two otherwise identical declarations with different caller-admitted, owner-sensitive typed `NodeKey` values yield `DistinctEnumDeclarations` for `=`; nothing is consumed. | Test |
+| FR-131-AC-4 | Two declarations with equal admitted keys, ordered flags, and exact ordered member lists admit comparison: equal selected member keys make `=` true, and the existing ordering behavior schedule applies. A difference only in the ordered flag yields `DistinctEnumDeclarations` before ordering refusal. | Test |
 
 ## Dependencies
 

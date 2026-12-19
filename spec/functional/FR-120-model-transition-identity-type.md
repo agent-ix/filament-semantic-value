@@ -152,7 +152,7 @@ physical capacity remain separate. SV final-byte comparisons report one
 private validation/output sink reports `WriterVisit` work units equal to each
 copy's byte length and `WriterBuffer` initialization equal to that same actual
 newly written length, before growth or copy. These are native control events,
-not additional semantic meter charges. `encoder()` only borrows the existing
+not additional semantic limits. `encoder()` only borrows the existing
 `Encode` implementation; it makes no native request until encoding. Stored
 receiver and argument reads, followed by document encoding, use the supplied
 writer's original reservation. Its sink retains authority over emitted copies
@@ -260,7 +260,7 @@ which cannot state a depth that follows the arguments.
     unchanged; native malformed/input/allocation causes and operation,
     receiver, argument ordering and site SHALL remain as specified above.
     All-permitting controlled calls SHALL preserve exact bytes, field values,
-    semantic charge behavior and ordinary API behavior.
+    ordinary API behavior.
 
 ## Acceptance Criteria
 

@@ -26,8 +26,8 @@ through FSV's strict entry points and its FSL-owned model-assembly boundary.
 2. In separate staged runs, use an unknown member type, composite cycle,
    supertype cycle, missing supertype, invalid `redefines` target,
    undominated redefinition conflict, unrelated inherited fields with a
-   duplicate flattened name, an N-1/N `ancestor_steps` or `work_units`
-   limit, and cancellation at an observed charge point. Assert the original
+   duplicate flattened name, an N-1/N `ancestor_steps`
+   limit, and a pre-cancelled handle. Assert the original
    FSV structural or resource result before FSL's later conformance stage,
    with its typed payload and no ambiguous field exposed. The duplicate
    flattened-name case must fail without a second checker.

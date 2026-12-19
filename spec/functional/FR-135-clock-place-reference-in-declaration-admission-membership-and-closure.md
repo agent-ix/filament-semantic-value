@@ -83,7 +83,7 @@ composite is still projected away before declaration.
    references by QExact FR-415 Behavior 7 (place-id text only; universe
    remains readable payload) and a
    clock-place reference with any other value kind as unequal.
-5. **Size.** The crate SHALL add no size accounting for it; the caller charges
+5. **Size.** The crate SHALL add no size accounting for it; the caller bounds
    the byte length of its `text()` (QExact FR-415 Behavior 8).
 6. **Explicit arms.** Every exhaustive match that lists the variants of
    `ValueType` or `Value` in declaration admission, membership and object

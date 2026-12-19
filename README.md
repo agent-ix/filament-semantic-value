@@ -25,7 +25,7 @@ values, including the result of an operation that produces no value.
 
 | A raw number lacks | This crate adds | Module |
 | --- | --- | --- |
-| a unit | an exact magnitude plus a unit id, resolved through a unit table to a dimension and an exact conversion path to a canonical root; mismatched dimensions are refused before anything is charged | `quantity`, `unit` |
+| a unit | an exact magnitude plus a unit id, resolved through a unit table to a dimension and an exact conversion path to a canonical root; mismatched dimensions are refused before anything is computed | `quantity`, `unit` |
 | a stated way to end | every computation stops as completed, undefined, refused or incomplete (the kernel's outcome) | `stop` |
 | a record of what was dropped | a loss record for each rounding or IEEE conversion step, tied to the expression that produced it | `loss`, `location` |
 | a place | an origin (which declaration) and a child-index path inside it | `location` |
@@ -95,8 +95,8 @@ more storage; it cannot provide a declaration result or inject an
 </picture>
 
 This crate depends on
-[filament-exact](https://github.com/agent-ix/filament-exact) for the exact values and
-meter, and on [filament-canonical](https://github.com/agent-ix/filament-canonical)
+[filament-exact](https://github.com/agent-ix/filament-exact) for the exact values, bounds and
+storage budgets, and on [filament-canonical](https://github.com/agent-ix/filament-canonical)
 for the one RFC 8785 encoder (without `std`). It is used by
 [filament-spec-language](https://github.com/agent-ix/filament-spec-language), whose
 evaluator and checker share these values.
