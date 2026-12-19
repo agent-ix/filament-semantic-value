@@ -661,7 +661,7 @@ fn some_values(environment: &TypeEnvironment) -> Vec<Value> {
             &common::bounds(),
             &common::storage(),
         )),
-        Value::String("text".into()),
+        common::string("text"),
         present_option(ValueType::Boolean, Value::Boolean(false)),
         environment
             .record(
@@ -744,7 +744,7 @@ fn bounded_quantity_membership_admits_in_range_and_names_the_cause() {
         Some(InvalidMembershipCause::Type),
     );
     for value in [
-        Value::String("t".into()),
+        common::string("t"),
         Value::Boolean(true),
         empty_option(ValueType::Boolean),
     ] {

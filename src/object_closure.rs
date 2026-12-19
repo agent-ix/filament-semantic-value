@@ -619,7 +619,7 @@ fn same_slots(
                         && a.payload() == b.payload()
                         && a.retained() == b.retained()
                 }
-                (Value::String(a), Value::String(b)) => a == b,
+                (Value::String(_), Value::String(_)) => kernel_equal(a, b, scratch)?,
                 (Value::Uuid(a), Value::Uuid(b)) => a == b,
                 (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
                 (Value::Enum(a), Value::Enum(b)) => a == b,
@@ -647,10 +647,10 @@ fn same_slots(
                     a.collection_type() == b.collection_type()
                         && queue_values(&mut pending, a.elements(), b.elements(), scratch)?
                 }
-                (Value::Map(_), Value::Map(_)) => same_map_value(a, b, scratch)?,
+                (Value::Map(_), Value::Map(_)) => kernel_equal(a, b, scratch)?,
                 (Value::Reference(a), Value::Reference(b)) => a == b,
                 (Value::ClockReference(a), Value::ClockReference(b)) => a == b,
-                (Value::Bytes(a), Value::Bytes(b)) => a == b,
+                (Value::Bytes(_), Value::Bytes(_)) => kernel_equal(a, b, scratch)?,
                 (Value::JsonObject(a), Value::JsonObject(b)) => a == b,
                 (Value::Boolean(_), _)
                 | (Value::Integer(_), _)
@@ -682,9 +682,10 @@ fn same_slots(
     Ok(true)
 }
 
-/// Compare maps with the kernel's order-independent relation.
+/// Compare two values with the kernel's bounded equality relation, which
+/// polls the caller's cancellation and admits its workspace.
 #[implements("FR-106-AC-14")]
-fn same_map_value(left: &Value, right: &Value, scratch: &Scratch<'_>) -> Result<bool, Stop> {
+fn kernel_equal(left: &Value, right: &Value, scratch: &Scratch<'_>) -> Result<bool, Stop> {
     match planned_equality(left, right, scratch.bounds(), scratch.storage()) {
         Outcome::Completed(same) => Ok(same),
         Outcome::Stopped(stop) => Err(stop),
@@ -734,6 +735,14 @@ mod tests {
             },
             Cancel::new(),
         )
+    }
+
+    fn string(text: &str) -> Value {
+        Value::string(text, &bounds(), &storage(1 << 30)).expect("fixture string admits")
+    }
+
+    fn bytes_value(octets: &[u8]) -> Value {
+        Value::bytes(octets, &bounds(), &storage(1 << 30)).expect("fixture bytes admit")
     }
 
     fn storage(bound: u64) -> StorageBudget {
@@ -1279,12 +1288,12 @@ mod tests {
         )
         .expect("byte leaves admit as declarations");
         let owner = reference(4, "native");
-        let closure = |bytes| {
+        let closure = |bytes: Vec<u8>| {
             build(
                 &types,
                 [(
                     owner.clone(),
-                    vec![("bytes", FieldValue::Present(Value::Bytes(bytes)))],
+                    vec![("bytes", FieldValue::Present(bytes_value(&bytes)))],
                 )],
                 &[],
             )
@@ -1295,10 +1304,67 @@ mod tests {
         let admitted = closure(bytes.clone());
         assert!(matches!(
             admitted.attribute(&types, &owner, &FieldRef::new(object_type(4), "bytes")),
-            Some(FieldValue::Present(Value::Bytes(actual))) if actual == &bytes
+            Some(FieldValue::Present(Value::Bytes(actual))) if actual.as_slice() == bytes.as_slice()
         ));
         assert!(same(&admitted, &closure(bytes.clone())));
         assert!(!same(&closure(vec![0]), &closure(vec![1])));
+    }
+
+    /// Native string and byte leaves compare by content through the kernel's
+    /// bounded equality, keeping the caller's cancellation cause and bounds.
+    #[trace("FR-106-AC-12", "FR-106-AC-17")]
+    #[test]
+    fn native_leaf_comparison_is_bounded_and_cancellable() {
+        let types = env(
+            [],
+            [ObjectTypeDeclaration::new(
+                object_type(4),
+                "Native",
+                vec![
+                    FieldDeclaration::new("text", ValueType::String, Presence::Required),
+                    FieldDeclaration::new("bytes", ValueType::Bytes, Presence::Required),
+                ],
+            )],
+        )
+        .expect("native leaves admit as declarations");
+        let owner = reference(4, "native");
+        let closure = |text: &str, bytes: &[u8]| {
+            build(
+                &types,
+                [(
+                    owner.clone(),
+                    vec![
+                        ("text", FieldValue::Present(string(text))),
+                        ("bytes", FieldValue::Present(bytes_value(bytes))),
+                    ],
+                )],
+                &[],
+            )
+            .expect("native values close without referenced objects")
+        };
+        let base = closure("abc", &[1, 2]);
+        assert!(same(&base, &closure("abc", &[1, 2])));
+        assert!(!same(&base, &closure("abd", &[1, 2])));
+        assert!(!same(&base, &closure("abc", &[1, 3])));
+        assert!(!same(&base, &closure("abc", &[1])));
+
+        for cause in [CancelCause::Requested, CancelCause::Deadline] {
+            let tripped = Bounds::new(bounds().limits().clone(), Cancel::new());
+            tripped.cancel().cancel(cause);
+            let budget = storage(1 << 30);
+            let stopped = base
+                .same(&closure("abc", &[1, 2]), &tripped, &budget)
+                .expect_err("a tripped handle stops the comparison");
+            assert!(matches!(stopped, Stop::Cancelled { cause: actual } if actual == cause));
+            assert_eq!(budget.live(), 0);
+        }
+
+        let budget = storage(0);
+        assert!(matches!(
+            base.same(&closure("abc", &[1, 2]), &bounds(), &budget),
+            Err(Stop::Physical(PhysicalStop::WorkspaceLimit { .. }))
+        ));
+        assert_eq!(budget.live(), 0);
     }
 
     #[cfg(feature = "json-object")]
@@ -1362,10 +1428,7 @@ mod tests {
                 None,
             )
             .expect("leaf string keys admit"),
-            vec![(
-                Value::String("target".into()),
-                Value::Reference(missing.clone()),
-            )],
+            vec![(string("target"), Value::Reference(missing.clone()))],
         );
 
         assert_eq!(
@@ -1477,12 +1540,12 @@ mod tests {
         };
         let map = |entries| admitted_map(map_type(), entries);
         let first = map(vec![
-            (Value::String("a".into()), Value::Integer(1_i64.into())),
-            (Value::String("b".into()), Value::Integer(2_i64.into())),
+            (string("a"), Value::Integer(1_i64.into())),
+            (string("b"), Value::Integer(2_i64.into())),
         ]);
         let reversed = map(vec![
-            (Value::String("b".into()), Value::Integer(2_i64.into())),
-            (Value::String("a".into()), Value::Integer(1_i64.into())),
+            (string("b"), Value::Integer(2_i64.into())),
+            (string("a"), Value::Integer(1_i64.into())),
         ]);
         let closure = |value| {
             build(

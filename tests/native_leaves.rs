@@ -111,13 +111,13 @@ fn string_admits_only_a_string_and_a_string_member_constructs() {
     assert!(environment::admits(
         &types,
         &ValueType::String,
-        &Value::String("plain".into())
+        &common::string("plain")
     ));
     assert!(!environment::admits(&types, &ValueType::String, &text()));
     assert!(!environment::admits(
         &types,
         &text_type(),
-        &Value::String("plain".into())
+        &common::string("plain")
     ));
     assert!(!environment::admits(&types, &ValueType::String, &uuid()));
 
@@ -137,7 +137,7 @@ fn string_admits_only_a_string_and_a_string_member_constructs() {
     let value = environment::construct_record(
         &record,
         key.clone(),
-        vec![("name", FieldValue::Present(Value::String("ada".into())))],
+        vec![("name", FieldValue::Present(common::string("ada")))],
     )
     .expect("a matching String member constructs");
     let Value::Composite(composite) = &value else {
