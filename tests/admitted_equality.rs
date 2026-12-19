@@ -1581,3 +1581,146 @@ fn native_runtime_type_query_preserves_union_joins_and_stops_with_the_kernel_sto
         }
     }
 }
+
+fn heavy_enum_descriptor(count: u64) -> EqualityDecisionDescriptor {
+    let declaration = common::node(300);
+    let cases: Vec<String> = (0..count)
+        .map(|n| format!("{}{n:04}", "n".repeat(2000)))
+        .collect();
+    let variants: Vec<VariantId> = cases
+        .iter()
+        .map(|case| environment::variant(common::node(300), case))
+        .collect();
+    let mut original = descriptor();
+    original.schedule = EqualitySchedule::Enum;
+    original.left = EqualityOperand::typed(enum_shape(&variants));
+    original.right = EqualityOperand::typed(enum_shape(&variants));
+    original
+        .enum_declarations
+        .push(EqualityEnumDeclarationDescriptor {
+            key: declaration.clone(),
+            ordered: false,
+            members: cases.clone(),
+        });
+    original.enum_members = variants
+        .into_iter()
+        .zip(cases)
+        .enumerate()
+        .map(|(position, (variant, case))| EqualityEnumMemberDescriptor {
+            variant,
+            declaration: declaration.clone(),
+            member: common::node(1000 + u64::try_from(position).unwrap()),
+            ordered: false,
+            position,
+            case: case.into(),
+        })
+        .collect();
+    original
+}
+
+/// The smallest storage bound under which `run` completes; every smaller
+/// bound probed on the way is a workspace-limit stop that retains nothing.
+fn admitting_bound<T>(run: impl Fn(&StorageBudget) -> Result<T, Stop>) -> u64 {
+    let denied = |bound: u64| {
+        let storage = StorageBudget::new(StorageClass::Workspace, bound);
+        let result = run(&storage);
+        let denied = match result {
+            Ok(_) => false,
+            Err(Stop::Physical(PhysicalStop::WorkspaceLimit { .. })) => true,
+            Err(other) => panic!("expected a workspace limit, got {other:?}"),
+        };
+        assert_eq!(storage.live(), 0, "bound {bound} retains no bytes");
+        denied
+    };
+    let (mut low, mut high) = (0, 1_u64 << 26);
+    assert!(!denied(high), "the operation fits 64 MiB");
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if denied(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn a_checked_equality_copy_equals_its_source() {
+    let (bounds, storage) = (bounds(), storage());
+    for original in [
+        descriptor(),
+        affine_descriptor(),
+        utf8_enum_descriptor(),
+        heavy_enum_descriptor(3),
+    ] {
+        let decision = minted(original);
+        let source = CheckedEquality::from_admitted_decision(&decision);
+        let copy = source.checked_copy(&bounds, &storage).unwrap();
+        assert_eq!(&copy, source);
+        assert_eq!(copy.schedule(), source.schedule());
+    }
+    assert_eq!(storage.live(), 0);
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn a_checked_equality_copy_holds_every_enum_row_at_once() {
+    const COUNT: u64 = 32;
+    const CASE_BYTES: u64 = 2004;
+    let bounds = bounds();
+    let bound_at = |count: u64| {
+        let decision = minted(heavy_enum_descriptor(count));
+        let source = CheckedEquality::from_admitted_decision(&decision);
+        admitting_bound(|s| source.checked_copy(&bounds, s))
+    };
+    let (fewer, more) = (bound_at(COUNT), bound_at(COUNT + 1));
+    let slot =
+        std::mem::size_of::<(VariantId, filament_semantic_value::enumeration::EnumValue)>() as u64;
+    assert!(
+        more - fewer >= CASE_BYTES + slot,
+        "one more row raised the bound by {}, less than its case name and row slot ({})",
+        more - fewer,
+        CASE_BYTES + slot
+    );
+}
+
+#[trace("FR-137-AC-4")]
+#[test]
+fn a_checked_equality_copy_holds_units_and_enum_rows_at_once() {
+    const COUNT: u64 = 32;
+    let bounds = bounds();
+    let enum_only = minted(heavy_enum_descriptor(COUNT));
+    let mut original = heavy_enum_descriptor(COUNT);
+    original.units = affine_descriptor().units;
+    let decision = minted(original);
+    let rows = admitting_bound(|s| {
+        CheckedEquality::from_admitted_decision(&enum_only).checked_copy(&bounds, s)
+    });
+    let units = admitting_bound(|s| decision.resolved_units().checked_copy(&bounds, s));
+    let all = admitting_bound(|s| {
+        CheckedEquality::from_admitted_decision(&decision).checked_copy(&bounds, s)
+    });
+    assert!(
+        all >= rows + units,
+        "the bound {all} covers the rows' {rows} and the unit table's {units} together"
+    );
+}
+
+#[trace("FR-137-AC-5")]
+#[test]
+fn a_cancelled_checked_equality_copy_is_the_observed_cause() {
+    for cause in [CancelCause::Requested, CancelCause::Deadline] {
+        let decision = minted(affine_descriptor());
+        let source = CheckedEquality::from_admitted_decision(&decision);
+        let storage = storage();
+        assert_eq!(
+            source
+                .checked_copy(&cancelled(cause), &storage)
+                .unwrap_err(),
+            Stop::Cancelled { cause }
+        );
+        assert_eq!(storage.live(), 0);
+    }
+}
