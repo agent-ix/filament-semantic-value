@@ -8,9 +8,8 @@ mod common;
 
 use filament_exact::{
     from_admitted, from_admitted_map, Cancel, ClockPlaceReference, CollectionKind, CollectionType,
-    FieldValue, IllTypedCause, Integer, MapType, Meter, ObjectId, ObjectReference, OptionValue,
-    Outcome, Presence, Reservation, ReservationDenied, ScalarLimits, UnionMember, UniverseId,
-    Value, ValueType,
+    FieldValue, IllTypedCause, Integer, MapType, ObjectId, ObjectReference, OptionValue, Outcome,
+    Presence, Reservation, ReservationDenied, UnionMember, UniverseId, Value, ValueType,
 };
 use filament_semantic_value::declaration::{
     CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentFailure, EqualityOperand,
@@ -93,22 +92,6 @@ fn object_reference(key: &str) -> ObjectReference {
         common::effective(1),
         ObjectId::new(key).expect("non-empty key"),
     )
-}
-
-fn meter() -> Meter {
-    Meter::new(ScalarLimits {
-        integer_bits: 1_000,
-        decimal_digits: 1_000,
-        scale_expansion: 1_000,
-        text_input_bytes: 1_000,
-        text_scalars: 1_000,
-        normalized_scalars: 1_000,
-        unit_edges: 1_000,
-        value_occurrences: 1_000,
-        work_units: 1_000,
-        result_units: 1_000,
-        projection_bytes: 0,
-    })
 }
 
 fn declaring_environment() -> Result<TypeEnvironment, EnvironmentFailure> {
@@ -296,8 +279,17 @@ fn equality(
 fn equality_follows_the_kernel_decision_for_clock_references() {
     let environment = declaring_environment().unwrap();
     let checked = equality(&environment, &clock_type(), &clock_type()).expect("same type");
-    let evaluate =
-        |left: &Value, right: &Value| checked.evaluate(&environment, left, right, &mut meter());
+    let evaluate = |left: &Value, right: &Value| {
+        checked
+            .evaluate(
+                &environment,
+                left,
+                right,
+                &mut common::construction_account(1_000, 1_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap()
+    };
     let one = common::universe(1);
     let two = common::universe(2);
     assert_eq!(

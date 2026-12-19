@@ -21,17 +21,17 @@ relationships:
 Additive caller-controlled runtime and privileged reader entry points SHALL
 admit work, actual initialized ownership and physical allocations in the same
 native owners that implement ordinary equality, quantity operations and
-admitted-equality materialization. Existing semantic meters and logical query
-hooks do not grant an unlimited native action. The controlled route SHALL use
-the original caller's ledger, cancellation context and remaining semantic
-`Meter`, preserving their consumed prefixes and exact first refusal.
+admitted-equality materialization. Logical query hooks do not grant an
+unlimited native action. The controlled route SHALL use the original caller's
+ledger, cancellation context and the one v2 Cursor of the caller's account,
+preserving their consumed prefixes and exact first refusal.
 
 ## Inputs
 
-- A checked equality, its original type environment, operands and semantic
-  meter, or resolved quantity operands and the original quantity/unit scope.
-- A privileged reader's original admitted-equality descriptor, seal and read
-  meter, before the completed decision is published to its consumer.
+- A checked equality, its original type environment, operands and the
+  caller's Cursor, or resolved quantity operands and the original quantity/unit scope.
+- A privileged reader's original admitted-equality descriptor, seal and the
+  caller's Cursor, before the completed decision is published to its consumer.
 - The same original caller control through native work, initialization,
   physical reservation, traversal, comparison, copy and result ownership.
 
@@ -40,9 +40,10 @@ the original caller's ledger, cancellation context and remaining semantic
 1. Ordinary and controlled entry points SHALL share the existing algorithms.
    The controlled route SHALL preserve ordinary type/conformance policy,
    declaration/member/field identity, enum order, numeric placement and flags,
-   outcome/refusal causes and semantic charge order. Raw unit rational events SHALL
-   retain the `unit.*` schedule. A differently charged scalar evaluator SHALL NOT
-   replace them.
+   outcome/refusal causes and Cursor event order. Raw unit rational events SHALL
+   be the events of the unretained Exact rational entries on the caller's
+   Cursor, and each route SHALL retain its one result once (FR-137-AC-7). A
+   differently charged scalar evaluator SHALL NOT replace them.
 2. Runtime equality SHALL control source/target membership and conformance,
    operand copy/conversion, enum and unit lookup, and the selected native
    Float, Text, Enum, Quantity or occurrence-pair schedule. Existing native
@@ -80,12 +81,13 @@ the original caller's ledger, cancellation context and remaining semantic
 
 | ID | Criteria | Verification |
 | --- | --- | --- |
-| FR-137-AC-1 | For the Float, Text, Enum, Quantity and Plan schedules, permitting caller control returns the same equality outcomes, refusal causes and original semantic charge sequence as ordinary evaluation, including source/target conformance, nested values, exact String/Text identity, native enum/member lookup and quantity conversion. No scalar or unit charge is added or removed to fund mechanical work. | Test |
+| FR-137-AC-1 | For the Float, Text, Enum, Quantity and Plan schedules, permitting caller control returns the same equality outcomes, refusal causes and Cursor event sequence as ordinary evaluation, including source/target conformance, nested values, exact String/Text identity, native enum/member lookup and quantity conversion. No scalar or unit event is added or removed to fund mechanical work. | Test |
 | FR-137-AC-2 | Original quantity table/scope lookup, arithmetic, conversion, comparison and unit formation share ordinary results, normalized dimensions/root terms, coherence and placement/loss/refusal behavior. Native work, comparisons, actual temporary/output initialization and allocator requests are admitted before action, including affine paths, compound units and nonzero-scale Decimal and carried targets. | Test |
 | FR-137-AC-3 | Controlled privileged materialization consumes the original descriptor once and yields the same complete opaque decision, original identity, resolved unit canonical path and enum index as the ordinary mint. Zero or intermediate denial/cancellation during terms, edges, declarations, cases and index construction returns the original caller error and detecting native locus before the declined action; original arithmetic/resource/capacity/allocator causes remain distinct and no partial decision escapes. | Test |
 | FR-137-AC-4 | Native initialization within spare capacity and actual physical block growth are independently controlled. The native logical numeric rule handles a 129-bit integer copy as 24 logical bytes while retaining a distinct 20-byte physical request when that is the native block. Shared payloads use actual native pins; a new reference has its own prior grant. No capacity sum, final-size debit or duplicate debit claims initialized storage. | Test |
-| FR-137-AC-5 | An already-consumed original caller ledger and original semantic meter survive zero, intermediate, exact-bound and cancellation controls. Sentinel native visits, reference counts, writes, copy/allocation observations and first error prove no declined or later action executes. All ten ScalarLimits, caller live-occurrence limits and IdentityLimits remain the original limits with no reconstructed allowance. | Test and Inspection |
+| FR-137-AC-5 | An already-consumed original caller ledger and the caller's Cursor survive zero, intermediate, exact-bound and cancellation controls. Sentinel native visits, reference counts, writes, copy/allocation observations and first error prove no declined or later action executes. All ten ScalarLimits, caller live-occurrence limits and IdentityLimits remain the original limits with no reconstructed allowance. | Test and Inspection |
 | FR-137-AC-6 | Existing ordinary APIs, logical-work query APIs and privileged-reader access conventions remain compatible. Native owner calls and their prior admission are source-mapped; an input admission claim names the contract and actual caller before native work. There is one algorithm per owner and no private evaluator/parser/comparator, alternate semantic representation, guessed native layout, provider patch or retroactive materialization receipt. | Test and Inspection |
+| FR-137-AC-7 | A quantity compare, evaluate or convert on the caller's Cursor grants, in order: one `ScalarSize` event per operand identity read (W 0, `ValueOccurrences` the reads so far, `IntegerBits` the running widest part); one `UnitPathEdge` event per path edge walked (W 1, `UnitEdges` the running count); the unretained Exact rational and placement events of every edge, arithmetic, ordering and target placement, in the order the route performs them; and one `ResultRetention` event (W 0, R 1) as the route's last event. A conversion also grants one Exact copy event for each value it must own and does not already hold (the exact value, the canonical root value and the source value). A Rational target's domain test grants the Exact integer-order events of its bounds, an Integer or Decimal target's membership is part of its Exact placement events, and a unit-formation shim grants no event. The conversion of a Quantity operand of a converted equality grants the identity-read, edge, arithmetic and copy events its conversion needs, but retains nothing: such an equality retains once, for its Boolean. A zero divisor, or a zero base under a negative exponent, is `Undefined` right after the identity reads, before any arithmetic grant, and retains nothing. Reader materialization reads unit identity as a `Lookup` event with W 1 in its own owner. | Test |
 
 ## Dependencies
 

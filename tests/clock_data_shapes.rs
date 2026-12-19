@@ -6,8 +6,7 @@
 mod common;
 
 use filament_exact::{
-    FieldValue, Integer, Meter, NodeKey, Outcome, Presence, ScalarLimits, UnionMember, Value,
-    ValueType,
+    FieldValue, Integer, NodeKey, Outcome, Presence, UnionMember, Value, ValueType,
 };
 use filament_semantic_value::declaration::{
     Component, CompositeDeclaration, CompositeShape, ConstructionCause, EqualityOperand,
@@ -77,22 +76,19 @@ fn assert_equal(
             &EnumMemberIndex::default(),
         )
         .unwrap();
-    let mut meter = Meter::new(ScalarLimits {
-        integer_bits: 1_000,
-        decimal_digits: 1_000,
-        scale_expansion: 1_000,
-        text_input_bytes: 1_000,
-        text_scalars: 1_000,
-        normalized_scalars: 1_000,
-        unit_edges: 1_000,
-        value_occurrences: 1_000,
-        work_units: 1_000,
-        result_units: 1_000,
-        projection_bytes: 0,
-    });
+    let mut account = common::construction_account(1_000, 1_000);
+    let mut cursor = account.cursor();
     assert_eq!(
-        equality.evaluate(environment, left, right, &mut meter),
-        Outcome::Completed(expected)
+        equality
+            .evaluate(
+                environment,
+                left,
+                right,
+                &mut cursor,
+                &common::construction_event,
+            )
+            .unwrap(),
+        Outcome::Completed(expected),
     );
 }
 

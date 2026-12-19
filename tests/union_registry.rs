@@ -111,21 +111,10 @@ fn native_union_positions_preserve_released_leaf_kinds_and_equality() {
             &environment,
             &left,
             &right,
-            &mut filament_exact::Meter::new(filament_exact::ScalarLimits {
-                integer_bits: u64::MAX,
-                decimal_digits: u64::MAX,
-                scale_expansion: u64::MAX,
-                text_input_bytes: u64::MAX,
-                text_scalars: u64::MAX,
-                normalized_scalars: u64::MAX,
-                unit_edges: u64::MAX,
-                value_occurrences: u64::MAX,
-                work_units: u64::MAX,
-                result_units: u64::MAX,
-                projection_bytes: 0,
-            })
+            &mut common::construction_account(u64::MAX, u64::MAX).cursor(),
+            &common::construction_event,
         ),
-        filament_exact::Outcome::Completed(true)
+        Ok(filament_exact::Outcome::Completed(true))
     ));
 }
 fn variant(owner: NodeKey, name: &str) -> VariantId {
@@ -664,7 +653,7 @@ fn union_graph_construction_preserves_cycle_locus_and_positional_payloads() {
 #[trace("FR-323-AC-1")]
 #[test]
 fn registry_binding_drives_identifier_key_order_and_checked_equality() {
-    use filament_exact::{compare_keys, Meter, Outcome, ScalarLimits};
+    use filament_exact::{compare_keys, Outcome};
     use filament_semantic_value::declaration::{EqualityOperand, EqualityOperator};
     use filament_semantic_value::enumeration::EnumMemberIndex;
     let env = TypeEnvironment::new([shape()], []).unwrap();
@@ -701,26 +690,21 @@ fn registry_binding_drives_identifier_key_order_and_checked_equality() {
             &EnumMemberIndex::default(),
         )
         .unwrap();
-    let mut meter = Meter::new(ScalarLimits {
-        integer_bits: u64::MAX,
-        decimal_digits: u64::MAX,
-        scale_expansion: u64::MAX,
-        text_input_bytes: u64::MAX,
-        text_scalars: u64::MAX,
-        normalized_scalars: u64::MAX,
-        unit_edges: u64::MAX,
-        value_occurrences: u64::MAX,
-        work_units: u64::MAX,
-        result_units: u64::MAX,
-        projection_bytes: 0,
-    });
+    let mut account = common::construction_account(u64::MAX, u64::MAX);
+    let mut cursor = account.cursor();
     assert!(matches!(
-        equality.evaluate(&env, &rect, &same, &mut meter),
-        Outcome::Completed(true)
+        equality.evaluate(&env, &rect, &same, &mut cursor, &common::construction_event),
+        Ok(Outcome::Completed(true))
     ));
     assert!(matches!(
-        equality.evaluate(&env, &rect, &circle, &mut meter),
-        Outcome::Completed(false)
+        equality.evaluate(
+            &env,
+            &rect,
+            &circle,
+            &mut cursor,
+            &common::construction_event
+        ),
+        Ok(Outcome::Completed(false))
     ));
     let changed = env
         .union(
@@ -730,8 +714,14 @@ fn registry_binding_drives_identifier_key_order_and_checked_equality() {
         )
         .unwrap();
     assert!(matches!(
-        equality.evaluate(&env, &rect, &changed, &mut meter),
-        Outcome::Completed(false)
+        equality.evaluate(
+            &env,
+            &rect,
+            &changed,
+            &mut cursor,
+            &common::construction_event
+        ),
+        Ok(Outcome::Completed(false))
     ));
     assert_eq!(
         env.check_equality(
@@ -808,74 +798,90 @@ fn nested_union_admission_traverses_record_tuple_option_and_collection() {
 }
 
 /// Trace: FR-321-AC-1
-#[trace("FR-321-AC-1")]
+#[trace("FR-321-AC-1", "FR-113-AC-19")]
 #[test]
 fn registry_evaluation_orders_payloads_and_propagates_first_stop() {
-    use filament_exact::{
-        CheckedInvariantCause, Deferred, Meter, Outcome, Refusal, ScalarLimits, Undefined,
-    };
+    use filament_exact::accounting_v2::Cursor;
+    use filament_exact::{CheckedInvariantCause, LimitKind, Outcome, Refusal, Undefined};
+    use filament_semantic_value::declaration::Deferred;
     use std::cell::RefCell;
     let env = TypeEnvironment::new([shape()], []).unwrap();
-    let meter = || {
-        Meter::new(ScalarLimits {
-            integer_bits: u64::MAX,
-            decimal_digits: u64::MAX,
-            scale_expansion: u64::MAX,
-            text_input_bytes: u64::MAX,
-            text_scalars: u64::MAX,
-            normalized_scalars: u64::MAX,
-            unit_edges: u64::MAX,
-            value_occurrences: u64::MAX,
-            work_units: u64::MAX,
-            result_units: u64::MAX,
-            projection_bytes: 0,
-        })
-    };
+    let account = || common::construction_account(u64::MAX, u64::MAX);
+    let describe = |_, ordinal| common::construction_event(ordinal);
     let visits = RefCell::new(Vec::new());
-    let first = |_: &mut Meter| {
+    let first = |_: &mut Cursor<'_>| {
         visits.borrow_mut().push(0);
-        Outcome::Completed(integer(2))
+        Ok(Outcome::Completed(integer(2)))
     };
-    let second = |_: &mut Meter| {
+    let second = |_: &mut Cursor<'_>| {
         visits.borrow_mut().push(1);
-        Outcome::Completed(integer(3))
+        Ok(Outcome::Completed(integer(3)))
     };
     let payload: Vec<Deferred<'_>> = vec![Box::new(first), Box::new(second)];
+    let mut complete = account();
     let result = env
-        .evaluate_union(key(1), variant(key(1), "Rect"), payload, &mut meter())
+        .evaluate_union(
+            key(1),
+            variant(key(1), "Rect"),
+            payload,
+            &mut complete.cursor(),
+            &describe,
+        )
         .unwrap();
     let Outcome::Completed(value) = result else {
         panic!("completed registry construction required");
     };
     assert_eq!(*visits.borrow(), vec![0, 1]);
     assert_eq!(value.occ(), Integer::from(3_u64));
+    assert_eq!(
+        complete.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(2)
+    );
+    assert_eq!(
+        complete
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::ResultUnits),
+        Some(3)
+    );
     visits.borrow_mut().clear();
-    let stop = |_: &mut Meter| {
+    let stop = |_: &mut Cursor<'_>| {
         visits.borrow_mut().push(0);
-        Outcome::Undefined(Undefined::DivisionByZero)
+        Ok(Outcome::Undefined(Undefined::DivisionByZero))
     };
-    let second = |_: &mut Meter| {
+    let second = |_: &mut Cursor<'_>| {
         visits.borrow_mut().push(1);
-        Outcome::Completed(integer(3))
+        Ok(Outcome::Completed(integer(3)))
     };
+    let mut stopped = account();
     assert!(matches!(
         env.evaluate_union(
             key(1),
             variant(key(1), "Rect"),
             vec![Box::new(stop), Box::new(second)],
-            &mut meter()
+            &mut stopped.cursor(),
+            &describe,
         )
         .unwrap(),
         Outcome::Undefined(Undefined::DivisionByZero)
     ));
     assert_eq!(*visits.borrow(), vec![0]);
-    let wrong = |_: &mut Meter| Outcome::Completed(Value::Boolean(true));
+    assert_eq!(
+        stopped.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(1)
+    );
+    assert_eq!(
+        stopped.cursor().snapshot().consumed(LimitKind::ResultUnits),
+        Some(0)
+    );
+    let wrong = |_: &mut Cursor<'_>| Ok(Outcome::Completed(Value::Boolean(true)));
     assert!(matches!(
         env.evaluate_union(
             key(1),
             variant(key(1), "Circle"),
             vec![Box::new(wrong)],
-            &mut meter()
+            &mut account().cursor(),
+            &describe,
         )
         .unwrap(),
         Outcome::Refused(Refusal::CheckedInvariant {
@@ -883,7 +889,216 @@ fn registry_evaluation_orders_payloads_and_propagates_first_stop() {
         })
     ));
     assert!(
-        matches!(env.evaluate_union(key(1), variant(key(1), "Empty"), vec![], &mut meter() ).unwrap(),
+        matches!(env.evaluate_union(key(1), variant(key(1), "Empty"), vec![], &mut account().cursor(), &describe ).unwrap(),
         Outcome::Completed(value) if value.occ() == Integer::one())
+    );
+}
+
+#[trace("FR-113-AC-19", "FR-113-AC-20")]
+#[test]
+fn cursor_constructor_admits_nested_membership_at_reached_boundaries() {
+    use filament_exact::accounting_v2::{AdmissionResult, EventKind, PreflightStop};
+    use filament_exact::{Cancel, CancelCause, LimitKind, Outcome};
+    use filament_semantic_value::accounting::GrantStop;
+    use filament_semantic_value::declaration::{
+        CompositeCheckpoint, CompositeEvaluationError, StructuralCheckpoint, StructuralVisit,
+    };
+    use std::cell::RefCell;
+
+    let leaf_key = key(70);
+    let tuple_key = key(71);
+    let leaf_type = ValueType::Composite(leaf_key.clone());
+    let env = TypeEnvironment::new(
+        [
+            CompositeDeclaration::new(leaf_key.clone(), "Leaf", CompositeShape::Record(vec![])),
+            CompositeDeclaration::new(
+                tuple_key.clone(),
+                "Holder",
+                CompositeShape::Tuple(vec![ValueType::option(leaf_type.clone())]),
+            ),
+        ],
+        [],
+    )
+    .unwrap();
+    let leaf = env.record(leaf_key, vec![]).unwrap();
+    let value = OptionValue::from_admitted(leaf_type, Some(leaf));
+    // The slot (one W) covers the outer Option's root visit. The retained
+    // payload type comparison, the actual nested Composite occurrence and
+    // its conformance descriptor query are the next three visits.
+    let expected = [
+        StructuralVisit::TypeLink,
+        StructuralVisit::ValueOccurrence,
+        StructuralVisit::DescriptorQuery,
+    ];
+    let reached = RefCell::new(Vec::new());
+    let describe = |checkpoint, ordinal| {
+        if let CompositeCheckpoint::Membership {
+            slot: 0,
+            checkpoint: StructuralCheckpoint::Visit { index, kind },
+        } = checkpoint
+        {
+            reached.borrow_mut().push((index, kind));
+        }
+        common::construction_event(ordinal)
+    };
+    let mut exact = common::construction_account(4, 3);
+    let complete = env
+        .evaluate_tuple(
+            tuple_key.clone(),
+            vec![Box::new(|_| Ok(Outcome::Completed(value.clone())))],
+            &mut exact.cursor(),
+            &describe,
+        )
+        .unwrap();
+    assert!(matches!(complete, Outcome::Completed(value) if value.occ() == Integer::from(3_u64)));
+    assert_eq!(
+        *reached.borrow(),
+        vec![(0, expected[0]), (1, expected[1]), (2, expected[2])]
+    );
+    assert_eq!(
+        exact.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(4)
+    );
+    assert_eq!(
+        exact.cursor().snapshot().consumed(LimitKind::ResultUnits),
+        Some(3)
+    );
+
+    reached.borrow_mut().clear();
+    let mut short = common::construction_account(3, 3);
+    let denied = env.evaluate_tuple(
+        tuple_key.clone(),
+        vec![Box::new(|_| Ok(Outcome::Completed(value.clone())))],
+        &mut short.cursor(),
+        &describe,
+    );
+    assert!(
+        matches!(denied, Err(CompositeEvaluationError::Accounting(GrantStop::Commit {
+        result: AdmissionResult::Denied(denial), ..
+    })) if denial.event.kind == EventKind::Lookup && denial.event.stream_ordinal == 3)
+    );
+    assert_eq!(
+        *reached.borrow(),
+        vec![(0, expected[0]), (1, expected[1]), (2, expected[2])]
+    );
+    assert_eq!(
+        short.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(3)
+    );
+    assert_eq!(
+        short.cursor().snapshot().consumed(LimitKind::ResultUnits),
+        Some(0)
+    );
+
+    // Cancel while resolving the next nested event, after the slot and
+    // type-link grants. The cursor must report the previous grant's fixed
+    // pending continuation and skip the descriptor query and retention.
+    reached.borrow_mut().clear();
+    let cancel = Cancel::new();
+    let mut cancelled = common::construction_account(4, 3).with_cancel(cancel.clone());
+    let describe_cancel = |checkpoint, ordinal| {
+        if let CompositeCheckpoint::Membership {
+            checkpoint: StructuralCheckpoint::Visit { index: 1, .. },
+            ..
+        } = checkpoint
+        {
+            cancel.cancel(CancelCause::Requested);
+        }
+        describe(checkpoint, ordinal)
+    };
+    let stop = env.evaluate_tuple(
+        tuple_key,
+        vec![Box::new(|_| Ok(Outcome::Completed(value.clone())))],
+        &mut cancelled.cursor(),
+        &describe_cancel,
+    );
+    assert!(
+        matches!(stop, Err(CompositeEvaluationError::Accounting(GrantStop::Preflight {
+        stop: PreflightStop::Cancelled(record), pending, ..
+    })) if record.cause == CancelCause::Requested && pending.stream_ordinal == 2)
+    );
+    assert_eq!(*reached.borrow(), vec![(0, expected[0]), (1, expected[1])]);
+    assert_eq!(
+        cancelled.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(2)
+    );
+    assert_eq!(
+        cancelled
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::ResultUnits),
+        Some(0)
+    );
+}
+
+#[trace("FR-113-AC-19")]
+#[test]
+fn omitted_record_slots_spend_no_work_and_preobserved_cancel_wins_over_input_refusal() {
+    use filament_exact::accounting_v2::PreflightStop;
+    use filament_exact::{Cancel, CancelCause, LimitKind, Outcome};
+    use filament_semantic_value::accounting::GrantStop;
+    use filament_semantic_value::declaration::{CompositeEvaluationError, FieldExpression};
+
+    let record = key(72);
+    let env = TypeEnvironment::new(
+        [CompositeDeclaration::new(
+            record.clone(),
+            "OptionalRecord",
+            CompositeShape::Record(
+                (0..300)
+                    .map(|index| {
+                        FieldDeclaration::new(
+                            format!("f{index}"),
+                            ValueType::Boolean,
+                            Presence::Optional,
+                        )
+                    })
+                    .collect(),
+            ),
+        )],
+        [],
+    )
+    .unwrap();
+    let describe = |_, ordinal| common::construction_event(ordinal);
+    let mut account = common::construction_account(0, 1);
+    let result = env
+        .evaluate_record(record.clone(), vec![], &mut account.cursor(), &describe)
+        .unwrap();
+    assert!(
+        matches!(result, Outcome::Completed(Value::Composite(value)) if value.slots().len() == 300 && value.slots().iter().all(|slot| matches!(slot, FieldValue::Absent)))
+    );
+    assert_eq!(
+        account.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(0)
+    );
+    assert_eq!(
+        account.cursor().snapshot().consumed(LimitKind::ResultUnits),
+        Some(1)
+    );
+
+    let cancel = Cancel::new();
+    cancel.cancel(CancelCause::Requested);
+    let mut cancelled = common::construction_account(0, 1).with_cancel(cancel);
+    let stopped = env.evaluate_record(
+        record,
+        vec![("unknown", FieldExpression::Null)],
+        &mut cancelled.cursor(),
+        &describe,
+    );
+    assert!(
+        matches!(stopped, Err(CompositeEvaluationError::Accounting(GrantStop::Preflight {
+        stop: PreflightStop::Cancelled(record), ..
+    })) if record.cause == CancelCause::Requested)
+    );
+    assert_eq!(
+        cancelled.cursor().snapshot().consumed(LimitKind::WorkUnits),
+        Some(0)
+    );
+    assert_eq!(
+        cancelled
+            .cursor()
+            .snapshot()
+            .consumed(LimitKind::ResultUnits),
+        Some(0)
     );
 }

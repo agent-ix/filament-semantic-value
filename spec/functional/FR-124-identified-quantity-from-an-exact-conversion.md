@@ -102,8 +102,8 @@ pub enum HandoffRefusal {
    `NonCanonical`), `identified_quantity` SHALL return `HandoffRefusal::Identity` carrying the
    same refusal as `QuantityUnit::id`, with no quantity and no unit. For `InputBytes`, `bound` is
    16,777,216 and `required` is greater than `bound`.
-4. `identified_quantity` SHALL charge no meter and read no clock or
-   environment: the conversion has charged its work, and the result is a
+4. `identified_quantity` SHALL grant no Cursor event and read no clock or
+   environment: the conversion has paid its events, and the result is a
    function of the conversion.
 5. When a caller records the returned `IdentifiedUnit` with `UnitScope::form`,
    `UnitScope::form` SHALL return the quantity's unit id and `UnitScope::resolve`
@@ -116,27 +116,30 @@ pub enum HandoffRefusal {
    remain distinct even though they carry that node as a component.
 7. The method SHALL use only the crate's existing dependencies, call no
    identity-minting method of `NodeKey`, and add no re-export (FR-060).
-8. On FSV's quantity conversion path, a completed conversion into an integer
-   target SHALL charge `unit.result-retain` with one value occurrence and one
-   result unit, but zero additional work units. `unit.target-domain` has already
-   paid the work of admitting the retained integer. Exact rational and decimal
-   conversion results, quantity arithmetic, and quantity comparison SHALL
-   continue to charge one work unit at `unit.result-retain`. Each retention
-   charge remains atomic and injectable by its named charge point. This rule
-   admits QSpec FR-142-AC-28's `CQ-E13` at its published limits without moving
-   a refusal or changing any target-domain charge.
+8. On FSV's quantity conversion path, a completed conversion into any target
+   family (exact rational, decimal or integer) SHALL grant exactly one
+   result-retention event with one value occurrence, one result unit and zero
+   work units, as the last event of the conversion. The conversion SHALL grant
+   no separate target-domain event: the target placement is the unretained
+   Exact placement entry on the same Cursor, and the owner admits the placed
+   value into its domain without a further grant. Quantity arithmetic and
+   quantity comparison SHALL retain the same way (FR-137-AC-7). A denied
+   retention SHALL leave every earlier grant paid and return no value. This
+   rule admits QSpec FR-142-AC-28's `CQ-E13` at a result limit of one and at
+   a work limit equal to the work its other events pay, without moving a
+   refusal.
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 | --- | --- | --- |
 | FR-124-AC-1 | An exact conversion of a declared quantity into a compound target unit returns a quantity whose magnitude is the converted exact value, whose unit id equals the `IdentifiedUnit`'s id, and whose `IdentifiedUnit::unit()` equals the conversion's `unit()`; an exact conversion into a declared unit does the same with the declared unit's id. | Test (TC-923) |
-| FR-124-AC-2 | After `UnitScope::form` of the returned `IdentifiedUnit`, the returned id equals the quantity's unit id and `UnitScope::resolve` of the quantity returns the conversion's `QuantityUnit`; converting the resolved quantity to joules as in QSpec TC-187 U25 yields the exact value `1`, and each of the two conversions makes one `unit.identity-read`, one `unit.target-domain` and one `unit.result-retain` and no `unit.edge` charge (RT FR-007-AC-23). | Test (TC-923) |
+| FR-124-AC-2 | After `UnitScope::form` of the returned `IdentifiedUnit`, the returned id equals the quantity's unit id and `UnitScope::resolve` of the quantity returns the conversion's `QuantityUnit`; converting the resolved quantity to joules as in QSpec TC-187 U25 yields the exact value `1`, and each of the two conversions grants no unit-edge event and exactly one result-retention event (R 1). | Test (TC-923) |
 | FR-124-AC-3 | A conversion to a decimal target and one to an integer target each return `HandoffRefusal::NotExact` and no quantity. | Test (TC-923) |
 | FR-124-AC-4 | A compound target whose dimensions cancel and whose ordered structural term encoding exceeds the 16 MiB `identity.input_bytes` ceiling returns `HandoffRefusal::Identity(InputBytes { bound: 16_777_216, required })` with `required > bound`, the same refusal as `QuantityUnit::id`, with no quantity and no unit, and the caller's `UnitScope` holds no new unit afterwards. The encoding is measured but neither hashed nor retained as identity. | Test (TC-923) |
 | FR-124-AC-5 | A declared root target with node `r` and a compound target whose sole root term is `(r, 1)` produce distinct unit ids from `identified_quantity` (`Declared(r)` before `Compound([(r, 1)])` in structural order), and resolving the compound quantity returns the compound unit rather than the declared root. | Test (TC-923) |
 | FR-124-AC-6 | The handoff adds no normal dependency or duplicate public identity type, retains the existing public `identified_quantity` signature, calls no `NodeKey::new` or retired digest constructor in production, and passes `make build-no-std`, `make lint` and `cargo build --locked`. | Inspection and Analysis (TC-923) |
-| FR-124-AC-7 | Exact `2 m` into `Int[-2,2]` completes as integer `2` with no loss under QSpec `CQ-E13` limits `L(2,0,0,1,2,1)`, admitting identity-read, target-domain, then result-retain with final work 2, occurrence 1 and result 1. Work limit 1 denies target-domain; result limit 0 and injected result-retain denial stop atomically without adding its counters, with the injected record naming zero next work; occurrence limit 0 denies identity-read before either later charge. Exact rational and decimal conversion retention still costs one work unit. | Test (TC-923) |
+| FR-124-AC-7 | Exact `2 m` into `Int[-2,2]` completes as integer `2` with no loss and consumes one result unit, with a result limit of one. A work limit equal to the work paid by every event before the retention (the work paid when a result limit of 0 denies the retention) admits it, so retention adds no work. A result limit of zero denies the result-retention event and leaves every earlier grant paid and no value; a value-occurrence limit of zero denies the identity read as the first event, with nothing paid. Exact rational and decimal conversions retain once as well. | Test (TC-923) |
 
 ## Dependencies
 

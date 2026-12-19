@@ -7,9 +7,43 @@
 
 use std::{format, string::String, vec, vec::Vec};
 
+use filament_exact::accounting_v2::{EventDescriptor, EventKind, EventLocus, SelectedAccount};
 use filament_exact::{
     EffectiveId, NodeKey, OriginalDeclarationKey, PathSegment, UniverseId, VariantId,
 };
+
+pub fn construction_event(ordinal: u64) -> EventDescriptor {
+    EventDescriptor {
+        kind: EventKind::Span,
+        stream_ordinal: ordinal,
+        phase_block: None,
+        locus: EventLocus::RoutePosition { route: 0, ordinal },
+    }
+}
+
+pub fn construction_account(work_units: u64, result_units: u64) -> SelectedAccount {
+    account(work_units, result_units, 0)
+}
+
+pub fn account(work_units: u64, result_units: u64, projection_bytes: u64) -> SelectedAccount {
+    SelectedAccount::new(
+        filament_exact::ScalarLimits {
+            integer_bits: u64::MAX,
+            decimal_digits: u64::MAX,
+            scale_expansion: u64::MAX,
+            text_input_bytes: u64::MAX,
+            text_scalars: u64::MAX,
+            normalized_scalars: u64::MAX,
+            unit_edges: u64::MAX,
+            value_occurrences: u64::MAX,
+            work_units,
+            result_units,
+            projection_bytes,
+        },
+        construction_event(0),
+    )
+    .expect("valid construction fixture account")
+}
 
 #[allow(
     clippy::disallowed_methods,

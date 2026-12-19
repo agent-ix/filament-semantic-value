@@ -26,7 +26,7 @@
 //!
 //! [`FieldDeclaration`], [`Component`], [`ConstructionCause`] and
 //! [`ConstructionRefusal`] are not kernel types: a field is identified here by
-//! its declared *name* (a `str`-keyed lookup, `match_names`/`fill_slots`), not by
+//! its declared *name* (a `str`-keyed lookup, `match_names_with_funding`/`fill_slots`), not by
 //! the kernel's opaque `MemberId` (`filament_exact::FieldDeclaration`'s own key).
 //! `ConstructionCause` also carries `UnknownDeclaration`, which the kernel's own
 //! `ConstructionCause` has no need of: the kernel's `record`/`tuple` take their
@@ -36,7 +36,7 @@
 //! Because of this, `TypeEnvironment` cannot call the kernel's checked
 //! `record`/`tuple` constructors either (they need the kernel's `MemberId`-keyed
 //! `FieldDeclaration`); it does its own name-keyed checking through
-//! `fill_slots`/`match_names`, and then calls the kernel's trusted, unchecked
+//! `fill_slots`/`match_names_with_funding`, and then calls the kernel's trusted, unchecked
 //! [`from_admitted_slots`] to materialize the result -- mirroring
 //! `filament_exact::OptionValue::from_admitted`'s identical bypass role.
 //!
@@ -52,9 +52,9 @@
 //! compensation, since `Population<T>[N]` is reachable there directly as a bare
 //! parameter type.
 
-use crate::native_funding::{FundedStop, FundingFailure, NativeFunding};
+use crate::native_funding::{FundingFailure, NativeFunding};
 
-use alloc::borrow::{Cow, ToOwned};
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 #[cfg(test)]
 use alloc::collections::BTreeMap;
@@ -63,19 +63,22 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use filament_exact::{
-    compare_shifted, Charge, ChargePoint, CheckedInvariantCause, ComparisonOperator, Decimal,
-    DecimalOperation, DecimalType, IllTyped, IllTypedCause, Integer, LimitKind, Meter, Outcome,
-    Presence, Quantity, Rational, Refusal, UnitId,
+use filament_exact::accounting_v2::{
+    Cursor, EventDescriptor, EventKind, GrantRequest, SizeIncrement,
 };
 use filament_exact::{
-    from_admitted_slots, retain_composite, Deferred, FieldValue, Value, ValueType,
+    compare_shifted, CheckedInvariantCause, ComparisonOperator, IllTyped, IllTypedCause, Integer,
+    LimitKind, Outcome, Presence, Quantity, Rational, Refusal, UnitId,
 };
+#[cfg(any(test, kani))]
+use filament_exact::{Decimal, DecimalType};
+use filament_exact::{from_admitted_slots, FieldValue, Value, ValueType};
 
+use crate::accounting::{self, GrantStop};
 use crate::enumeration::EnumMemberIndex;
 #[cfg(test)]
-use crate::quantity::convert_quantity;
-use crate::quantity::{ConvertedValue, QuantityTarget, UnitScope, UnitTable};
+use crate::quantity::{convert_quantity, ConvertedValue, QuantityTarget};
+use crate::quantity::{UnitScope, UnitTable};
 use crate::stop::{outcome_from_stop, outcome_into_stop, Stop};
 use core::alloc::Layout;
 use core::fmt;
@@ -93,14 +96,19 @@ use crate::supplied_membership::{
 };
 
 mod admitted;
+mod checked_accounting;
 pub(crate) use admitted::materialize_admitted;
 pub use admitted::{
     AdmittedEqualityDecision, EqualityDecisionDescriptor, EqualityEnumDeclarationDescriptor,
     EqualityEnumMemberDescriptor, EqualityUnitDescriptor, EqualityUnitEdgeDescriptor,
     EqualityUnitForm,
 };
+pub(crate) use checked_accounting::CheckedAccounting;
+pub use checked_accounting::{CheckedExactError, CheckedValueError};
 
 mod membership;
+mod structural_accounting;
+pub use structural_accounting::{StructuralCheckpoint, StructuralVisit};
 
 /// One object-type field's identity: the object type that declares it and
 /// its declared name (QSpec FR-151 field redefinition names its target this way).
@@ -984,6 +992,181 @@ impl FieldDeclaration {
     }
 }
 
+/// A deferred member expression evaluated on the original caller's cursor.
+pub type Deferred<'a> = Box<dyn FnOnce(&mut Cursor<'_>) -> Result<Outcome<Value>, GrantStop> + 'a>;
+
+/// A runtime construction boundary, in declared slot order. A caller binds
+/// each boundary to its authenticated checked locus and static continuation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompositeCheckpoint {
+    /// The owner is about to consume this supplied slot.
+    Slot(usize),
+    /// The checked expression in this position is about to execute.
+    Member(usize),
+    /// A reached member's nested structural check or its fixed continuation.
+    Membership {
+        /// The declared member position.
+        slot: usize,
+        /// The membership walk's actual event or static continuation.
+        checkpoint: StructuralCheckpoint,
+    },
+    /// The completed composite's full result-retention gate.
+    Retention,
+    /// The caller's next continuation, including final settlement.
+    Continue,
+}
+
+/// A construction input or accounting failure, before a retained value is
+/// exposed. Ordinary language outcomes remain in the successful return arm.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum CompositeEvaluationError {
+    /// The declaration or supplied fields/positions did not admit construction.
+    #[error(transparent)]
+    Construction(#[from] ConstructionRefusal),
+    /// The caller's original accounting stream stopped.
+    #[error(transparent)]
+    Accounting(#[from] GrantStop),
+    /// Membership could not be decided because its native environment stopped.
+    #[error("composite member admission stopped: {0:?}")]
+    Environment(EnvironmentFailure),
+}
+
+impl From<StorageFailure> for CompositeEvaluationError {
+    fn from(failure: StorageFailure) -> Self {
+        Self::Construction(ConstructionRefusal {
+            component: Component::Value,
+            cause: failure.into(),
+        })
+    }
+}
+
+impl From<FundingFailure<GrantStop>> for CompositeEvaluationError {
+    fn from(failure: FundingFailure<GrantStop>) -> Self {
+        match failure {
+            FundingFailure::Caller(stop) => Self::Accounting(stop),
+            FundingFailure::Storage(failure) => failure.into(),
+        }
+    }
+}
+
+impl From<SlotFundingRefusal<GrantStop>> for CompositeEvaluationError {
+    fn from(failure: SlotFundingRefusal<GrantStop>) -> Self {
+        match failure {
+            SlotFundingRefusal::Funding(failure) => failure.into(),
+            SlotFundingRefusal::Invalid(refusal) => Self::Construction(refusal),
+        }
+    }
+}
+
+fn composite_descriptor(
+    describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    checkpoint: CompositeCheckpoint,
+    ordinal: u64,
+) -> EventDescriptor {
+    let mut descriptor = describe(checkpoint, ordinal);
+    descriptor.stream_ordinal = ordinal;
+    match checkpoint {
+        CompositeCheckpoint::Slot(_) => {
+            descriptor.kind = EventKind::CollectionVisit;
+            descriptor.phase_block = None;
+        }
+        CompositeCheckpoint::Retention => {
+            descriptor.kind = EventKind::ResultRetention;
+            descriptor.phase_block = None;
+        }
+        CompositeCheckpoint::Member(_)
+        | CompositeCheckpoint::Membership { .. }
+        | CompositeCheckpoint::Continue => {}
+    }
+    descriptor
+}
+
+#[implements("FR-113-AC-19")]
+fn visit_composite_slot(
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    slot: usize,
+    next: CompositeCheckpoint,
+) -> Result<(), GrantStop> {
+    let ordinal = cursor.pending().stream_ordinal;
+    let next_ordinal = accounting::next_ordinal(cursor)?;
+    accounting::grant(
+        cursor,
+        GrantRequest {
+            event: composite_descriptor(describe, CompositeCheckpoint::Slot(slot), ordinal),
+            next_pending: composite_descriptor(describe, next, next_ordinal),
+            work: 1,
+            results: 0,
+            projection: 0,
+            sizes: Vec::new(),
+        },
+    )
+}
+
+fn add_composite_occurrence(total: &mut Option<u64>, value: &Value) {
+    *total = total.and_then(|count| count.checked_add(value.occ().to_u64()?));
+}
+
+#[implements("FR-113-AC-19")]
+fn retain_composite_occurrences(
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    occurrences: Option<u64>,
+) -> Result<(), GrantStop> {
+    let ordinal = cursor.pending().stream_ordinal;
+    let next_ordinal = accounting::next_ordinal(cursor)?;
+    let event = composite_descriptor(describe, CompositeCheckpoint::Retention, ordinal);
+    let occurrences = occurrences.ok_or_else(|| GrantStop::AmountOverflow {
+        event: event.clone(),
+        pending: cursor.pending().clone(),
+        paid: cursor.snapshot(),
+    })?;
+    accounting::grant(
+        cursor,
+        GrantRequest {
+            event,
+            next_pending: composite_descriptor(
+                describe,
+                CompositeCheckpoint::Continue,
+                next_ordinal,
+            ),
+            work: 0,
+            results: occurrences,
+            projection: 0,
+            sizes: vec![SizeIncrement {
+                kind: LimitKind::ValueOccurrences,
+                amount: occurrences,
+            }],
+        },
+    )
+}
+
+fn materialized_composite(
+    result: Result<Value, filament_exact::ValueFundingError<GrantStop>>,
+) -> Result<Outcome<Value>, CompositeEvaluationError> {
+    result
+        .map(Outcome::Completed)
+        .map_err(|failure| match failure {
+            filament_exact::ValueFundingError::Policy(stop) => stop.into(),
+            filament_exact::ValueFundingError::Capacity { requested } => ConstructionRefusal {
+                component: Component::Value,
+                cause: ConstructionCause::StorageCapacity(StorageRequest::new(
+                    requested,
+                    StorageUnit::Bytes,
+                )),
+            }
+            .into(),
+            filament_exact::ValueFundingError::Allocation { requested } => ConstructionRefusal {
+                component: Component::Value,
+                cause: ConstructionCause::StorageDenied(StorageRequest::new(
+                    requested,
+                    StorageUnit::Bytes,
+                )),
+            }
+            .into(),
+        })
+}
+
 /// A record field in a record value expression. Omitting a `?` field
 /// constructs `absent`.
 pub enum FieldExpression<'a> {
@@ -1076,26 +1259,6 @@ fn refuse<T>(component: Component, cause: ConstructionCause) -> Result<T, Constr
     Err(ConstructionRefusal { component, cause })
 }
 
-/// Index supplied entries by declared name, refusing an undeclared or
-/// repeated name. This module's own `TypeEnvironment::evaluate_record` uses
-/// it to match supplied `FieldExpression`s to declared fields the same way
-/// [`fill_slots`] matches supplied `FieldValue`s.
-#[implements("FR-106-AC-16", "FR-106-AC-17")]
-fn match_names<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>, T>(
-    declared: D,
-    supplied: Vec<(&str, T)>,
-) -> Result<OrderedIndex<&str, T>, ConstructionRefusal> {
-    let mut permit = |_| Ok::<_, core::convert::Infallible>(());
-    let funding = NativeFunding::legacy(&mut permit);
-    let mut fields = Vec::new();
-    for field in declared {
-        funding
-            .push_with_retention(&mut fields, field, filament_exact::ValueRetention::Temporary)
-            .map_err(slot_storage_refusal)?;
-    }
-    match_names_with_funding(&fields, supplied, &funding).map_err(legacy_slot_refusal)
-}
-
 pub(crate) enum SlotFundingRefusal<E> {
     Funding(FundingFailure<E>),
     Invalid(ConstructionRefusal),
@@ -1167,7 +1330,9 @@ fn field_refusal<E>(
     }))
 }
 
-#[implements("FR-106-AC-16", "FR-106-AC-17")]
+/// Index the original supplied fields before any expression executes. The
+/// caller's native callback admits each reached lookup and refusal payload.
+#[implements("FR-106-AC-16", "FR-106-AC-17", "FR-113-AC-19")]
 fn match_names_with_funding<'n, F: AsRef<FieldDeclaration>, T, E>(
     declared: &[F],
     supplied: Vec<(&'n str, T)>,
@@ -1226,7 +1391,11 @@ pub fn fill_slots<F: AsRef<FieldDeclaration>, D: Clone + IntoIterator<Item = F>>
     let mut fields = Vec::new();
     for field in declared {
         funding
-            .push_with_retention(&mut fields, field, filament_exact::ValueRetention::Temporary)
+            .push_with_retention(
+                &mut fields,
+                field,
+                filament_exact::ValueRetention::Temporary,
+            )
             .map_err(slot_storage_refusal)?;
     }
     fill_slots_with_funding(types, &fields, supplied, &funding)
@@ -3667,7 +3836,7 @@ impl TypeEnvironment {
         self.same_type_with_comparison(
             left,
             right,
-            &mut || funding.work(1),
+            &mut |_| funding.work(1),
             &mut |a, b| funding.compare(a, b),
             &mut |a, b| funding.same_type(a, b),
         )
@@ -4112,24 +4281,52 @@ impl TypeEnvironment {
         self.same_type_with_comparison(
             left,
             right,
-            before,
+            &mut |_| before(),
             &mut |a, b| Ok(a.cmp(b)),
             &mut |a, b| Ok(a == b),
         )
     }
 
-    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5", "FR-113-AC-20")]
     fn same_type_with_comparison<E>(
         &self,
         left: &ValueType,
         right: &ValueType,
-        before: &mut impl FnMut() -> Result<(), E>,
+        before: &mut impl FnMut(StructuralVisit) -> Result<(), E>,
         compare: &mut impl FnMut(&NodeKey, &NodeKey) -> Result<core::cmp::Ordering, E>,
+        same_leaf: &mut impl FnMut(&ValueType, &ValueType) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        Self::same_type_structure(
+            left,
+            right,
+            before,
+            &mut |left, right, before| {
+                self.same_composite_with_comparison(
+                    left,
+                    right,
+                    &mut || before(StructuralVisit::KeyComparison),
+                    compare,
+                )
+            },
+            same_leaf,
+        )
+    }
+
+    #[implements("FR-113-AC-20")]
+    fn same_type_structure<E>(
+        left: &ValueType,
+        right: &ValueType,
+        before: &mut impl FnMut(StructuralVisit) -> Result<(), E>,
+        same_composite: &mut impl FnMut(
+            &NodeKey,
+            &NodeKey,
+            &mut dyn FnMut(StructuralVisit) -> Result<(), E>,
+        ) -> Result<bool, E>,
         same_leaf: &mut impl FnMut(&ValueType, &ValueType) -> Result<bool, E>,
     ) -> Result<bool, E> {
         let (mut left, mut right) = (left, right);
         loop {
-            before()?;
+            before(StructuralVisit::TypeLink)?;
             match (left, right) {
                 (ValueType::Option(a), ValueType::Option(b)) => {
                     left = a;
@@ -4144,11 +4341,11 @@ impl TypeEnvironment {
                 }
                 (ValueType::Map(a), ValueType::Map(b)) => {
                     if a.bound() != b.bound()
-                        || !self.same_type_with_comparison(
+                        || !Self::same_type_structure(
                             a.key(),
                             b.key(),
                             before,
-                            compare,
+                            same_composite,
                             same_leaf,
                         )?
                     {
@@ -4158,7 +4355,7 @@ impl TypeEnvironment {
                     right = b.values();
                 }
                 (ValueType::Composite(a), ValueType::Composite(b)) => {
-                    return self.same_composite_with_comparison(a, b, before, compare);
+                    return same_composite(a, b, before);
                 }
                 // QExact FR-387 identity: unit and both bounds.
                 (ValueType::BoundedQuantity(_), ValueType::BoundedQuantity(_)) => {
@@ -4169,7 +4366,7 @@ impl TypeEnvironment {
         }
     }
 
-    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5", "FR-113-AC-20")]
     fn same_composite_with_comparison<E>(
         &self,
         left: &NodeKey,
@@ -4615,23 +4812,6 @@ impl TypeEnvironment {
         )
     }
 
-    /// [`Self::admits`] for the evaluator callers, whose kernel `Stop` has no
-    /// storage-failure channel (a typed one needs a storage variant in
-    /// `filament-exact`'s `Stop` or `CheckedInvariantCause`). A failed worklist
-    /// reservation is a real allocator failure here, and it aborts as the
-    /// infallible worklist growth did before the seam. It is never reported as
-    /// a value that is not admitted.
-    fn admits_or_abort(&self, value_type: &ValueType, value: &Value) -> bool {
-        match self.admits_checked(value_type, value) {
-            Ok(admitted) => admitted,
-            Err(StorageFailure::Allocation(request) | StorageFailure::Capacity(request)) => {
-                let layout =
-                    Layout::array::<usize>(request.amount()).unwrap_or(Layout::new::<usize>());
-                alloc::alloc::handle_alloc_error(layout)
-            }
-        }
-    }
-
     /// [`Self::admits`] reporting only the storage classifications its
     /// reservations can produce, for callers that map them to their own
     /// refusal.
@@ -4680,6 +4860,43 @@ impl TypeEnvironment {
         value: &Value,
         funding: &NativeFunding<'_, E>,
     ) -> Result<(), SlotFundingRefusal<E>> {
+        self.admits_for_closure_observed(expected, value, funding, &mut |_, _| Ok(()))
+    }
+
+    #[implements("FR-113-AC-20")]
+    fn admits_for_closure_observed<E>(
+        &self,
+        expected: &ValueType,
+        value: &Value,
+        funding: &NativeFunding<'_, E>,
+        before: &mut impl FnMut(
+            crate::supplied_membership::MembershipEvent,
+            MembershipLocus,
+        ) -> Result<(), E>,
+    ) -> Result<(), SlotFundingRefusal<E>> {
+        self.admits_for_closure_with_leaves(
+            expected,
+            value,
+            funding,
+            before,
+            &mut |expected, value| membership::admits_leaf_native(expected, value, funding),
+            &mut |expected, actual| funding.same_type(expected, actual),
+        )
+    }
+
+    #[implements("FR-113-AC-20", "FR-137-AC-5")]
+    fn admits_for_closure_with_leaves<E>(
+        &self,
+        expected: &ValueType,
+        value: &Value,
+        funding: &NativeFunding<'_, E>,
+        before: &mut impl FnMut(
+            crate::supplied_membership::MembershipEvent,
+            MembershipLocus,
+        ) -> Result<(), E>,
+        admits_leaf: &mut impl FnMut(&ValueType, &Value) -> Result<bool, FundingFailure<E>>,
+        same_leaf: &mut impl FnMut(&ValueType, &ValueType) -> Result<bool, FundingFailure<E>>,
+    ) -> Result<(), SlotFundingRefusal<E>> {
         struct Reservations<'f, 'a, E> {
             funding: &'f NativeFunding<'a, E>,
             refusal: core::cell::RefCell<Option<FundingFailure<E>>>,
@@ -4689,9 +4906,9 @@ impl TypeEnvironment {
                 self.funding
                     .initialize(filament_exact::ValueRetention::Kept, bytes)
                     .map_err(|error| {
-                    *self.refusal.borrow_mut() = Some(error);
-                    StorageFailure::Allocation(StorageRequest::new(bytes, StorageUnit::Bytes))
-                })
+                        *self.refusal.borrow_mut() = Some(error);
+                        StorageFailure::Allocation(StorageRequest::new(bytes, StorageUnit::Bytes))
+                    })
             }
 
             fn initialize_payload(
@@ -4746,6 +4963,9 @@ impl TypeEnvironment {
             at,
             funding,
             &reservation,
+            before,
+            admits_leaf,
+            same_leaf,
         );
         let refusal = reservation.refusal.into_inner();
         match refusal {
@@ -6251,29 +6471,53 @@ impl TypeEnvironment {
         Ok(UnionValue::from_admitted(binding.clone(), payload))
     }
 
-    /// Evaluate payload positions in order, propagating the first stopped outcome,
-    /// then retain the completed union once under the existing composite schedule.
+    /// Evaluate payload positions in order on the caller's exclusive cursor.
+    /// `describe` provides each checked locus and the fixed continuation of
+    /// the current grant. Retain a completed union once, before publication.
+    #[implements("FR-113-AC-19", "FR-113-AC-20")]
     pub fn evaluate_union(
         &self,
         declaration: NodeKey,
         variant: VariantId,
         payload: Vec<Deferred<'_>>,
-        meter: &mut Meter,
-    ) -> Result<Outcome<Value>, ConstructionRefusal> {
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    ) -> Result<Outcome<Value>, CompositeEvaluationError> {
+        accounting::check_cancellation(cursor)?;
         let member = self.union_positions(declaration, variant, payload.len())?;
         let Some(binding) = member.member() else {
-            return refuse(Component::Value, ConstructionCause::TypeMismatch);
+            return Err(ConstructionRefusal {
+                component: Component::Value,
+                cause: ConstructionCause::TypeMismatch,
+            }
+            .into());
         };
-        let mut values = Vec::with_capacity(member.positions.len());
-        for (value_type, expression) in member.positions.iter().zip(payload) {
-            match admitted(self, value_type, expression(meter)) {
-                Ok(value) => values.push(value),
+        let mut values = Vec::new();
+        let mut occurrences = Some(1);
+        for (index, (value_type, expression)) in member.positions.iter().zip(payload).enumerate() {
+            visit_composite_slot(cursor, describe, index, CompositeCheckpoint::Member(index))?;
+            let outcome = expression(cursor)?;
+            match admitted(self, value_type, outcome, cursor, &|checkpoint, ordinal| {
+                describe(
+                    CompositeCheckpoint::Membership {
+                        slot: index,
+                        checkpoint,
+                    },
+                    ordinal,
+                )
+            })? {
+                Ok(value) => {
+                    add_composite_occurrence(&mut occurrences, &value);
+                    try_push(&mut values, value, &GlobalReservations)?;
+                }
                 Err(stop) => return Ok(outcome_from_stop(Err(stop))),
             }
         }
-        Ok(retain_composite(
-            UnionValue::from_admitted(binding.clone(), values),
-            meter,
+        retain_composite_occurrences(cursor, describe, occurrences)?;
+        materialized_composite(UnionValue::from_admitted_with_funding(
+            binding.clone(),
+            values,
+            &mut |_| accounting::check_cancellation(cursor),
         ))
     }
 
@@ -6302,72 +6546,185 @@ impl TypeEnvironment {
     /// decided before any field expression runs. Field expressions then run in
     /// declaration order, whatever the source order; the first one that does
     /// not complete becomes the outcome and no later one runs. A completed
-    /// record charges `composite.result-retain`.
+    /// record's slots and final retention are admitted on the caller's
+    /// exclusive cursor. `describe` binds their checked loci and continuations.
+    #[implements("FR-113-AC-4", "FR-113-AC-19", "FR-113-AC-20")]
     pub fn evaluate_record(
         &self,
         declaration: NodeKey,
         fields: Vec<(&str, FieldExpression<'_>)>,
-        meter: &mut Meter,
-    ) -> Result<Outcome<Value>, ConstructionRefusal> {
-        let Some(CompositeShape::Record(declared)) = self.shape(declaration.clone()) else {
-            return refuse(Component::Value, ConstructionCause::UnknownDeclaration);
-        };
-        let mut supplied = match_names(declared, fields)?;
-        let mut plan = Vec::with_capacity(declared.len());
-        for field in declared {
-            let expression = supplied.remove(&field.name());
-            let component = || Component::Field(field.name().to_owned());
-            match (&expression, field.presence()) {
-                (None, Presence::Required) => {
-                    return refuse(component(), ConstructionCause::MissingField)
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    ) -> Result<Outcome<Value>, CompositeEvaluationError> {
+        accounting::check_cancellation(cursor)?;
+        let plan = {
+            // Admission and name matching perform no logical slot visits.
+            // The existing native walker nevertheless observes the original
+            // cursor at each actual comparison, reservation and refusal copy.
+            let mut poll = |_| accounting::check_cancellation(cursor);
+            let funding = NativeFunding::new(&mut poll);
+            let shape = self
+                .composite_with_comparison(
+                    &declaration,
+                    &mut || funding.work(1),
+                    &mut |left, right| funding.compare(left, right),
+                )?
+                .map(CompositeDeclaration::shape);
+            funding.work(1)?;
+            let Some(CompositeShape::Record(declared)) = shape else {
+                return Err(ConstructionRefusal {
+                    component: Component::Value,
+                    cause: ConstructionCause::UnknownDeclaration,
                 }
-                (Some(FieldExpression::Null), Presence::Required) => {
-                    return refuse(component(), ConstructionCause::NullForRequiredField)
+                .into());
+            };
+            let mut supplied = match match_names_with_funding(declared, fields, &funding) {
+                Err(SlotFundingRefusal::Invalid(refusal)) => {
+                    // A refusal's diagnostic may have required native copy
+                    // work. Observe cancellation again before returning it.
+                    funding.work(0)?;
+                    return Err(refusal.into());
                 }
-                (None | Some(FieldExpression::Null | FieldExpression::Evaluate(_)), _) => {}
+                other => other?,
+            };
+            let mut plan = funding.vector(declared.len())?;
+            for field in declared {
+                funding.work(1)?;
+                let expression = supplied.remove_with_comparison(
+                    &field.name(),
+                    &mut |amount| funding.work(amount),
+                    &mut |left, right| funding.compare(left, right),
+                )?;
+                let refusal = match (&expression, field.presence()) {
+                    (None, Presence::Required) => Some(ConstructionCause::MissingField),
+                    (Some(FieldExpression::Null), Presence::Required) => {
+                        Some(ConstructionCause::NullForRequiredField)
+                    }
+                    (None | Some(FieldExpression::Null | FieldExpression::Evaluate(_)), _) => None,
+                };
+                if let Some(cause) = refusal {
+                    let refusal = field_refusal(field.name(), cause, &funding)?;
+                    funding.work(0)?;
+                    return Err(refusal.into());
+                }
+                funding.push_with_retention(
+                    &mut plan,
+                    (field, expression),
+                    filament_exact::ValueRetention::Temporary,
+                )?;
             }
-            plan.push((field, expression));
-        }
-        let mut slots = Vec::with_capacity(plan.len());
-        for (field, expression) in plan {
+            plan
+        };
+        let mut slots = Vec::new();
+        let mut occurrences = Some(1);
+        let mut plan = plan.into_iter();
+        loop {
+            accounting::check_cancellation(cursor)?;
+            let Some((field, expression)) = plan.next() else {
+                break;
+            };
+            let index = slots.len();
             let slot = match expression {
                 None => FieldValue::Absent,
-                Some(FieldExpression::Null) => FieldValue::Null,
+                Some(FieldExpression::Null) => {
+                    let mut next = CompositeCheckpoint::Retention;
+                    for (offset, (_, expression)) in plan.as_slice().iter().enumerate() {
+                        accounting::check_cancellation(cursor)?;
+                        if expression.is_some() {
+                            next = CompositeCheckpoint::Slot(index + offset + 1);
+                            break;
+                        }
+                    }
+                    visit_composite_slot(cursor, describe, index, next)?;
+                    FieldValue::Null
+                }
                 Some(FieldExpression::Evaluate(expression)) => {
-                    match admitted(self, field.value_type(), expression(meter)) {
-                        Ok(value) => FieldValue::Present(value),
+                    visit_composite_slot(
+                        cursor,
+                        describe,
+                        index,
+                        CompositeCheckpoint::Member(index),
+                    )?;
+                    let outcome = expression(cursor)?;
+                    match admitted(
+                        self,
+                        field.value_type(),
+                        outcome,
+                        cursor,
+                        &|checkpoint, ordinal| {
+                            describe(
+                                CompositeCheckpoint::Membership {
+                                    slot: index,
+                                    checkpoint,
+                                },
+                                ordinal,
+                            )
+                        },
+                    )? {
+                        Ok(value) => {
+                            add_composite_occurrence(&mut occurrences, &value);
+                            FieldValue::Present(value)
+                        }
                         Err(stop) => return Ok(outcome_from_stop(Err(stop))),
                     }
                 }
             };
-            slots.push(slot);
+            let mut poll = |_| accounting::check_cancellation(cursor);
+            NativeFunding::new(&mut poll).push_with_retention(
+                &mut slots,
+                slot,
+                filament_exact::ValueRetention::Temporary,
+            )?;
         }
-        Ok(retain_composite(
-            composite(declaration, slots.into_boxed_slice()),
-            meter,
+        retain_composite_occurrences(cursor, describe, occurrences)?;
+        accounting::check_cancellation(cursor)?;
+        materialized_composite(filament_exact::from_admitted_slots_with_funding(
+            declaration,
+            slots.into_boxed_slice(),
+            &mut |_| accounting::check_cancellation(cursor),
         ))
     }
 
     /// Evaluate a tuple call `T(e, ...)`: the arity is checked first, then the
     /// arguments run in position order under the first-stopped rule, then a
-    /// completed tuple charges `composite.result-retain`.
+    /// completed tuple pays its retention on the caller's cursor. `describe`
+    /// supplies checked loci and the next continuation.
+    #[implements("FR-113-AC-4", "FR-113-AC-19", "FR-113-AC-20")]
     pub fn evaluate_tuple(
         &self,
         declaration: NodeKey,
         positions: Vec<Deferred<'_>>,
-        meter: &mut Meter,
-    ) -> Result<Outcome<Value>, ConstructionRefusal> {
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(CompositeCheckpoint, u64) -> EventDescriptor,
+    ) -> Result<Outcome<Value>, CompositeEvaluationError> {
+        accounting::check_cancellation(cursor)?;
         let declared = self.tuple_positions(declaration.clone(), positions.len())?;
-        let mut slots = Vec::with_capacity(declared.len());
-        for (value_type, expression) in declared.iter().zip(positions) {
-            match admitted(self, value_type, expression(meter)) {
-                Ok(value) => slots.push(FieldValue::Present(value)),
+        let mut slots = Vec::new();
+        let mut occurrences = Some(1);
+        for (index, (value_type, expression)) in declared.iter().zip(positions).enumerate() {
+            visit_composite_slot(cursor, describe, index, CompositeCheckpoint::Member(index))?;
+            let outcome = expression(cursor)?;
+            match admitted(self, value_type, outcome, cursor, &|checkpoint, ordinal| {
+                describe(
+                    CompositeCheckpoint::Membership {
+                        slot: index,
+                        checkpoint,
+                    },
+                    ordinal,
+                )
+            })? {
+                Ok(value) => {
+                    add_composite_occurrence(&mut occurrences, &value);
+                    try_push(&mut slots, FieldValue::Present(value), &GlobalReservations)?;
+                }
                 Err(stop) => return Ok(outcome_from_stop(Err(stop))),
             }
         }
-        Ok(retain_composite(
-            composite(declaration, slots.into_boxed_slice()),
-            meter,
+        retain_composite_occurrences(cursor, describe, occurrences)?;
+        materialized_composite(filament_exact::from_admitted_slots_with_funding(
+            declaration,
+            slots.into_boxed_slice(),
+            &mut |_| accounting::check_cancellation(cursor),
         ))
     }
 
@@ -6822,18 +7179,37 @@ fn duplicate_name<'a, R: ReservationPolicy>(
 }
 
 /// The completed value of a deferred expression, which a checked program
-/// guarantees is a member of `value_type`. Its only callers are
-/// `evaluate_record`/`evaluate_tuple` below.
+/// guarantees is a member of `value_type`. A stopped child is propagated
+/// without running another membership check. The native conformance walk
+/// retains its independent storage errors and observes the original cursor's
+/// cancellation at its native boundaries.
+#[implements("FR-113-AC-4", "FR-113-AC-20")]
 fn admitted(
     types: &TypeEnvironment,
     value_type: &ValueType,
     outcome: Outcome<Value>,
-) -> Result<Value, Stop> {
-    let value = outcome_into_stop(outcome)?;
-    if types.admits_or_abort(value_type, &value) {
-        Ok(value)
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(StructuralCheckpoint, u64) -> EventDescriptor,
+) -> Result<Result<Value, Stop>, CompositeEvaluationError> {
+    let value = match outcome_into_stop(outcome) {
+        Ok(value) => value,
+        Err(stop) => return Ok(Err(stop)),
+    };
+    accounting::check_cancellation(cursor)?;
+    let admitted = types
+        .admits_with_cursor(value_type, &value, cursor, describe)
+        .map_err(|error| match error {
+            AdmissionWorkError::Caller(stop) => CompositeEvaluationError::Accounting(stop),
+            AdmissionWorkError::Environment(failure) => {
+                CompositeEvaluationError::Environment(failure)
+            }
+        })?;
+    if admitted {
+        Ok(Ok(value))
     } else {
-        Err(invariant(CheckedInvariantCause::DeferredResultNotAdmitted))
+        Ok(Err(invariant(
+            CheckedInvariantCause::DeferredResultNotAdmitted,
+        )))
     }
 }
 
@@ -7128,15 +7504,14 @@ impl CheckedEquality {
         types: &TypeEnvironment,
         left: &Value,
         right: &Value,
-        meter: &mut Meter,
-    ) -> Outcome<bool> {
-        outcome_from_stop(crate::native_funding::semantic_permitting(|funding| {
-            self.run_native(types, left, right, meter, funding)
-        }))
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(u64) -> EventDescriptor,
+    ) -> Result<Outcome<bool>, CheckedValueError<core::convert::Infallible>> {
+        self.evaluate_with_funding(types, left, right, cursor, describe, &mut |_| Ok(()))
     }
 
-    /// Evaluate the selected schedule through the original native owners,
-    /// retaining the supplied semantic Meter and caller admission prefix.
+    /// Evaluate the selected schedule on the original caller's accounting
+    /// cursor, forwarding native funding requests to the caller.
     /// # Errors
     /// Caller denial/cancellation and native capacity/allocation errors are
     /// distinct from the original semantic Outcome and invariant refusals.
@@ -7146,12 +7521,16 @@ impl CheckedEquality {
         types: &TypeEnvironment,
         left: &Value,
         right: &Value,
-        meter: &mut Meter,
+        cursor: &mut Cursor<'_>,
+        describe: &dyn Fn(u64) -> EventDescriptor,
         before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-    ) -> Result<Outcome<bool>, filament_exact::ValueFundingError<E>> {
-        FundedStop::split(self.run_native(types, left, right, meter, &NativeFunding::new(before)))
-            .map(outcome_from_stop)
-            .map_err(FundingFailure::into_value)
+    ) -> Result<Outcome<bool>, CheckedValueError<E>> {
+        let accounting = CheckedAccounting::new(cursor, describe, before);
+        match self.run_native(types, left, right, &accounting) {
+            Ok(value) => Ok(Outcome::Completed(value)),
+            Err(CheckedValueError::Semantic(stop)) => Ok(outcome_from_stop(Err(stop))),
+            Err(error) => Err(error),
+        }
     }
 
     #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
@@ -7160,73 +7539,126 @@ impl CheckedEquality {
         types: &TypeEnvironment,
         left: &Value,
         right: &Value,
-        meter: &mut Meter,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<bool, FundedStop<E>> {
-        funding.work(1)?;
+        accounting: &CheckedAccounting<'_, '_, E>,
+    ) -> Result<bool, CheckedValueError<E>> {
+        accounting.native(|funding| funding.work(1))?;
         let units = UnitScope::new(&self.units);
-        let left = operand_value_native(types, &self.left, left, &units, meter, funding)?;
-        let right = operand_value_native(types, &self.right, right, &units, meter, funding)?;
-        funding.work(1)?;
+        let left = operand_value_accounted(types, &self.left, left, &units, accounting)?;
+        let right = operand_value_accounted(types, &self.right, right, &units, accounting)?;
+        accounting.native(|funding| funding.work(1))?;
         let operator = self.operator.comparison();
         let scheduled = match (self.schedule, left.as_ref(), right.as_ref()) {
             (EqualitySchedule::Float, Value::Float(left), Value::Float(right)) => {
-                let numeric = filament_exact::compare_ieee_with_funding(
-                    filament_exact::IeeeComparison::NumericEqual,
-                    *left,
-                    *right,
-                    meter,
-                    &mut |request| funding.request(request),
-                )
-                .map_err(NativeFunding::native_failure)?
-                .map_err(|error| {
-                    invariant(CheckedInvariantCause::ScheduledComparisonRefused {
-                        cause: error.cause,
-                    })
-                })?;
+                let pending = accounting.continuation(1)?;
+                let numeric = accounting
+                    .provider(
+                        |cursor, before| {
+                            filament_exact::compare_ieee_v2_with_funding(
+                                filament_exact::IeeeComparison::NumericEqual,
+                                *left,
+                                *right,
+                                cursor,
+                                pending,
+                                &mut |request| before(request),
+                            )
+                        },
+                        CheckedExactError::Ieee,
+                    )?
+                    .map_err(|error| {
+                        invariant(CheckedInvariantCause::ScheduledComparisonRefused {
+                            cause: error.cause,
+                        })
+                    })?;
                 return Ok(
                     outcome_into_stop(numeric)? == (self.operator == EqualityOperator::Equal)
                 );
             }
             (EqualitySchedule::Text, Value::Text(left), Value::Text(right)) => {
-                filament_exact::compare_text_with_funding(
-                    operator,
-                    left,
-                    right,
-                    meter,
-                    &mut |request| funding.request(request),
-                )
-                .map_err(NativeFunding::native_failure)?
+                accounting.poll()?;
+                let schedule = match filament_exact::compare_text_v2_schedule(left, right) {
+                    Ok(schedule) => schedule,
+                    Err(filament_exact::TextCompareV2Error::IllTyped(error)) => {
+                        return Err(
+                            invariant(CheckedInvariantCause::ScheduledComparisonRefused {
+                                cause: error.cause,
+                            })
+                            .into(),
+                        );
+                    }
+                    Err(error) => {
+                        return Err(accounting.exact_error(CheckedExactError::Text(error)))
+                    }
+                };
+                let pending = accounting.continuation(schedule.grants())?;
+                let outcome = accounting.provider(
+                    |cursor, before| {
+                        filament_exact::compare_text_v2_with_funding(
+                            operator,
+                            left,
+                            right,
+                            cursor,
+                            pending,
+                            &mut |request| before(request),
+                        )
+                    },
+                    CheckedExactError::Text,
+                )?;
+                Ok(outcome)
             }
             (EqualitySchedule::Enum, Value::Enum(left), Value::Enum(right)) => {
                 let (Some(left), Some(right)) = (
-                    self.enum_members.resolve_native(left.variant(), funding)?,
-                    self.enum_members.resolve_native(right.variant(), funding)?,
+                    accounting.native(|funding| {
+                        self.enum_members.resolve_native(left.variant(), funding)
+                    })?,
+                    accounting.native(|funding| {
+                        self.enum_members.resolve_native(right.variant(), funding)
+                    })?,
                 ) else {
                     return Err(
                         invariant(CheckedInvariantCause::EqualityEnumVariantUnresolved).into(),
                     );
                 };
-                crate::enumeration::compare_enum_native(operator, left, right, meter, funding)?
+                crate::enumeration::compare_enum_accounted(operator, left, right, accounting)?
             }
             (EqualitySchedule::Quantity, Value::Quantity(left), Value::Quantity(right)) => {
                 let (Some(left), Some(right)) = (
-                    units.resolve_native(left, funding)?,
-                    units.resolve_native(right, funding)?,
+                    accounting.native(|funding| units.resolve_native(left, funding))?,
+                    accounting.native(|funding| units.resolve_native(right, funding))?,
                 ) else {
                     return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved).into());
                 };
-                crate::quantity::compare_quantity_native(operator, left, right, meter, funding)?
+                crate::quantity::compare_quantity_accounted(operator, left, right, accounting)?
             }
             (EqualitySchedule::Plan, _, _) => {
-                let outcome = filament_exact::planned_equality_with_plan_with_funding(
-                    &left,
-                    &right,
-                    meter,
-                    &mut |request| funding.request(request),
-                )
-                .map_err(NativeFunding::native_failure)?;
-                let equal = outcome_into_stop(outcome)?.equal();
+                let result = accounting.provider(
+                    |cursor, before| {
+                        filament_exact::planned_equality_v2_with_funding(
+                            &left,
+                            &right,
+                            cursor,
+                            |ordinal| accounting.descriptor(ordinal),
+                            &mut |request| before(request),
+                        )
+                    },
+                    CheckedExactError::Equality,
+                );
+                let equal = match result {
+                    Err(CheckedValueError::Exact {
+                        error:
+                            CheckedExactError::Equality(filament_exact::EqualityV2Error::Undefined(
+                                reason,
+                            )),
+                        ..
+                    }) => return Err(Stop::Undefined(reason).into()),
+                    Err(CheckedValueError::Exact {
+                        error:
+                            CheckedExactError::Equality(filament_exact::EqualityV2Error::Refused(
+                                reason,
+                            )),
+                        ..
+                    }) => return Err(Stop::Refused(reason).into()),
+                    result => result?,
+                };
                 return Ok(self.operator.apply_to_equality(equal));
             }
             (
@@ -7241,7 +7673,7 @@ impl CheckedEquality {
         let outcome = scheduled.map_err(|error| {
             invariant(CheckedInvariantCause::ScheduledComparisonRefused { cause: error.cause })
         })?;
-        outcome_into_stop(outcome).map_err(FundedStop::Semantic)
+        outcome_into_stop(outcome).map_err(Into::into)
     }
 }
 
@@ -7520,36 +7952,27 @@ mod native_type_tests {
             .expect("native String has kernel equality");
         assert_eq!(equality.schedule(), EqualitySchedule::Plan);
 
-        let mut meter = Meter::new(filament_exact::ScalarLimits {
-            integer_bits: u64::MAX,
-            decimal_digits: u64::MAX,
-            scale_expansion: u64::MAX,
-            text_input_bytes: u64::MAX,
-            text_scalars: u64::MAX,
-            normalized_scalars: u64::MAX,
-            unit_edges: u64::MAX,
-            value_occurrences: u64::MAX,
-            work_units: u64::MAX,
-            result_units: u64::MAX,
-            projection_bytes: 0,
-        });
+        let mut account = crate::test_identity::construction_account(u64::MAX, u64::MAX);
+        let mut cursor = account.cursor();
         assert!(matches!(
             equality.evaluate(
                 &TypeEnvironment::default(),
                 &composed,
                 &decomposed,
-                &mut meter
+                &mut cursor,
+                &crate::test_identity::construction_event,
             ),
-            Outcome::Completed(false)
+            Ok(Outcome::Completed(false))
         ));
         assert!(matches!(
             equality.evaluate(
                 &TypeEnvironment::default(),
                 &decomposed,
                 &equal_copy,
-                &mut meter
+                &mut cursor,
+                &crate::test_identity::construction_event,
             ),
-            Outcome::Completed(true)
+            Ok(Outcome::Completed(true))
         ));
     }
 
@@ -7902,21 +8325,13 @@ mod native_type_tests {
     }
 
     fn composed_as_text() -> Value {
-        let payload = filament_exact::TextPayload::from_utf8("é".as_bytes()).expect("UTF-8");
-        let mut meter = Meter::new(filament_exact::ScalarLimits {
-            integer_bits: u64::MAX,
-            decimal_digits: u64::MAX,
-            scale_expansion: u64::MAX,
-            text_input_bytes: u64::MAX,
-            text_scalars: u64::MAX,
-            normalized_scalars: u64::MAX,
-            unit_edges: u64::MAX,
-            value_occurrences: u64::MAX,
-            work_units: u64::MAX,
-            result_units: u64::MAX,
-            projection_bytes: 0,
-        });
-        match filament_exact::admit_text(&payload, &text_type(), &mut meter) {
+        match filament_exact::text_from_str_with_funding(
+            "é",
+            &text_type(),
+            &mut |_| Ok::<(), core::convert::Infallible>(()),
+        )
+        .expect("valid Text admission")
+        {
             Outcome::Completed(text) => Value::Text(text),
             _ => panic!("valid Text admission"),
         }
@@ -7934,45 +8349,15 @@ pub fn operand_value(
     operand: &EqualityOperand,
     value: &Value,
     units: &UnitScope<'_>,
-    meter: &mut Meter,
-) -> Result<Value, Stop> {
-    if let Some(result) = integer_operand(operand, value) {
-        return result.map(Value::Integer).map_err(invariant);
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
+) -> Result<Value, CheckedValueError<core::convert::Infallible>> {
+    let mut before = |_| Ok(());
+    let accounting = CheckedAccounting::new(cursor, describe, &mut before);
+    match operand_value_accounted(types, operand, value, units, &accounting)? {
+        Cow::Owned(value) => Ok(value),
+        Cow::Borrowed(value) => accounting.copy_value(value),
     }
-    general_operand_value(types, operand, value, units, meter)
-}
-
-// The three consumers of standalone conversions share this decision. Neither
-// admission charges the semantic meter. The independently caller-funded
-// equality walk continues to use operand_value_native and its original grants.
-#[implements("FR-137-AC-1", "FR-137-AC-6")]
-fn integer_operand(
-    operand: &EqualityOperand,
-    value: &Value,
-) -> Option<Result<Integer, CheckedInvariantCause>> {
-    let (Value::Integer(integer), Some(target)) = (value, operand.target()) else {
-        return None;
-    };
-    let integer_type = |ty: &ValueType| matches!(ty, ValueType::Integer | ValueType::Int(_));
-    if !integer_type(&operand.source) || !integer_type(target) {
-        return None;
-    }
-    if let ValueType::Int(source) = &operand.source {
-        if !integer_admitted(source, integer) {
-            return Some(Err(CheckedInvariantCause::EqualityOperandSourceNotAdmitted));
-        }
-    }
-    if let ValueType::Int(bound) = target {
-        if !integer_admitted(bound, integer) {
-            return Some(Err(CheckedInvariantCause::EqualityOperandTargetNotAdmitted));
-        }
-    }
-    Some(Ok(integer.clone()))
-}
-
-#[implements("FR-137-AC-1", "FR-137-AC-6")]
-fn integer_admitted(interval: &filament_exact::IntegerInterval, value: &Integer) -> bool {
-    interval.admit(value.clone()).is_ok()
 }
 
 #[cfg(any(test, kani))]
@@ -7980,20 +8365,6 @@ mod integer_conversion;
 
 #[cfg(kani)]
 mod scalar_equality;
-
-#[implements("FR-137-AC-1", "FR-137-AC-6")]
-fn general_operand_value(
-    types: &TypeEnvironment,
-    operand: &EqualityOperand,
-    value: &Value,
-    units: &UnitScope<'_>,
-    meter: &mut Meter,
-) -> Result<Value, Stop> {
-    crate::native_funding::semantic_permitting(|funding| {
-        operand_value_native(types, operand, value, units, meter, funding)
-    })
-    .map(Cow::into_owned)
-}
 
 #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn bounded_read_native<'a, E>(
@@ -8022,27 +8393,26 @@ fn integral_rational_native<E>(
 }
 
 #[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn operand_value_native<'a, E>(
+fn operand_value_accounted<'a, E>(
     types: &TypeEnvironment,
     operand: &EqualityOperand,
     value: &'a Value,
     units: &UnitScope<'_>,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Cow<'a, Value>, FundedStop<E>> {
-    let source_read = bounded_read_native(&operand.source, funding)?;
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Cow<'a, Value>, CheckedValueError<E>> {
+    let source_read = accounting.native(|funding| bounded_read_native(&operand.source, funding))?;
     let source = source_read.as_ref();
     let target_read = operand
         .target
         .as_ref()
-        .map(|target| bounded_read_native(target, funding))
+        .map(|target| accounting.native(|funding| bounded_read_native(target, funding)))
         .transpose()?;
-    funding.work(1)?;
+    accounting.native(|funding| funding.work(1))?;
     // Preserve the original Reference kind-only policy; the checked static
     // relation, rather than exact retained object type, admits this read.
     let admitted = match source {
         ValueType::Reference(_) => matches!(value, Value::Reference(_)),
-        source => types.admits_native(source, value, funding)?,
+        source => types.admits_checked_accounted(source, value, accounting)?,
     };
     if !admitted {
         return Err(invariant(CheckedInvariantCause::EqualityOperandSourceNotAdmitted).into());
@@ -8050,9 +8420,7 @@ fn operand_value_native<'a, E>(
     let Some(target) = target_read.as_ref().map(Cow::as_ref) else {
         return Ok(Cow::Borrowed(value));
     };
-    let same_type = source
-        .same_with_funding(target, &mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?;
+    let same_type = types.same_checked_accounted(source, target, accounting)?;
     let converted = if same_type {
         Cow::Borrowed(value)
     } else {
@@ -8060,45 +8428,36 @@ fn operand_value_native<'a, E>(
             (ValueType::Integer | ValueType::Int(_), Value::Integer(_))
             | (ValueType::Rational(_), Value::Rational(_)) => Cow::Borrowed(value),
             (ValueType::Rational(_), Value::Integer(integer)) => {
-                let integer = funding.integer(integer)?;
-                Cow::Owned(Value::Rational(funding.integer_rational(integer)?))
-            }
-            (ValueType::Integer | ValueType::Int(_), Value::Rational(rational))
-                if integral_rational_native(rational, funding)? =>
-            {
-                Cow::Owned(Value::Integer(funding.integer(rational.numerator())?))
-            }
-            (ValueType::Decimal(target), Value::Integer(integer)) => {
-                Cow::Owned(integer_to_decimal_native(integer, target, meter, funding)?)
-            }
-            (ValueType::Decimal(target), Value::Rational(rational))
-                if integral_rational_native(rational, funding)? =>
-            {
-                Cow::Owned(integer_to_decimal_native(
-                    rational.numerator(),
-                    target,
-                    meter,
-                    funding,
-                )?)
-            }
-            (ValueType::Rational(_), Value::Decimal(decimal)) => {
-                Cow::Owned(decimal_to_rational_native(decimal, meter, funding)?)
-            }
-            (ValueType::Decimal(target), Value::Decimal(decimal)) => {
-                let outcome = filament_exact::evaluate_decimal_with_funding(
-                    DecimalOperation::Round(decimal),
-                    target,
-                    meter,
-                    &mut |request| funding.request(request),
-                )
-                .map_err(NativeFunding::native_failure)?;
-                let result = outcome_into_stop(outcome)?;
-                Cow::Owned(Value::Decimal(
-                    funding.numeric(|budget| result.value().try_clone_with_budget(budget))?,
+                let integer = accounting.copy_integer(integer)?;
+                Cow::Owned(Value::Rational(
+                    accounting.native(|funding| funding.integer_rational(integer))?,
                 ))
             }
+            (ValueType::Integer | ValueType::Int(_), Value::Rational(rational))
+                if accounting.native(|funding| integral_rational_native(rational, funding))? =>
+            {
+                Cow::Owned(Value::Integer(
+                    accounting.copy_integer(rational.numerator())?,
+                ))
+            }
+            (ValueType::Decimal(target), Value::Integer(integer)) => Cow::Owned(Value::Decimal(
+                accounting.integer_to_decimal(integer, target)?,
+            )),
+            (ValueType::Decimal(target), Value::Rational(rational))
+                if accounting.native(|funding| integral_rational_native(rational, funding))? =>
+            {
+                Cow::Owned(Value::Decimal(
+                    accounting.integer_to_decimal(rational.numerator(), target)?,
+                ))
+            }
+            (ValueType::Rational(_), Value::Decimal(decimal)) => {
+                Cow::Owned(Value::Rational(accounting.decimal_to_rational(decimal)?))
+            }
+            (ValueType::Decimal(target), Value::Decimal(decimal)) => {
+                Cow::Owned(Value::Decimal(accounting.round_decimal(decimal, target)?))
+            }
             (ValueType::Integer | ValueType::Int(_), Value::Decimal(decimal)) => {
-                funding.work(1)?;
+                accounting.native(|funding| funding.work(1))?;
                 let normalized = decimal.normalized();
                 if normalized.scale() != 0 {
                     return Err(invariant(
@@ -8106,38 +8465,26 @@ fn operand_value_native<'a, E>(
                     )
                     .into());
                 }
-                Cow::Owned(Value::Integer(funding.integer(normalized.coefficient())?))
+                Cow::Owned(Value::Integer(
+                    accounting.copy_integer(normalized.coefficient())?,
+                ))
             }
             (ValueType::Quantity(id), Value::Quantity(quantity)) => {
                 let (Some(source), Some(target)) = (
-                    units.resolve_native(quantity, funding)?,
-                    units.get_native(id, funding)?,
+                    accounting.native(|funding| units.resolve_native(quantity, funding))?,
+                    accounting.native(|funding| units.get_native(id, funding))?,
                 ) else {
                     return Err(invariant(CheckedInvariantCause::EqualityUnitUnresolved).into());
                 };
-                let outcome = crate::quantity::convert_quantity_native(
-                    source,
-                    target,
-                    &QuantityTarget::Exact,
-                    meter,
-                    funding,
-                )?
-                .map_err(|error| {
-                    invariant(CheckedInvariantCause::EqualityQuantityConversionRejected {
-                        cause: error.cause,
-                    })
-                })?;
-                let conversion = outcome_into_stop(outcome)?;
-                let ConvertedValue::Exact(exact) = conversion.value() else {
-                    return Err(invariant(
-                        CheckedInvariantCause::EqualityQuantityNonExactPlacement,
-                    )
-                    .into());
-                };
-                Cow::Owned(Value::Quantity(Quantity::new(
-                    funding.rational(exact)?,
-                    funding.unit_id(id)?,
-                )))
+                let exact =
+                    crate::quantity::convert_quantity_exact_accounted(source, target, accounting)?
+                        .map_err(|error| {
+                            invariant(CheckedInvariantCause::EqualityQuantityConversionRejected {
+                                cause: error.cause,
+                            })
+                        })?;
+                let unit = accounting.native(|funding| funding.unit_id(id))?;
+                Cow::Owned(Value::Quantity(Quantity::new(exact, unit)))
             }
             _ => {
                 return Err(
@@ -8147,203 +8494,15 @@ fn operand_value_native<'a, E>(
         }
     };
     let admitted = if matches!(target, ValueType::CarriedQuantity(_)) {
-        types.admits_native(target, &converted, funding)?
+        types.admits_checked_accounted(target, &converted, accounting)?
     } else {
-        target
-            .admits_with_funding(&converted, &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?
+        accounting.admits_leaf(target, &converted)?
     };
     if admitted {
         Ok(converted)
     } else {
         Err(invariant(CheckedInvariantCause::EqualityOperandTargetNotAdmitted).into())
     }
-}
-
-/// `Int[..]` or `Rational[..;d,1]` integer `n` into `Decimal[c1,c2;s1,s2]`,
-/// retained as `(n × 10^s1, s1)`.
-#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn integer_to_decimal_native<E>(
-    value: &Integer,
-    target: &DecimalType,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Value, FundedStop<E>> {
-    let scale = u64::from(target.min_scale());
-    let digits =
-        filament_exact::sdigits_with_funding(value, 0, &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?;
-    let charge = Charge::new(ChargePoint::DecimalOperands)
-        .size(LimitKind::IntegerBits, value.magnitude_bits());
-    let charge = charge
-        .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .size_with_funding(LimitKind::ValueOccurrences, 1, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let bits =
-        filament_exact::sbits_with_funding(value, scale, &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?;
-    let digits =
-        filament_exact::sdigits_with_funding(value, scale, &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?;
-    let charge =
-        Charge::new(ChargePoint::DecimalScaleExpansion).size(LimitKind::ScaleExpansion, scale);
-    let charge = charge
-        .exact_size_with_funding(
-            LimitKind::IntegerBits,
-            funding.integer(&bits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .exact_size_with_funding(
-            LimitKind::DecimalDigits,
-            funding.integer(&digits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let charge = Charge::new(ChargePoint::DecimalArithmetic)
-        .exact_size_with_funding(
-            LimitKind::IntegerBits,
-            funding.integer(&bits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .exact_size_with_funding(
-            LimitKind::DecimalDigits,
-            funding.integer(&digits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let charge =
-        Charge::new(ChargePoint::DecimalResultRetain).size(LimitKind::ScaleExpansion, scale);
-    let charge = charge
-        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .size_with_funding(LimitKind::ValueOccurrences, 1, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?
-        .results(1);
-    funding.charge(meter, charge)?;
-    let ten = funding.constant_integer(10)?;
-    let exponent = funding.constant_integer(i128::from(scale))?;
-    let power = funding.numeric(|reservation| ten.pow_reserved(&exponent, reservation))?;
-    let coefficient = funding.numeric(|reservation| value.mul_reserved(&power, reservation))?;
-    Decimal::new_with_funding(coefficient, target.min_scale(), &mut |request| {
-        funding.request(request)
-    })
-    .map(Value::Decimal)
-    .map_err(NativeFunding::native_failure)
-    .map_err(FundedStop::Funding)
-}
-
-#[implements("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn decimal_to_rational_native<E>(
-    value: &Decimal,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Value, FundedStop<E>> {
-    funding.work(1)?;
-    let representation = value.representation();
-    let coefficient = representation.coefficient();
-    let scale = u64::from(representation.scale());
-    let digits = filament_exact::sdigits_with_funding(coefficient, 0, &mut |request| {
-        funding.request(request)
-    })
-    .map_err(NativeFunding::native_failure)?;
-    let charge = Charge::new(ChargePoint::DecimalOperands)
-        .size(LimitKind::IntegerBits, coefficient.magnitude_bits());
-    let charge = charge
-        .exact_size_with_funding(
-            LimitKind::DecimalDigits,
-            funding.integer(&digits)?,
-            &mut |request| funding.request(request),
-        )
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .size_with_funding(LimitKind::ValueOccurrences, 1, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let power_bits = filament_exact::power_of_ten_bits_with_funding(scale, &mut |request| {
-        funding.request(request)
-    })
-    .map_err(NativeFunding::native_failure)?;
-    let charge = Charge::new(ChargePoint::DecimalScaleExpansion)
-        .size(LimitKind::ScaleExpansion, scale)
-        .exact_size_with_funding(LimitKind::IntegerBits, power_bits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let bits = funding.constant_integer(i128::from(coefficient.magnitude_bits()))?;
-    let power_bits = filament_exact::power_of_ten_bits_with_funding(scale, &mut |request| {
-        funding.request(request)
-    })
-    .map_err(NativeFunding::native_failure)?;
-    let bits = if bits
-        .compare_with_funding(&power_bits, &mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?
-        .is_lt()
-    {
-        power_bits
-    } else {
-        bits
-    };
-    let scale_integer = funding.constant_integer(i128::from(scale))?;
-    let one = funding.constant_integer(1)?;
-    let scale_digits =
-        funding.numeric(|reservation| scale_integer.add_reserved(&one, reservation))?;
-    let digits = if digits
-        .compare_with_funding(&scale_digits, &mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?
-        .is_lt()
-    {
-        scale_digits
-    } else {
-        digits
-    };
-    let charge = Charge::new(ChargePoint::DecimalArithmetic)
-        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    let charge = charge
-        .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let rational = representation
-        .to_rational_with_funding(&mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(
-        meter,
-        Charge::new(ChargePoint::DecimalResultRetain)
-            .size(LimitKind::IntegerBits, rational.max_part_bits())
-            .size(LimitKind::ValueOccurrences, 1)
-            .results(1),
-    )?;
-    Ok(Value::Rational(rational))
 }
 
 #[cfg(test)]
@@ -8354,8 +8513,73 @@ mod checked_invariant_tests {
     use filament_exact::{EnumMember, ScalarLimits, UnitId};
     use ix_trace_rs::trace;
 
-    fn meter() -> Meter {
-        Meter::new(ScalarLimits {
+    #[trace("FR-137-AC-1", "FR-137-AC-5", "FR-137-AC-6")]
+    #[test]
+    fn checked_scalar_equality_retains_once_on_the_caller_cursor() {
+        use crate::test_identity::{construction_account, construction_event};
+        let types = TypeEnvironment::default();
+        let equality = types
+            .check_equality(
+                EqualityOperator::Equal,
+                EqualityOperand::typed(ValueType::Boolean),
+                EqualityOperand::typed(ValueType::Boolean),
+                &EnumMemberIndex::default(),
+            )
+            .unwrap();
+        let left = Value::Boolean(true);
+        let right = Value::Boolean(false);
+
+        let mut account = construction_account(0, 1);
+        let mut cursor = account.cursor();
+        assert_eq!(
+            equality
+                .evaluate(&types, &left, &right, &mut cursor, &construction_event)
+                .unwrap(),
+            Outcome::Completed(false)
+        );
+        assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(0));
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(1));
+
+        let mut account = construction_account(0, 0);
+        let mut cursor = account.cursor();
+        let error = equality
+            .evaluate(&types, &left, &right, &mut cursor, &construction_event)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CheckedValueError::Exact {
+                error: CheckedExactError::Equality(filament_exact::EqualityV2Error::Admission(
+                    filament_exact::accounting_v2::AdmissionResult::Denied(_)
+                )),
+                ..
+            }
+        ));
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
+        assert_eq!(cursor.pending(), &construction_event(0));
+
+        let mut account = construction_account(0, 1);
+        let mut cursor = account.cursor();
+        let error = equality
+            .evaluate_with_funding(
+                &types,
+                &left,
+                &right,
+                &mut cursor,
+                &construction_event,
+                &mut |_| Err("native request denied"),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CheckedValueError::Native(filament_exact::ValueFundingError::Policy(
+                "native request denied"
+            ))
+        ));
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
+    }
+
+    fn scalar_limits() -> ScalarLimits {
+        ScalarLimits {
             integer_bits: 1024,
             decimal_digits: 1024,
             scale_expansion: 1024,
@@ -8367,7 +8591,7 @@ mod checked_invariant_tests {
             work_units: 1024,
             result_units: 1024,
             projection_bytes: 0,
-        })
+        }
     }
 
     fn checked(
@@ -8392,22 +8616,40 @@ mod checked_invariant_tests {
         ));
     }
 
+    fn operand_refusal<T>(
+        result: Result<T, CheckedValueError<core::convert::Infallible>>,
+        expected: CheckedInvariantCause,
+    ) {
+        assert!(
+            matches!(result, Err(CheckedValueError::Semantic(Stop::Refused(Refusal::CheckedInvariant { cause }))) if cause == expected)
+        );
+    }
+
     #[trace("TC-906", "FR-122-AC-1", "FR-369-AC-5")]
     #[test]
     fn deferred_result_names_failed_admission_and_preserves_prior_stop() {
+        let mut account = crate::test_identity::construction_account(1024, 1024);
+        let mut cursor = account.cursor();
+        let describe = |_, ordinal| crate::test_identity::construction_event(ordinal);
         refusal(
             admitted(
                 &TypeEnvironment::default(),
                 &ValueType::Boolean,
                 Outcome::Completed(Value::Integer(Integer::one())),
-            ),
+                &mut cursor,
+                &describe,
+            )
+            .unwrap(),
             CheckedInvariantCause::DeferredResultNotAdmitted,
         );
         let Err(Stop::Refused(fault)) = admitted(
             &TypeEnvironment::default(),
             &ValueType::Boolean,
             Outcome::Completed(Value::Integer(Integer::one())),
-        ) else {
+            &mut cursor,
+            &describe,
+        )
+        .unwrap() else {
             panic!("failed admission must return the checked-invariant refusal");
         };
         assert_eq!(fault.code(), None);
@@ -8424,43 +8666,24 @@ mod checked_invariant_tests {
             admitted(
                 &TypeEnvironment::default(),
                 &ValueType::Boolean,
-                Outcome::Undefined(filament_exact::Undefined::DivisionByZero)
-            ),
+                Outcome::Undefined(filament_exact::Undefined::DivisionByZero),
+                &mut cursor,
+                &describe,
+            )
+            .unwrap(),
             Err(Stop::Undefined(filament_exact::Undefined::DivisionByZero))
         ));
-        let mut exhausted = Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 0,
-            projection_bytes: 0,
-        });
-        let prior_stop = exhausted
-            .charge(Charge::new(ChargePoint::CompositeResultRetain).results(1))
-            .expect_err("zero result budget must deny retention");
-        let Err(Stop::Incomplete(actual)) = admitted(
-            &TypeEnvironment::default(),
-            &ValueType::Boolean,
-            Outcome::Incomplete(prior_stop.clone()),
-        ) else {
-            panic!("a prior charge stop must survive admission");
-        };
-        assert_eq!(actual, prior_stop);
     }
 
-    #[trace("TC-906", "FR-122-AC-1")]
+    #[trace("TC-906", "FR-122-AC-1", "FR-113-AC-19")]
     #[allow(
         clippy::disallowed_methods,
         reason = "the test supplies checked declaration identities without minting them in production"
     )]
     #[test]
     fn deferred_record_and_tuple_evaluation_preserve_admission_and_prior_refusal() {
+        use crate::test_identity::{construction_account, construction_event};
+        let describe = |_, ordinal| construction_event(ordinal);
         let record = crate::test_identity::node(21);
         let tuple = crate::test_identity::node(22);
         let environment = TypeEnvironment::new(
@@ -8485,9 +8708,15 @@ mod checked_invariant_tests {
         .unwrap();
 
         let good =
-            FieldExpression::Evaluate(Box::new(|_| Outcome::Completed(Value::Boolean(true))));
+            FieldExpression::Evaluate(Box::new(|_| Ok(Outcome::Completed(Value::Boolean(true)))));
+        let mut account = construction_account(1024, 1024);
         let result = environment
-            .evaluate_record(record.clone(), vec![("flag", good)], &mut meter())
+            .evaluate_record(
+                record.clone(),
+                vec![("flag", good)],
+                &mut account.cursor(),
+                &describe,
+            )
             .unwrap();
         assert!(matches!(
             result,
@@ -8495,11 +8724,24 @@ mod checked_invariant_tests {
                 if composite.declaration() == &record
                     && matches!(composite.slots(), [FieldValue::Present(Value::Boolean(true))])
         ));
+        assert_eq!(
+            account.cursor().snapshot().consumed(LimitKind::WorkUnits),
+            Some(1)
+        );
+        assert_eq!(
+            account.cursor().snapshot().consumed(LimitKind::ResultUnits),
+            Some(2)
+        );
         let bad = FieldExpression::Evaluate(Box::new(|_| {
-            Outcome::Completed(Value::Integer(Integer::one()))
+            Ok(Outcome::Completed(Value::Integer(Integer::one())))
         }));
         assert!(matches!(
-            environment.evaluate_record(record, vec![("flag", bad)], &mut meter()),
+            environment.evaluate_record(
+                record,
+                vec![("flag", bad)],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe
+            ),
             Ok(Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::DeferredResultNotAdmitted
             }))
@@ -8508,8 +8750,9 @@ mod checked_invariant_tests {
         let result = environment
             .evaluate_tuple(
                 tuple.clone(),
-                vec![Box::new(|_| Outcome::Completed(Value::Boolean(true)))],
-                &mut meter(),
+                vec![Box::new(|_| Ok(Outcome::Completed(Value::Boolean(true))))],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .unwrap();
         assert!(matches!(
@@ -8522,9 +8765,10 @@ mod checked_invariant_tests {
             .evaluate_tuple(
                 tuple.clone(),
                 vec![Box::new(|_| {
-                    Outcome::Completed(Value::Integer(Integer::one()))
+                    Ok(Outcome::Completed(Value::Integer(Integer::one())))
                 })],
-                &mut meter(),
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .unwrap();
         assert!(matches!(
@@ -8541,12 +8785,38 @@ mod checked_invariant_tests {
         };
         let result = environment
             .evaluate_tuple(
-                tuple,
-                vec![Box::new(|_| Outcome::Refused(prior.clone()))],
-                &mut meter(),
+                tuple.clone(),
+                vec![Box::new(|_| Ok(Outcome::Refused(prior.clone())))],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .unwrap();
         assert!(matches!(result, Outcome::Refused(actual) if actual == prior));
+        let mut exhausted = construction_account(1024, 0);
+        let denied = environment.evaluate_tuple(
+            tuple,
+            vec![Box::new(|_| Ok(Outcome::Completed(Value::Boolean(true))))],
+            &mut exhausted.cursor(),
+            &describe,
+        );
+        assert!(matches!(
+            denied,
+            Err(CompositeEvaluationError::Accounting(GrantStop::Commit {
+                result: filament_exact::accounting_v2::AdmissionResult::Denied(_),
+                ..
+            }))
+        ));
+        assert_eq!(
+            exhausted.cursor().snapshot().consumed(LimitKind::WorkUnits),
+            Some(1)
+        );
+        assert_eq!(
+            exhausted
+                .cursor()
+                .snapshot()
+                .consumed(LimitKind::ResultUnits),
+            Some(0)
+        );
     }
 
     #[trace("TC-906", "FR-122-AC-1")]
@@ -8558,28 +8828,31 @@ mod checked_invariant_tests {
     fn equality_operand_failures_name_their_distinct_conditions() {
         let units = UnitTable::default();
         let scope = UnitScope::new(&units);
-        let mut meter = meter();
-        refusal(
+        let mut account = crate::test_identity::construction_account(1024, 1024);
+        let mut cursor = account.cursor();
+        operand_refusal(
             operand_value(
                 &TypeEnvironment::default(),
                 &EqualityOperand::typed(ValueType::Boolean),
                 &Value::Integer(Integer::one()),
                 &scope,
-                &mut meter,
+                &mut cursor,
+                &crate::test_identity::construction_event,
             ),
             CheckedInvariantCause::EqualityOperandSourceNotAdmitted,
         );
-        refusal(
+        operand_refusal(
             operand_value(
                 &TypeEnvironment::default(),
                 &EqualityOperand::converted(ValueType::Boolean, ValueType::Integer),
                 &Value::Boolean(true),
                 &scope,
-                &mut meter,
+                &mut cursor,
+                &crate::test_identity::construction_event,
             ),
             CheckedInvariantCause::EqualityConversionShapeMismatch,
         );
-        refusal(
+        operand_refusal(
             operand_value(
                 &TypeEnvironment::default(),
                 &EqualityOperand::converted(
@@ -8591,7 +8864,8 @@ mod checked_invariant_tests {
                 ),
                 &Value::Integer(Integer::one()),
                 &scope,
-                &mut meter,
+                &mut cursor,
+                &crate::test_identity::construction_event,
             ),
             CheckedInvariantCause::EqualityOperandTargetNotAdmitted,
         );
@@ -8605,18 +8879,19 @@ mod checked_invariant_tests {
             )
             .unwrap(),
         );
-        refusal(
+        operand_refusal(
             operand_value(
                 &TypeEnvironment::default(),
                 &EqualityOperand::converted(decimal_type, ValueType::Integer),
                 &Value::Decimal(Decimal::new(Integer::from(5_i64), 1)),
                 &scope,
-                &mut meter,
+                &mut cursor,
+                &crate::test_identity::construction_event,
             ),
             CheckedInvariantCause::EqualityOperandNonIntegralDecimal,
         );
         let unresolved = filament_exact::UnitId::declared(crate::test_identity::node(9));
-        refusal(
+        operand_refusal(
             operand_value(
                 &TypeEnvironment::default(),
                 &EqualityOperand::converted(
@@ -8630,7 +8905,8 @@ mod checked_invariant_tests {
                     unresolved.clone(),
                 )),
                 &scope,
-                &mut meter,
+                &mut cursor,
+                &crate::test_identity::construction_event,
             ),
             CheckedInvariantCause::EqualityUnitUnresolved,
         );
@@ -8643,19 +8919,23 @@ mod checked_invariant_tests {
     )]
     #[test]
     fn equality_schedule_distinguishes_shape_and_missing_identity() {
-        let mut meter = meter();
+        let mut account = crate::test_identity::construction_account(1024, 1024);
+        let mut cursor = account.cursor();
         let mismatch = checked(
             EqualitySchedule::Text,
             EqualityOperand::typed(ValueType::Boolean),
             EqualityOperand::typed(ValueType::Boolean),
         );
         assert!(matches!(
-            mismatch.evaluate(
-                &TypeEnvironment::default(),
-                &Value::Boolean(true),
-                &Value::Boolean(true),
-                &mut meter
-            ),
+            mismatch
+                .evaluate(
+                    &TypeEnvironment::default(),
+                    &Value::Boolean(true),
+                    &Value::Boolean(true),
+                    &mut cursor,
+                    &crate::test_identity::construction_event,
+                )
+                .unwrap(),
             Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::EqualityScheduleMismatch
             })
@@ -8672,12 +8952,15 @@ mod checked_invariant_tests {
             unit.clone(),
         ));
         assert!(matches!(
-            unresolved_unit.evaluate(
-                &TypeEnvironment::default(),
-                &quantity,
-                &quantity,
-                &mut meter
-            ),
+            unresolved_unit
+                .evaluate(
+                    &TypeEnvironment::default(),
+                    &quantity,
+                    &quantity,
+                    &mut cursor,
+                    &crate::test_identity::construction_event,
+                )
+                .unwrap(),
             Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::EqualityUnitUnresolved
             })
@@ -8692,7 +8975,15 @@ mod checked_invariant_tests {
         );
         let member = Value::Enum(EnumMember::new(variant.clone(), 0));
         assert!(matches!(
-            unresolved_variant.evaluate(&TypeEnvironment::default(), &member, &member, &mut meter),
+            unresolved_variant
+                .evaluate(
+                    &TypeEnvironment::default(),
+                    &member,
+                    &member,
+                    &mut cursor,
+                    &crate::test_identity::construction_event
+                )
+                .unwrap(),
             Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::EqualityEnumVariantUnresolved
             })
@@ -8721,14 +9012,18 @@ mod checked_invariant_tests {
         );
         equality.enum_members.record(left.clone());
         equality.enum_members.record(right.clone());
-        let mut meter = meter();
+        let mut account = crate::test_identity::construction_account(1024, 1024);
+        let mut cursor = account.cursor();
         assert!(matches!(
-            equality.evaluate(
-                &TypeEnvironment::default(),
-                &Value::Enum(EnumMember::new(left.variant(), 0)),
-                &Value::Enum(EnumMember::new(right.variant(), 0)),
-                &mut meter,
-            ),
+            equality
+                .evaluate(
+                    &TypeEnvironment::default(),
+                    &Value::Enum(EnumMember::new(left.variant(), 0)),
+                    &Value::Enum(EnumMember::new(right.variant(), 0)),
+                    &mut cursor,
+                    &crate::test_identity::construction_event,
+                )
+                .unwrap(),
             Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::ScheduledComparisonRefused {
                     cause: IllTypedCause::DistinctEnumDeclarations
@@ -8743,7 +9038,7 @@ mod checked_invariant_tests {
         reason = "the test supplies a checked enum identity without minting it in production"
     )]
     #[test]
-    fn scheduled_comparison_keeps_an_earlier_charge_stop() {
+    fn scheduled_comparison_stops_at_the_identity_size_gate() {
         let member = EnumDeclaration::new(crate::test_identity::node(31), true, vec!["A".into()])
             .unwrap()
             .member("A", crate::test_identity::node(32))
@@ -8755,14 +9050,29 @@ mod checked_invariant_tests {
         );
         equality.enum_members.record(member.clone());
         let value = Value::Enum(EnumMember::new(member.variant(), 0));
-        let mut meter = meter().with_injected_denial(filament_exact::InjectedDenial {
-            point: ChargePoint::EnumIdentityRead,
-            occurrence: core::num::NonZeroU64::new(1).unwrap(),
-        });
+        let mut account = filament_exact::accounting_v2::SelectedAccount::new(
+            ScalarLimits {
+                value_occurrences: 0,
+                ..scalar_limits()
+            },
+            crate::test_identity::construction_event(0),
+        )
+        .unwrap();
+        let mut cursor = account.cursor();
         assert!(matches!(
-            equality.evaluate(&TypeEnvironment::default(), &value, &value, &mut meter),
-            Outcome::Incomplete(record) if record.charge_point == ChargePoint::EnumIdentityRead
+            equality.evaluate(
+                &TypeEnvironment::default(),
+                &value,
+                &value,
+                &mut cursor,
+                &crate::test_identity::construction_event
+            ),
+            Err(CheckedValueError::Accounting(GrantStop::Preflight {
+                stop: filament_exact::accounting_v2::PreflightStop::Denied(_),
+                ..
+            }))
         ));
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
     }
 
     #[trace("TC-906", "FR-122-AC-1")]
@@ -8811,7 +9121,7 @@ mod checked_invariant_tests {
         let scope = UnitScope::new(&table);
         let source = UnitId::declared(crate::test_identity::node(3));
         let target = UnitId::declared(crate::test_identity::node(4));
-        refusal(
+        operand_refusal(
             operand_value(
                 &TypeEnvironment::default(),
                 &EqualityOperand::converted(
@@ -8823,7 +9133,8 @@ mod checked_invariant_tests {
                     source.clone(),
                 )),
                 &scope,
-                &mut meter(),
+                &mut crate::test_identity::construction_account(1024, 1024).cursor(),
+                &crate::test_identity::construction_event,
             ),
             CheckedInvariantCause::EqualityQuantityConversionRejected {
                 cause: IllTypedCause::IncompatibleDimensions,
@@ -8837,7 +9148,7 @@ mod checked_invariant_tests {
         reason = "the test supplies checked unit identities without minting them in production"
     )]
     #[test]
-    fn quantity_conversion_keeps_charge_stop_and_places_integer_successfully() {
+    fn quantity_conversion_keeps_path_edge_stop_and_places_integer_successfully() {
         let dimension = crate::test_identity::node(41);
         let source = UnitId::declared(crate::test_identity::node(42));
         let target = UnitId::declared(crate::test_identity::node(43));
@@ -8873,10 +9184,15 @@ mod checked_invariant_tests {
         let table = UnitTable::declared(&graph);
         let scope = UnitScope::new(&table);
         let quantity = Quantity::new(Rational::from_integer(Integer::one()), source.clone());
-        let mut denied = meter().with_injected_denial(filament_exact::InjectedDenial {
-            point: ChargePoint::UnitIdentityRead,
-            occurrence: core::num::NonZeroU64::new(1).unwrap(),
-        });
+        let mut denied = filament_exact::accounting_v2::SelectedAccount::new(
+            ScalarLimits {
+                unit_edges: 0,
+                ..scalar_limits()
+            },
+            crate::test_identity::construction_event(0),
+        )
+        .unwrap();
+        let mut cursor = denied.cursor();
         assert!(matches!(
             operand_value(
                 &TypeEnvironment::default(),
@@ -8886,10 +9202,15 @@ mod checked_invariant_tests {
                 ),
                 &Value::Quantity(quantity.clone()),
                 &scope,
-                &mut denied,
+                &mut cursor,
+                &crate::test_identity::construction_event,
             ),
-            Err(Stop::Incomplete(record)) if record.charge_point == ChargePoint::UnitIdentityRead
+            Err(CheckedValueError::Accounting(GrantStop::Preflight {
+                stop: filament_exact::accounting_v2::PreflightStop::Denied(_),
+                ..
+            }))
         ));
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
 
         let conversion = convert_quantity(
             scope.resolve(&quantity).unwrap(),
@@ -8901,8 +9222,10 @@ mod checked_invariant_tests {
                 ),
                 rounding: filament_exact::RoundingMode::Exact,
             },
-            &mut meter(),
+            &mut crate::test_identity::construction_account(10_000, 10_000).cursor(),
+            &crate::test_identity::construction_event,
         )
+        .unwrap()
         .unwrap();
         assert!(matches!(
             conversion,
@@ -9993,8 +10316,8 @@ mod nested_conformance_tests {
     use super::*;
     use crate::supplied_membership::MembershipEvent;
     use filament_exact::{
-        form, from_admitted, CollectionKind, CollectionType, ObjectId, ObjectReference,
-        OptionValue, ScalarLimits,
+        form_v2, from_admitted, CollectionKind, CollectionType, ObjectId, ObjectReference,
+        OptionValue,
     };
     use ix_trace_rs::trace;
 
@@ -10082,22 +10405,6 @@ mod nested_conformance_tests {
             child_object,
             stranger_object,
         }
-    }
-
-    fn big_meter() -> Meter {
-        Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 1024,
-            projection_bytes: 0,
-        })
     }
 
     impl Fixture {
@@ -10302,6 +10609,8 @@ mod nested_conformance_tests {
     #[trace("TC-913", "FR-113-AC-4")]
     #[test]
     fn evaluate_record_and_tuple_admit_members_by_conformance() {
+        use crate::test_identity::{construction_account, construction_event};
+        let describe = |_, ordinal| construction_event(ordinal);
         let fx = fixture();
         let (environment, record, tuple) =
             (&fx.types, fx.holder_record.clone(), fx.holder_tuple.clone());
@@ -10314,9 +10623,10 @@ mod nested_conformance_tests {
                 record.clone(),
                 vec![(
                     "member",
-                    FieldExpression::Evaluate(Box::new(move |_| Outcome::Completed(supplied))),
+                    FieldExpression::Evaluate(Box::new(move |_| Ok(Outcome::Completed(supplied)))),
                 )],
-                &mut big_meter(),
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .expect("record construction refusals are decided first");
         let Outcome::Completed(Value::Composite(evaluated)) = result else {
@@ -10333,9 +10643,10 @@ mod nested_conformance_tests {
                 record.clone(),
                 vec![(
                     "member",
-                    FieldExpression::Evaluate(Box::new(move |_| Outcome::Completed(supplied))),
+                    FieldExpression::Evaluate(Box::new(move |_| Ok(Outcome::Completed(supplied)))),
                 )],
-                &mut big_meter(),
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             ),
             Ok(Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::DeferredResultNotAdmitted
@@ -10346,8 +10657,9 @@ mod nested_conformance_tests {
         let result = environment
             .evaluate_tuple(
                 tuple.clone(),
-                vec![Box::new(move |_| Outcome::Completed(supplied))],
-                &mut big_meter(),
+                vec![Box::new(move |_| Ok(Outcome::Completed(supplied)))],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             )
             .expect("tuple arity matches");
         let Outcome::Completed(Value::Composite(evaluated)) = result else {
@@ -10362,8 +10674,9 @@ mod nested_conformance_tests {
         assert!(matches!(
             environment.evaluate_tuple(
                 tuple.clone(),
-                vec![Box::new(move |_| Outcome::Completed(supplied))],
-                &mut big_meter(),
+                vec![Box::new(move |_| Ok(Outcome::Completed(supplied)))],
+                &mut construction_account(1024, 1024).cursor(),
+                &describe,
             ),
             Ok(Outcome::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::DeferredResultNotAdmitted
@@ -10424,14 +10737,19 @@ mod nested_conformance_tests {
         assert_eq!(refusal.component, Component::Position(0));
     }
 
-    fn operand_result(fx: &Fixture, source: ValueType, value: &Value) -> Result<Value, Stop> {
+    fn operand_result(
+        fx: &Fixture,
+        source: ValueType,
+        value: &Value,
+    ) -> Result<Value, CheckedValueError<core::convert::Infallible>> {
         let units = UnitTable::default();
         operand_value(
             &fx.types,
             &EqualityOperand::typed(source),
             value,
             &UnitScope::new(&units),
-            &mut big_meter(),
+            &mut crate::test_identity::construction_account(100_000, 100_000).cursor(),
+            &crate::test_identity::construction_event,
         )
     }
 
@@ -10489,7 +10807,7 @@ mod nested_conformance_tests {
             assert!(
                 matches!(
                     operand_result(&fx, source.clone(), &value),
-                    Err(Stop::Refused(Refusal::CheckedInvariant { cause })) if cause == expected
+                    Err(CheckedValueError::Semantic(Stop::Refused(Refusal::CheckedInvariant { cause }))) if cause == expected
                 ),
                 "{source:?}"
             );
@@ -10517,9 +10835,11 @@ mod nested_conformance_tests {
                 ValueType::Reference(declared.clone()),
                 &Value::Boolean(true)
             ),
-            Err(Stop::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::EqualityOperandSourceNotAdmitted
-            }))
+            Err(CheckedValueError::Semantic(Stop::Refused(
+                Refusal::CheckedInvariant {
+                    cause: CheckedInvariantCause::EqualityOperandSourceNotAdmitted
+                }
+            )))
         ));
     }
 
@@ -10598,14 +10918,23 @@ mod nested_conformance_tests {
         let parent = ValueType::Composite(fx.p.clone());
         for kind in [CollectionKind::Set, CollectionKind::Bag] {
             let collection_type = collection_type(kind, parent.clone());
-            let Outcome::Completed(formed) = form(
+            let mut account = crate::test_identity::construction_account(1024, 1024);
+            let mut cursor = account.cursor();
+            let location = filament_exact::Location::new(
+                fx.p.clone(),
+                filament_exact::Origin::new(filament_exact::Role::from("collection"), 0),
+            );
+            let Outcome::Completed(formed) = form_v2(
                 &collection_type,
                 vec![
                     fx.value(fx.c.clone(), "same"),
                     fx.value(fx.p.clone(), "same"),
                 ],
-                &mut big_meter(),
-            ) else {
+                &mut cursor,
+                &location,
+                crate::test_identity::construction_event,
+            )
+            .expect("collection formation remains in-domain") else {
                 panic!("{kind:?} formation completes");
             };
             let Value::Collection(held) = &formed else {

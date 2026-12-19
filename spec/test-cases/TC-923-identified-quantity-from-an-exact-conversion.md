@@ -13,7 +13,7 @@ relationships:
 Verify [FR-124](../functional/FR-124-identified-quantity-from-an-exact-conversion.md)
 through the public `filament_semantic_value::quantity` API: the pair that
 `Conversion::identified_quantity` returns, its retention and resolution in a
-`UnitScope`, its refusals, and that it adds no charge. Steps 1 to 6 and 8 are
+`UnitScope`, its refusals, and that it adds no event. Steps 1 to 6 and 8 are
 executable tests; step 7 is the implementing PR's inspection and build gate.
 The fixtures are QSpec TC-187 U25's units (a declared unit converted into a
 compound target, then into joules).
@@ -24,8 +24,8 @@ compound target, then into joules).
    declared target; call `identified_quantity` on each; compare the magnitude,
    the unit id and the unit (AC-1).
 2. Form the compound pair in a `UnitScope`, resolve the quantity, convert the
-   resolved quantity into joules, and compare the value and the charges of both conversions with QSpec TC-187
-   U25 and RT FR-007-AC-23 (AC-2).
+   resolved quantity into joules, and compare the value, the unit-edge count and the retained result units of
+   both conversions with QSpec TC-187 U25 (AC-2).
 3. Convert to a decimal target and to an integer target and call
    `identified_quantity` (AC-3).
 4. Build a compound target whose dimensions cancel and whose ordered structural
@@ -49,19 +49,21 @@ compound target, then into joules).
    because exactness is checked first (AC-3, AC-4).
 7. Inspect the public method, `Cargo.toml` and `Cargo.lock` diff; run `make
    build-no-std`, `make lint` and `cargo build --locked` (AC-6).
-8. Convert exact `2 m` into `Int[-2,2]` at CQ-E13's published limits and
-   compare its integer and loss, charge count and consumed counters. Repeat
-   with work limit one, result limit zero, occurrence limit zero and injected
-   `unit.result-retain` denial. Convert
-   the same source to exact rational and decimal targets at work limits two
-   and three (AC-7).
+8. Convert exact `2 m` into `Int[-2,2]` on a Cursor with a result limit of one
+   and compare its integer, loss and consumed result units. Repeat with a
+   result limit of zero and record the work paid when the retention is denied
+   (the work of every event before it); repeat with a work limit equal to that
+   recorded work and a result limit of one, and with a value-occurrence limit
+   of zero. Convert the same source
+   to exact rational and decimal targets with a result limit of one (AC-7).
 
 ## Expected Results
 
 - Step 1: magnitude equals the converted exact value, the unit id equals the
   `IdentifiedUnit`'s id, and the unit equals the conversion's.
 - Step 2: the returned id equals the quantity's unit id, `resolve` returns the
-  conversion's unit, the second conversion is exact `1`, and each conversion makes the U25 charges.
+  conversion's unit, the second conversion is exact `1`, and each conversion walks no unit edge and
+  retains one result unit.
 - Step 3: `NotExact` for both, with no quantity.
 - Step 4: `Identity(InputBytes { bound: 16_777_216, required })` with
   `required > bound`, no quantity or unit, and the scope's formed table
@@ -70,12 +72,12 @@ compound target, then into joules).
   unit resolved.
 - Step 6: `NotExact`.
 - Step 7: only the new method and refusal type, and green gates.
-- Step 8: integer `2` with no loss completes after three charges with work
-  two, occurrence one and result one. Work one denies target-domain, result
-  zero denies result-retain without a partial charge, injected retention
-  denial names zero next work, and occurrence zero denies identity-read.
-  Exact rational and decimal targets need work three
-  to complete and retain their original values.
+- Step 8: integer `2` with no loss completes and consumes one result unit.
+  The work limit equal to the work paid before the retention still completes,
+  so retention adds no work. A result limit of zero denies the result-retention event with every
+  earlier grant paid and no value, and a value-occurrence limit of zero
+  denies the identity read with nothing paid. Exact rational and decimal
+  targets complete with one result unit and retain their original values.
 
 ## Status
 

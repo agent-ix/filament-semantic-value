@@ -1,36 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! QSpec FR-142 quantities: exact arithmetic under normalized dimensions, explicit
-//! affine conversion through the canonical root and the named `unit.*`
-//! charges of `filament.value.accounting/v1`.
+//! affine conversion through the canonical root and the events of the
+//! caller's sole v2 Cursor.
 
-use crate::declaration::OrderedIndex;
+use crate::declaration::{CheckedAccounting, CheckedExactError, CheckedValueError, OrderedIndex};
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 #[cfg(test)]
 use alloc::vec;
 #[cfg(test)]
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 use core::fmt;
 
-use crate::native_funding::{FundedStop, FundingFailure, NativeFunding};
+use crate::native_funding::{FundingFailure, NativeFunding};
 use crate::semantic_node::{IdentityRefusal, IDENTITY_LIMITS};
 use crate::stop::{outcome_from_stop, Stop};
 use crate::unit::{identity_permitting, identity_result, IdentityFailure};
 use crate::unit::{CompoundUnit, Dimension, NominalUnitNode, Unit, UnitEdge, UnitGraph};
 use filament_canonical::Limits;
-use filament_exact::{rational_arithmetic_bits_with_funding, Rational, RationalArithmetic};
+use filament_exact::accounting_v2::{Cursor, EventDescriptor, EventKind, SizeIncrement};
 use filament_exact::{
-    sbits_with_funding, sdigits_with_funding, DecimalLoss, DecimalResult, DecimalType, Placed,
-    RoundingMode,
-};
-use filament_exact::{
-    BoundedInteger, Charge, ChargePoint, Integer, IntegerInterval, LimitKind, Meter, Quantity,
-    RationalDomain, UnitId,
-};
-use filament_exact::{
-    CheckedInvariantCause, InexactTarget, Outcome, QuantityCarrier, Refusal, Undefined,
+    BoundedInteger, Integer, IntegerInterval, LimitKind, Quantity, RationalDomain, UnitId,
 };
 use filament_exact::{ComparisonOperator, IllTyped, IllTypedCause};
+use filament_exact::{DecimalLoss, DecimalResult, DecimalType, IntegerPlacement, RoundingMode};
+use filament_exact::{InexactTarget, Outcome, QuantityCarrier, Refusal, Undefined};
+use filament_exact::{Rational, RationalArithmetic};
 use ix_trace_rs::implements;
 
 /// The unit of a quantity: an admitted declared unit or a compound unit
@@ -185,24 +180,6 @@ impl QuantityUnit {
         match self {
             Self::Declared(unit) => unit.path(),
             Self::Compound(_) => &[],
-        }
-    }
-
-    /// A declared operand's canonical-root value in the compound of its
-    /// base-class roots (FR-134 behavior 3): uncharged, one without a
-    /// derived class root.
-    #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-    fn in_compound_native<E>(
-        &self,
-        value: Rational,
-        funding: &NativeFunding<'_, E>,
-    ) -> Result<Rational, FundingFailure<E>> {
-        funding.work(1)?;
-        match self {
-            Self::Declared(unit) => value
-                .mul_with_funding(unit.coherence(), &mut |request| funding.request(request))
-                .map_err(NativeFunding::native_failure),
-            Self::Compound(_) => Ok(value),
         }
     }
 
@@ -761,8 +738,8 @@ impl Conversion {
     /// The converted value as a kernel [`Quantity`] in the target unit, with
     /// the target unit identified once, for a later operation that reads the
     /// quantity through [`UnitScope::resolve`] after [`UnitScope::form`]
-    /// records the unit. It charges no meter: the conversion has charged its
-    /// work.
+    /// records the unit. The conversion has already charged its semantic
+    /// work and result retention.
     ///
     /// # Errors
     ///
@@ -843,8 +820,8 @@ pub enum HandoffRefusal {
     Identity(#[from] IdentityRefusal),
 }
 
-/// Evaluate a quantity operation under `filament.value.accounting/v1`. The
-/// result carries the id of its unit: the operand's unit for negation, the
+/// Evaluate a quantity operation through the caller's v2 Cursor. The result
+/// carries the id of its unit: the operand's unit for negation, the
 /// operands' identical unit for `+` and `-`, otherwise the canonical compound
 /// unit. Incompatible dimensions, affine-unit arithmetic and distinct units
 /// are ill-typed and consume nothing.
@@ -857,9 +834,12 @@ pub enum HandoffRefusal {
 #[implements("FR-137-AC-2", "FR-137-AC-6")]
 pub fn evaluate_quantity(
     operation: QuantityOperation<'_>,
-    meter: &mut Meter,
-) -> Result<Outcome<Quantity>, QuantityRefusal> {
-    evaluate_quantity_unit(operation, meter).map(|(outcome, _)| outcome)
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
+) -> Result<Result<Outcome<Quantity>, QuantityRefusal>, CheckedValueError<core::convert::Infallible>>
+{
+    evaluate_quantity_unit(operation, cursor, describe)
+        .map(|result| result.map(|(outcome, _)| outcome))
 }
 
 /// [`evaluate_quantity`] with the result's unit and its id, formed once at
@@ -872,27 +852,25 @@ pub fn evaluate_quantity(
 #[implements("FR-137-AC-2", "FR-137-AC-6")]
 pub fn evaluate_quantity_unit(
     operation: QuantityOperation<'_>,
-    meter: &mut Meter,
-) -> QuantityUnitEvaluation {
-    crate::native_funding::permitting(|funding| {
-        evaluate_quantity_unit_native(operation, IDENTITY_LIMITS, meter, funding, true)
-    })
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
+) -> Result<QuantityUnitEvaluation, CheckedValueError<core::convert::Infallible>> {
+    evaluate_quantity_unit_with_funding(operation, cursor, describe, &mut |_| Ok(()))
 }
 
-/// Evaluate the ordinary quantity operation with the caller's original
-/// identity bound, semantic Meter and native admission capability.
+/// Evaluate a quantity operation with the caller's v2 Cursor and native
+/// admission capability.
 /// # Errors
 /// Type/identity refusals remain inside the original result. The outer error
 /// preserves caller denial/cancellation and native capacity/allocation failure.
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 pub fn evaluate_quantity_unit_with_funding<E>(
     operation: QuantityOperation<'_>,
-    limits: Limits,
-    meter: &mut Meter,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
     before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-) -> Result<QuantityUnitEvaluation, filament_exact::ValueFundingError<E>> {
-    evaluate_quantity_unit_native(operation, limits, meter, &NativeFunding::new(before), false)
-        .map_err(FundingFailure::into_value)
+) -> Result<QuantityUnitEvaluation, CheckedValueError<E>> {
+    evaluate_quantity_accounted(operation, &CheckedAccounting::new(cursor, describe, before))
 }
 
 /// As the funded unit-returning evaluator, discarding only its completed unit.
@@ -901,43 +879,12 @@ pub fn evaluate_quantity_unit_with_funding<E>(
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 pub fn evaluate_quantity_with_funding<E>(
     operation: QuantityOperation<'_>,
-    limits: Limits,
-    meter: &mut Meter,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
     before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-) -> Result<Result<Outcome<Quantity>, QuantityRefusal>, filament_exact::ValueFundingError<E>> {
-    evaluate_quantity_unit_with_funding(operation, limits, meter, before)
+) -> Result<Result<Outcome<Quantity>, QuantityRefusal>, CheckedValueError<E>> {
+    evaluate_quantity_unit_with_funding(operation, cursor, describe, before)
         .map(|result| result.map(|(outcome, _)| outcome))
-}
-
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn evaluate_quantity_unit_native<E>(
-    operation: QuantityOperation<'_>,
-    limits: Limits,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-    legacy_identity_errors: bool,
-) -> Result<QuantityUnitEvaluation, FundingFailure<E>> {
-    let unit = match type_check_native(operation, funding)? {
-        Ok(unit) => unit,
-        Err(error) => return Ok(Err(QuantityRefusal::IllTyped(error))),
-    };
-    let unit = match IdentifiedUnit::new_native(unit, limits, funding) {
-        Ok(unit) => unit,
-        Err(IdentityFailure::Identity(error)) => return Ok(Err(QuantityRefusal::Identity(error))),
-        Err(IdentityFailure::Funding(FundingFailure::Storage(error))) if legacy_identity_errors => {
-            let requested = match error {
-                crate::declaration::StorageFailure::Allocation(request)
-                | crate::declaration::StorageFailure::Capacity(request) => request.amount(),
-            };
-            return Ok(Err(QuantityRefusal::Identity(
-                IdentityRefusal::Allocation { requested },
-            )));
-        }
-        Err(IdentityFailure::Funding(error)) => return Err(error),
-    };
-    let id = funding.unit_id(&unit.id)?;
-    FundedStop::split(evaluate_native(operation, id, meter, funding))
-        .map(|result| Ok((outcome_from_stop(result), unit)))
 }
 
 /// The original evaluated quantity together with its once-identified unit,
@@ -962,54 +909,46 @@ pub fn convert_quantity(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
     target: &QuantityTarget,
-    meter: &mut Meter,
-) -> Result<Outcome<Conversion>, IllTyped> {
-    crate::native_funding::permitting(|funding| {
-        convert_quantity_native(source, unit, target, meter, funding)
-    })
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
+) -> Result<Result<Outcome<Conversion>, IllTyped>, CheckedValueError<core::convert::Infallible>> {
+    convert_quantity_with_funding(source, unit, target, cursor, describe, &mut |_| Ok(()))
 }
 
-/// Convert through the original Unit.* schedule and native stage owners.
+/// Convert through the caller's Cursor and native stage owners.
 /// # Errors
-/// The outer error preserves the original caller/native failure. Ill-typing,
-/// semantic refusal, undefined values and scalar limits retain their layer.
+/// The outer error preserves the original accounting or native failure.
+/// Ill-typing, semantic refusal and undefined values retain their layer.
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 pub fn convert_quantity_with_funding<E>(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
     target: &QuantityTarget,
-    meter: &mut Meter,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
     before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-) -> Result<Result<Outcome<Conversion>, IllTyped>, filament_exact::ValueFundingError<E>> {
-    convert_quantity_native(source, unit, target, meter, &NativeFunding::new(before))
-        .map_err(FundingFailure::into_value)
-}
-
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-pub(crate) fn convert_quantity_native<E>(
-    source: UnitQuantity<'_>,
-    unit: &QuantityUnit,
-    target: &QuantityTarget,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Result<Outcome<Conversion>, IllTyped>, FundingFailure<E>> {
-    if !source.unit.converts_to_native(unit, funding)? {
+) -> Result<Result<Outcome<Conversion>, IllTyped>, CheckedValueError<E>> {
+    let accounting = CheckedAccounting::new(cursor, describe, before);
+    if !accounting.native(|funding| source.unit.converts_to_native(unit, funding))? {
         return Ok(Err(ill_typed(IllTypedCause::IncompatibleDimensions)));
     }
-    let target = match prepare_target_native(target, funding)? {
+    let target = match prepare_target_accounted(target, &accounting)? {
         Ok(target) => target,
         Err(error) => return Ok(Err(error)),
     };
-    FundedStop::split(convert_native(source, unit, &target, meter, funding))
-        .map(|result| Ok(outcome_from_stop(result)))
+    match convert_accounted(source, unit, &target, &accounting) {
+        Ok(value) => Ok(Ok(Outcome::Completed(value))),
+        Err(CheckedValueError::Semantic(stop)) => Ok(Ok(outcome_from_stop(Err(stop)))),
+        Err(error) => Err(error),
+    }
 }
 
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn prepare_target_native<'a, E>(
+fn prepare_target_accounted<'a, E>(
     target: &'a QuantityTarget,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Result<Target<'a>, IllTyped>, FundingFailure<E>> {
-    funding.work(1)?;
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Result<Target<'a>, IllTyped>, CheckedValueError<E>> {
+    accounting.native(|funding| funding.work(1))?;
     let target = match target {
         QuantityTarget::Exact => Target::Exact,
         QuantityTarget::Decimal(decimal) => Target::Decimal {
@@ -1017,7 +956,7 @@ fn prepare_target_native<'a, E>(
             inexact_conversion: false,
         },
         QuantityTarget::Integer { domain, rounding } => {
-            return integer_target_native(domain, *rounding, false, funding)
+            return integer_target_accounted(domain, *rounding, false, accounting)
         }
         QuantityTarget::Rational(domain) => Target::Rational(domain),
         QuantityTarget::Carried(carrier) => match carrier {
@@ -1026,7 +965,7 @@ fn prepare_target_native<'a, E>(
                 inexact_conversion: true,
             },
             QuantityCarrier::Integer { domain, rounding } => {
-                return integer_target_native(domain, *rounding, true, funding)
+                return integer_target_accounted(domain, *rounding, true, accounting)
             }
             QuantityCarrier::Rational(domain) => Target::Rational(domain),
         },
@@ -1035,29 +974,36 @@ fn prepare_target_native<'a, E>(
 }
 
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn integer_target_native<'a, E>(
+fn integer_target_accounted<'a, E>(
     domain: &'a IntegerInterval,
     rounding: RoundingMode,
     inexact_conversion: bool,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Result<Target<'a>, IllTyped>, FundingFailure<E>> {
-    let lower = funding.integer(domain.lower())?;
-    let upper = funding.integer(domain.upper())?;
-    DecimalType::new_with_funding(lower, upper, 0, 0, rounding, &mut |request| {
-        funding.request(request)
-    })
-    .map(|result| {
-        result.map(|placement| Target::Integer {
-            placement,
-            domain,
-            inexact_conversion,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Result<Target<'a>, IllTyped>, CheckedValueError<E>> {
+    let (lower, upper) = accounting.native(|funding| {
+        Ok((
+            funding.integer(domain.lower())?,
+            funding.integer(domain.upper())?,
+        ))
+    })?;
+    accounting
+        .native(|funding| {
+            DecimalType::new_with_funding(lower, upper, 0, 0, rounding, &mut |request| {
+                funding.request(request)
+            })
+            .map_err(NativeFunding::native_failure)
         })
-    })
-    .map_err(NativeFunding::native_failure)
+        .map(|result| {
+            result.map(|placement| Target::Integer {
+                placement,
+                domain,
+                inexact_conversion,
+            })
+        })
 }
 
-/// Compare two quantities of the identical unit under
-/// `filament.value.accounting/v1` by their exact values mapped to the canonical
+/// Compare two quantities of the identical unit on the caller's Cursor by
+/// their exact values mapped to the canonical
 /// root, so affine units and negative composed scales compare by root value.
 /// Operands of different dimensions or units are ill-typed and consume
 /// nothing.
@@ -1066,15 +1012,14 @@ pub fn compare_quantity(
     operator: ComparisonOperator,
     left: UnitQuantity<'_>,
     right: UnitQuantity<'_>,
-    meter: &mut Meter,
-) -> Result<Outcome<bool>, IllTyped> {
-    crate::native_funding::permitting(|funding| {
-        compare_quantity_native(operator, left, right, meter, funding)
-    })
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
+) -> Result<Result<Outcome<bool>, IllTyped>, CheckedValueError<core::convert::Infallible>> {
+    compare_quantity_with_funding(operator, left, right, cursor, describe, &mut |_| Ok(()))
 }
 
-/// Compare resolved quantities through their original Unit.* schedule and the
-/// original caller's native work, initialization and storage control.
+/// Compare resolved quantities on the caller's Cursor, with the caller's
+/// native work, initialization and storage control.
 /// # Errors
 /// The outer error retains the first caller/native failure. Eligibility,
 /// scalar resource exhaustion and semantic outcomes keep their original layer.
@@ -1083,111 +1028,289 @@ pub fn compare_quantity_with_funding<E>(
     operator: ComparisonOperator,
     left: UnitQuantity<'_>,
     right: UnitQuantity<'_>,
-    meter: &mut Meter,
+    cursor: &mut Cursor<'_>,
+    describe: &dyn Fn(u64) -> EventDescriptor,
     before: &mut impl FnMut(filament_exact::ValueFundingRequest) -> Result<(), E>,
-) -> Result<Result<Outcome<bool>, IllTyped>, filament_exact::ValueFundingError<E>> {
-    compare_quantity_native(
-        operator,
-        left,
-        right,
-        meter,
-        &crate::native_funding::NativeFunding::new(before),
-    )
-    .map_err(crate::native_funding::FundingFailure::into_value)
+) -> Result<Result<Outcome<bool>, IllTyped>, CheckedValueError<E>> {
+    let accounting = CheckedAccounting::new(cursor, describe, before);
+    match compare_quantity_accounted(operator, left, right, &accounting) {
+        Err(CheckedValueError::Semantic(stop)) => Ok(Ok(outcome_from_stop(Err(stop)))),
+        result => result,
+    }
 }
 
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
-pub(crate) fn compare_quantity_native<E>(
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
+pub(crate) fn compare_quantity_accounted<E>(
     operator: ComparisonOperator,
     left: UnitQuantity<'_>,
     right: UnitQuantity<'_>,
-    meter: &mut Meter,
-    funding: &crate::native_funding::NativeFunding<'_, E>,
-) -> Result<Result<Outcome<bool>, IllTyped>, crate::native_funding::FundingFailure<E>> {
-    if let Err(error) = check_comparable_native(left.unit, right.unit, funding)? {
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Result<Outcome<bool>, IllTyped>, CheckedValueError<E>> {
+    if let Err(error) =
+        accounting.native(|funding| check_comparable_native(left.unit, right.unit, funding))?
+    {
         return Ok(Err(error));
     }
-    crate::native_funding::FundedStop::split(compare(left, right, meter, funding)).map(|result| {
-        Ok(outcome_from_stop(
-            result.map(|ordering| operator.holds(ordering)),
-        ))
-    })
+    read_identities_accounted([left, right], accounting)?;
+    let (left_edges, right_edges) = (to_root(left.unit), to_root(right.unit));
+    visit_edges_accounted(left.unit.path().iter().chain(right.unit.path()), accounting)?;
+    let left = events_accounted(left.value(), left_edges, accounting)?;
+    let right = events_accounted(right.value(), right_edges, accounting)?;
+    let ordering = accounting.order_rationals(&left, &right)?;
+    retain_quantity_accounted(accounting)?;
+    Ok(Ok(Outcome::Completed(operator.holds(ordering))))
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
+pub(crate) fn evaluate_quantity_accounted<E>(
+    operation: QuantityOperation<'_>,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<QuantityUnitEvaluation, CheckedValueError<E>> {
+    let unit = match accounting.native(|funding| type_check_native(operation, funding))? {
+        Ok(unit) => unit,
+        Err(error) => return Ok(Err(QuantityRefusal::IllTyped(error))),
+    };
+    let identified = match accounting.native(|funding| {
+        identity_result(IdentifiedUnit::new_native(unit, IDENTITY_LIMITS, funding))
+    })? {
+        Ok(identified) => identified,
+        Err(error) => return Ok(Err(QuantityRefusal::Identity(error))),
+    };
+    let id = accounting.native(|funding| funding.unit_id(&identified.id))?;
+    let result = evaluate_quantity_value_accounted(operation, id, accounting);
+    match result {
+        Ok(value) => Ok(Ok((Outcome::Completed(value), identified))),
+        Err(CheckedValueError::Semantic(stop)) => {
+            Ok(Ok((outcome_from_stop(Err(stop)), identified)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[implements("FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
+fn evaluate_quantity_value_accounted<E>(
+    operation: QuantityOperation<'_>,
+    unit: UnitId,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Quantity, CheckedValueError<E>> {
+    let (first, second) = match operation {
+        QuantityOperation::Negate(a) | QuantityOperation::Power(a, _) => (a, None),
+        QuantityOperation::Add(a, b)
+        | QuantityOperation::Subtract(a, b)
+        | QuantityOperation::Multiply(a, b)
+        | QuantityOperation::Divide(a, b) => (a, Some(b)),
+    };
+    read_identities_accounted(core::iter::once(first).chain(second), accounting)?;
+    accounting.native(|funding| funding.work(1))?;
+    check_undefined(operation)?;
+    let value = match operation {
+        QuantityOperation::Negate(a) => {
+            rational_event_accounted(RationalArithmetic::Negate(a.value()), accounting)?
+        }
+        QuantityOperation::Add(a, b) => {
+            rational_event_accounted(RationalArithmetic::Add(a.value(), b.value()), accounting)?
+        }
+        QuantityOperation::Subtract(a, b) => rational_event_accounted(
+            RationalArithmetic::Subtract(a.value(), b.value()),
+            accounting,
+        )?,
+        QuantityOperation::Multiply(a, b) | QuantityOperation::Divide(a, b) => {
+            let (left_edges, right_edges) = (to_root(a.unit), to_root(b.unit));
+            visit_edges_accounted(a.unit.path().iter().chain(b.unit.path()), accounting)?;
+            let left = events_accounted(a.value(), left_edges, accounting)?;
+            let right = events_accounted(b.value(), right_edges, accounting)?;
+            let left = in_compound_accounted(left, a.unit, accounting)?;
+            let right = in_compound_accounted(right, b.unit, accounting)?;
+            let operation = if matches!(operation, QuantityOperation::Multiply(..)) {
+                RationalArithmetic::Multiply(&left, &right)
+            } else {
+                RationalArithmetic::Divide(&left, &right)
+            };
+            rational_event_accounted(operation, accounting)?
+        }
+        QuantityOperation::Power(a, exponent) => {
+            visit_edges_accounted(a.unit.path(), accounting)?;
+            let base = events_accounted(a.value(), to_root(a.unit), accounting)?;
+            let base = in_compound_accounted(base, a.unit, accounting)?;
+            accounting.power_rational(&base, exponent)?
+        }
+    };
+    retain_quantity_accounted(accounting)?;
+    Ok(Quantity::new(value, unit))
+}
+
+fn in_compound_accounted<'value, E>(
+    value: Cow<'value, Rational>,
+    unit: &QuantityUnit,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Cow<'value, Rational>, CheckedValueError<E>> {
+    accounting.native(|funding| funding.work(1))?;
+    match unit {
+        QuantityUnit::Declared(unit) => rational_event_accounted(
+            RationalArithmetic::Multiply(value.as_ref(), unit.coherence()),
+            accounting,
+        )
+        .map(Cow::Owned),
+        QuantityUnit::Compound(_) => Ok(value),
+    }
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
+fn read_identities_accounted<'a, E>(
+    operands: impl IntoIterator<Item = UnitQuantity<'a>>,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<(), CheckedValueError<E>> {
+    let mut bits = 0;
+    for (read, operand) in (1_u64..).zip(operands) {
+        accounting.native(|funding| funding.work(1))?;
+        bits = operand.value().max_part_bits().max(bits);
+        accounting.grant(
+            EventKind::ScalarSize,
+            0,
+            0,
+            alloc::vec![
+                SizeIncrement {
+                    kind: LimitKind::ValueOccurrences,
+                    amount: read
+                },
+                SizeIncrement {
+                    kind: LimitKind::IntegerBits,
+                    amount: bits
+                },
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
+fn visit_edges_accounted<'a, E>(
+    edges: impl IntoIterator<Item = &'a UnitEdge>,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<(), CheckedValueError<E>> {
+    for (ordinal, _) in (1_u64..).zip(edges) {
+        accounting.native(|funding| funding.work(1))?;
+        accounting.grant(
+            EventKind::UnitPathEdge,
+            1,
+            0,
+            alloc::vec![SizeIncrement {
+                kind: LimitKind::UnitEdges,
+                amount: ordinal
+            },],
+        )?;
+    }
+    Ok(())
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
+fn retain_quantity_accounted<E>(
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<(), CheckedValueError<E>> {
+    accounting.grant(
+        EventKind::ResultRetention,
+        0,
+        1,
+        alloc::vec![SizeIncrement {
+            kind: LimitKind::ValueOccurrences,
+            amount: 1,
+        }],
+    )
+}
+
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
+pub(crate) fn rational_event_accounted<E>(
+    operation: RationalArithmetic<'_>,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Rational, CheckedValueError<E>> {
+    accounting.poll()?;
+    let grants = filament_exact::rational_arithmetic_unretained_v2_grants(operation)
+        .map_err(|error| accounting.exact_error(CheckedExactError::RationalOrder(error)))?;
+    let pending = accounting.continuation(grants)?;
+    let outcome = accounting.provider(
+        |cursor, before| {
+            filament_exact::evaluate_rational_arithmetic_unretained_v2_with_funding(
+                operation,
+                None,
+                cursor,
+                pending,
+                &mut |request| before(request),
+            )
+        },
+        CheckedExactError::RationalArithmetic,
+    )?;
+    crate::stop::outcome_into_stop(outcome).map_err(Into::into)
+}
+
+#[implements(
+    "FR-137-AC-2",
+    "FR-137-AC-4",
+    "FR-137-AC-5",
+    "FR-137-AC-6",
+    "FR-137-AC-7"
+)]
+pub(crate) fn convert_quantity_exact_accounted<E>(
+    source: UnitQuantity<'_>,
+    unit: &QuantityUnit,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Result<Rational, IllTyped>, CheckedValueError<E>> {
+    if !accounting.native(|funding| source.unit.converts_to_native(unit, funding))? {
+        return Ok(Err(ill_typed(IllTypedCause::IncompatibleDimensions)));
+    }
+    let canonical = conversion_root_accounted(source, unit, accounting)?;
+    let exact = events_accounted(
+        &canonical,
+        unit.path()
+            .iter()
+            .rev()
+            .map(|edge| (edge, Direction::Reverse)),
+        accounting,
+    )?;
+    let exact = match exact {
+        Cow::Owned(exact) => exact,
+        Cow::Borrowed(_) => match canonical {
+            Cow::Owned(canonical) => canonical,
+            Cow::Borrowed(value) => accounting.copy_rational(value)?,
+        },
+    };
+    Ok(Ok(exact))
+}
+
+/// Walk both paths in source-to-root-to-target order. The public conversion
+/// also preserves the root value as provenance.
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
+fn conversion_root_accounted<'value, E>(
+    source: UnitQuantity<'value>,
+    unit: &QuantityUnit,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Cow<'value, Rational>, CheckedValueError<E>> {
+    read_identities_accounted([source], accounting)?;
+    visit_edges_accounted(
+        source.unit.path().iter().chain(unit.path().iter().rev()),
+        accounting,
+    )?;
+    let canonical = events_accounted(source.value(), to_root(source.unit), accounting)?;
+    accounting.native(|funding| funding.work(1))?;
+    let canonical = match (source.unit, unit) {
+        (QuantityUnit::Declared(source), QuantityUnit::Compound(_)) => {
+            Cow::Owned(rational_event_accounted(
+                RationalArithmetic::Multiply(&canonical, source.coherence()),
+                accounting,
+            )?)
+        }
+        (QuantityUnit::Compound(_), QuantityUnit::Declared(target)) => {
+            Cow::Owned(rational_event_accounted(
+                RationalArithmetic::Divide(&canonical, target.coherence()),
+                accounting,
+            )?)
+        }
+        _ => canonical,
+    };
+    Ok(canonical)
 }
 
 fn ill_typed(cause: IllTypedCause) -> IllTyped {
     IllTyped { cause }
-}
-
-/// A kernel decimal-placement refusal as this evaluator's stop.
-fn refused(refusal: Refusal) -> Stop {
-    Stop::Refused(refusal)
-}
-
-/// One `unit.identity-read` per operand, each sized over the operands read so
-/// far.
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
-fn read_identities_native<'a, E>(
-    operands: impl IntoIterator<Item = UnitQuantity<'a>>,
-    meter: &mut Meter,
-    funding: &crate::native_funding::NativeFunding<'_, E>,
-) -> Result<(), crate::native_funding::FundedStop<E>> {
-    let mut bits = 0;
-    funding.work(1)?;
-    let mut operands = (1_u64..).zip(operands);
-    loop {
-        funding.work(1)?;
-        let Some((read, operand)) = operands.next() else {
-            return Ok(());
-        };
-        bits = operand.value().max_part_bits().max(bits);
-        funding.charge(
-            meter,
-            Charge::new(ChargePoint::UnitIdentityRead)
-                .size(LimitKind::ValueOccurrences, read)
-                .size(LimitKind::IntegerBits, bits),
-        )?;
-    }
-}
-
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
-pub(crate) fn rational_event_with_funding<E>(
-    operation: RationalArithmetic<'_>,
-    meter: &mut Meter,
-    funding: &crate::native_funding::NativeFunding<'_, E>,
-) -> Result<Rational, crate::native_funding::FundedStop<E>> {
-    use crate::native_funding::{FundedStop, NativeFunding};
-    let bits =
-        rational_arithmetic_bits_with_funding(operation, &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?;
-    let charge = Charge::new(ChargePoint::UnitRationalArithmetic)
-        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    let result = match operation {
-        RationalArithmetic::Add(left, right) => {
-            left.add_with_funding(right, &mut |request| funding.request(request))
-        }
-        RationalArithmetic::Subtract(left, right) => {
-            left.sub_with_funding(right, &mut |request| funding.request(request))
-        }
-        RationalArithmetic::Multiply(left, right) => {
-            left.mul_with_funding(right, &mut |request| funding.request(request))
-        }
-        RationalArithmetic::Divide(left, right) => {
-            return left
-                .div_with_funding(right, &mut |request| funding.request(request))
-                .map_err(NativeFunding::native_failure)?
-                .ok_or_else(|| FundedStop::Semantic(Stop::Undefined(Undefined::DivisionByZero)))
-        }
-        RationalArithmetic::Negate(value) => {
-            value.neg_with_funding(&mut |request| funding.request(request))
-        }
-    };
-    result
-        .map_err(NativeFunding::native_failure)
-        .map_err(FundedStop::Funding)
 }
 
 /// The direction an edge is traversed.
@@ -1199,62 +1322,12 @@ enum Direction {
     Reverse,
 }
 
-/// Charge one `unit.edge` per traversed edge, numbered across every root path
-/// of the operation; every edge is charged before any rational event.
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
-fn charge_edges_native<E>(
-    count: usize,
-    meter: &mut Meter,
-    funding: &crate::native_funding::NativeFunding<'_, E>,
-) -> Result<(), crate::native_funding::FundedStop<E>> {
-    funding.work(1)?;
-    let mut edges = (1_u64..).take(count);
-    loop {
-        funding.work(1)?;
-        let Some(edge) = edges.next() else { break };
-        funding.charge(
-            meter,
-            Charge::new(ChargePoint::UnitEdge).size(LimitKind::UnitEdges, edge),
-        )?;
-    }
-    Ok(())
-}
-
 /// Forward edges from a unit to its canonical root.
 #[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-6")]
 fn to_root(
     unit: &QuantityUnit,
 ) -> impl ExactSizeIterator<Item = (&UnitEdge, Direction)> + DoubleEndedIterator {
     unit.path().iter().map(|edge| (edge, Direction::Forward))
-}
-
-/// `unit.target-domain` with no size amount for an unbounded exact rational
-/// result, whose size its last rational event or identity read already
-/// charged.
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn charge_rational_target_native<E>(
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<(), FundedStop<E>> {
-    funding.charge(meter, Charge::new(ChargePoint::UnitTargetDomain))
-}
-
-/// `unit.result-retain` of one result: `occ(result) = 1`. Integer conversion
-/// has already paid for its retained scalar at `unit.target-domain`.
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
-fn charge_retain_native<E>(
-    meter: &mut Meter,
-    work_units: u64,
-    funding: &crate::native_funding::NativeFunding<'_, E>,
-) -> Result<(), crate::native_funding::FundedStop<E>> {
-    let work = funding.constant_integer(i128::from(work_units))?;
-    funding.charge(
-        meter,
-        Charge::new(ChargePoint::UnitResultRetain)
-            .size(LimitKind::ValueOccurrences, 1)
-            .work(work)
-            .results(1),
-    )
 }
 
 /// The type-time refusals of an operation, in cause order: incompatible
@@ -1323,7 +1396,7 @@ pub fn result_unit(
 /// maps, Integer arithmetic, identity comparisons and copy owners.
 /// # Errors
 /// The outer error retains original caller/native storage failures. The
-/// inner error preserves the original type-time cause order with no Meter.
+/// inner error preserves the type-time cause order before evaluation.
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5")]
 pub fn result_unit_with_funding<E>(
     operation: UnitOperation,
@@ -1433,172 +1506,43 @@ fn check_undefined(operation: QuantityOperation<'_>) -> Result<(), Stop> {
     Ok(())
 }
 
-/// Evaluate a type-checked operation whose result unit has id `unit`.
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn evaluate_native<E>(
-    operation: QuantityOperation<'_>,
-    unit: UnitId,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Quantity, FundedStop<E>> {
-    funding.work(1)?;
-    let (first, second) = match operation {
-        QuantityOperation::Negate(a) | QuantityOperation::Power(a, _) => (a, None),
-        QuantityOperation::Add(a, b)
-        | QuantityOperation::Subtract(a, b)
-        | QuantityOperation::Multiply(a, b)
-        | QuantityOperation::Divide(a, b) => (a, Some(b)),
-    };
-    read_identities_native(core::iter::once(first).chain(second), meter, funding)?;
-    funding.work(1)?;
-    check_undefined(operation)?;
-    let result = match operation {
-        QuantityOperation::Negate(a) => Quantity::new(
-            rational_event_with_funding(RationalArithmetic::Negate(a.value()), meter, funding)?,
-            unit,
-        ),
-        QuantityOperation::Add(a, b) => Quantity::new(
-            rational_event_with_funding(
-                RationalArithmetic::Add(a.value(), b.value()),
-                meter,
-                funding,
-            )?,
-            unit,
-        ),
-        QuantityOperation::Subtract(a, b) => Quantity::new(
-            rational_event_with_funding(
-                RationalArithmetic::Subtract(a.value(), b.value()),
-                meter,
-                funding,
-            )?,
-            unit,
-        ),
-        QuantityOperation::Multiply(a, b) | QuantityOperation::Divide(a, b) => {
-            let (left_edges, right_edges) = (to_root(a.unit), to_root(b.unit));
-            let count = left_edges
-                .len()
-                .checked_add(right_edges.len())
-                .ok_or(crate::declaration::StorageFailure::Capacity(
-                    crate::declaration::StorageRequest::new(
-                        usize::MAX,
-                        crate::declaration::StorageUnit::Bytes,
-                    ),
-                ))
-                .map_err(FundingFailure::from)?;
-            charge_edges_native(count, meter, funding)?;
-            let left = events_native(a.value(), left_edges, meter, funding)?;
-            let right = events_native(b.value(), right_edges, meter, funding)?;
-            let left = a.unit.in_compound_native(left, funding)?;
-            let right = b.unit.in_compound_native(right, funding)?;
-            let value = if matches!(operation, QuantityOperation::Multiply(..)) {
-                rational_event_with_funding(
-                    RationalArithmetic::Multiply(&left, &right),
-                    meter,
-                    funding,
-                )?
-            } else {
-                rational_event_with_funding(
-                    RationalArithmetic::Divide(&left, &right),
-                    meter,
-                    funding,
-                )?
-            };
-            Quantity::new(value, unit)
-        }
-        QuantityOperation::Power(a, exponent) => {
-            let edges = to_root(a.unit);
-            charge_edges_native(edges.len(), meter, funding)?;
-            let base = events_native(a.value(), edges, meter, funding)?;
-            let base = a.unit.in_compound_native(base, funding)?;
-            Quantity::new(
-                power_native(&base, exponent, meter, funding)?
-                    .ok_or(Stop::Undefined(Undefined::DivisionByZero))?,
-                unit,
-            )
-        }
-    };
-    charge_rational_target_native(meter, funding)?;
-    charge_retain_native(meter, 1, funding)?;
-    Ok(result)
-}
-
-/// The two rational events of each edge, in traversal order.
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5")]
-fn events_native<'a, E>(
-    value: &Rational,
+#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
+fn events_accounted<'value, 'a, E>(
+    value: &'value Rational,
     edges: impl IntoIterator<Item = (&'a UnitEdge, Direction)>,
-    meter: &mut Meter,
-    funding: &crate::native_funding::NativeFunding<'_, E>,
-) -> Result<Rational, crate::native_funding::FundedStop<E>> {
-    let mut current = funding.rational(value)?;
-    funding.work(1)?;
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Cow<'value, Rational>, CheckedValueError<E>> {
+    let mut current = Cow::Borrowed(value);
+    accounting.native(|funding| funding.work(1))?;
     let mut edges = edges.into_iter();
     loop {
-        funding.work(1)?;
+        accounting.native(|funding| funding.work(1))?;
         let Some((edge, direction)) = edges.next() else {
             return Ok(current);
         };
-        current = match direction {
+        current = Cow::Owned(match direction {
             Direction::Forward => {
-                let scaled = rational_event_with_funding(
+                let scaled = rational_event_accounted(
                     RationalArithmetic::Multiply(&current, edge.scale()),
-                    meter,
-                    funding,
+                    accounting,
                 )?;
-                rational_event_with_funding(
+                rational_event_accounted(
                     RationalArithmetic::Add(&scaled, edge.offset()),
-                    meter,
-                    funding,
+                    accounting,
                 )?
             }
             Direction::Reverse => {
-                let shifted = rational_event_with_funding(
+                let shifted = rational_event_accounted(
                     RationalArithmetic::Subtract(&current, edge.offset()),
-                    meter,
-                    funding,
+                    accounting,
                 )?;
-                rational_event_with_funding(
+                rational_event_accounted(
                     RationalArithmetic::Divide(&shifted, edge.scale()),
-                    meter,
-                    funding,
+                    accounting,
                 )?
             }
-        };
+        });
     }
-}
-
-/// Charge the powered result's exact size before computing it. `0^0` is one;
-/// `None` is a zero base under a negative exponent, which `check_undefined`
-/// has already refused.
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn power_native<E>(
-    base: &Rational,
-    exponent: &Integer,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Option<Rational>, FundedStop<E>> {
-    let absolute = funding.numeric(|reservation| exponent.abs_reserved(reservation))?;
-    let max_parts = funding.constant_integer(i128::from(base.max_part_bits()))?;
-    let bits = funding.numeric(|reservation| absolute.mul_reserved(&max_parts, reservation))?;
-    let one = funding.constant_integer(1)?;
-    let bits = if bits
-        .compare_with_funding(&one, &mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?
-        .is_lt()
-    {
-        one
-    } else {
-        bits
-    };
-    let charge = Charge::new(ChargePoint::UnitRationalArithmetic)
-        .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
-            funding.request(request)
-        })
-        .map_err(NativeFunding::native_failure)?;
-    funding.charge(meter, charge)?;
-    base.pow_with_funding(exponent, &mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)
-        .map_err(FundedStop::Funding)
 }
 
 /// A conversion target resolved at type-check time.
@@ -1616,149 +1560,94 @@ enum Target<'a> {
     Rational(&'a RationalDomain),
 }
 
-/// `source → root → target` in full, with no shortcut and no operation event.
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-6")]
-#[cfg(test)]
-fn convert(
+/// Evaluate the target after the source-to-root-to-target walk. The source
+/// and canonical root are retained as conversion provenance, and the target
+/// is admitted and published once.
+#[implements(
+    "FR-137-AC-2",
+    "FR-137-AC-4",
+    "FR-137-AC-5",
+    "FR-137-AC-6",
+    "FR-137-AC-7"
+)]
+fn convert_accounted<E>(
     source: UnitQuantity<'_>,
     unit: &QuantityUnit,
     target: &Target<'_>,
-    meter: &mut Meter,
-) -> Result<Conversion, Stop> {
-    crate::native_funding::semantic_permitting(|funding| {
-        convert_native(source, unit, target, meter, funding)
-    })
-}
-
-#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn convert_native<E>(
-    source: UnitQuantity<'_>,
-    unit: &QuantityUnit,
-    target: &Target<'_>,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Conversion, FundedStop<E>> {
-    read_identities_native([source], meter, funding)?;
-    funding.work(1)?;
-    let source_edges = to_root(source.unit);
-    let target_edges = unit
-        .path()
-        .iter()
-        .rev()
-        .map(|edge| (edge, Direction::Reverse));
-    let count = source_edges
-        .len()
-        .checked_add(target_edges.len())
-        .ok_or(crate::declaration::StorageFailure::Capacity(
-            crate::declaration::StorageRequest::new(
-                usize::MAX,
-                crate::declaration::StorageUnit::Bytes,
-            ),
-        ))
-        .map_err(FundingFailure::from)?;
-    charge_edges_native(count, meter, funding)?;
-    let canonical = events_native(source.value(), source_edges, meter, funding)?;
-    funding.work(1)?;
-    let canonical = match (source.unit, unit) {
-        (QuantityUnit::Declared(_), QuantityUnit::Compound(_)) => {
-            source.unit.in_compound_native(canonical, funding)?
-        }
-        (QuantityUnit::Compound(_), QuantityUnit::Declared(target)) => canonical
-            .div_with_funding(target.coherence(), &mut |request| funding.request(request))
-            .map_err(NativeFunding::native_failure)?
-            .ok_or_else(|| FundedStop::Semantic(Stop::Undefined(Undefined::DivisionByZero)))?,
-        _ => canonical,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<Conversion, CheckedValueError<E>> {
+    let canonical = conversion_root_accounted(source, unit, accounting)?;
+    let exact = events_accounted(
+        &canonical,
+        unit.path()
+            .iter()
+            .rev()
+            .map(|edge| (edge, Direction::Reverse)),
+        accounting,
+    )?;
+    let exact = match exact {
+        Cow::Owned(exact) => exact,
+        Cow::Borrowed(value) => accounting.copy_rational(value)?,
     };
-    let exact = events_native(&canonical, target_edges, meter, funding)?;
     let value = match target {
-        Target::Exact => {
-            charge_rational_target_native(meter, funding)?;
-            charge_retain_native(meter, 1, funding)?;
-            ConvertedValue::Exact(exact)
-        }
+        Target::Exact => ConvertedValue::Exact(exact),
         Target::Rational(domain) => {
-            let bits = funding.constant_integer(i128::from(exact.max_part_bits()))?;
-            let charge = Charge::new(ChargePoint::UnitTargetDomain)
-                .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
-                    funding.request(request)
-                })
-                .map_err(NativeFunding::native_failure)?;
-            funding.charge(meter, charge)?;
-            if !domain
-                .contains_with_funding(&exact, &mut |request| funding.request(request))
-                .map_err(NativeFunding::native_failure)?
-            {
-                let target = domain
-                    .refusal_target_with_funding(&mut |request| funding.request(request))
-                    .map_err(NativeFunding::native_failure)?;
-                return Err(FundedStop::Semantic(Stop::Refused(
-                    Refusal::RationalOutOfDomain { target },
-                )));
+            if !accounting.contains_rational(domain, &exact)? {
+                let target = accounting.native(|funding| {
+                    domain
+                        .refusal_target_with_funding(&mut |request| funding.request(request))
+                        .map_err(NativeFunding::native_failure)
+                })?;
+                return Err(Stop::Refused(Refusal::RationalOutOfDomain { target }).into());
             }
-            charge_retain_native(meter, 1, funding)?;
             ConvertedValue::Exact(exact)
         }
         Target::Decimal {
             decimal,
             inexact_conversion,
-        } => {
-            let placed = place_native(
-                &exact,
-                decimal,
-                Retained::Decimal,
-                *inexact_conversion,
-                meter,
-                funding,
-            )?;
-            let admitted = placed
-                .admit_with_funding(&mut |request| funding.request(request))
-                .map_err(NativeFunding::native_failure)?
-                .map_err(|refusal| FundedStop::Semantic(refused(refusal)))?;
-            charge_retain_native(meter, 1, funding)?;
-            let retained = admitted
-                .retain_with_funding(&mut |request| funding.request(request))
-                .map_err(NativeFunding::native_failure)?;
-            ConvertedValue::Decimal(retained)
-        }
+        } => ConvertedValue::Decimal(place_decimal_accounted(
+            &exact,
+            decimal,
+            *inexact_conversion,
+            accounting,
+        )?),
         Target::Integer {
             placement,
             domain,
             inexact_conversion,
         } => {
-            let placed = place_native(
+            let (coefficient, loss) = place_integer_accounted(
                 &exact,
                 placement,
-                Retained::Integer(domain),
+                domain,
                 *inexact_conversion,
-                meter,
-                funding,
-            )?;
-            let admitted = match placed
-                .admit_with_funding(&mut |request| funding.request(request))
-                .map_err(NativeFunding::native_failure)?
-            {
-                Ok(admitted) => admitted,
-                Err(_) => return Err(integer_domain_refusal(domain, funding)?),
-            };
-            funding.work(1)?;
-            let (coefficient, loss) = admitted.into_integer().ok_or_else(|| {
-                FundedStop::Semantic(Stop::Refused(Refusal::CheckedInvariant {
-                    cause: CheckedInvariantCause::ExpectedIntegerPlacement,
-                }))
+                accounting,
+            )?
+            .into_parts();
+            // The placement already admitted the same coefficient bounds.
+            // Construct the bounded value through its native storage owner.
+            let value = accounting.native(|funding| {
+                domain
+                    .admit_with_funding(coefficient, &mut |request| funding.request(request))
+                    .map_err(NativeFunding::native_failure)
             })?;
-            let value = match domain
-                .admit_with_funding(coefficient, &mut |request| funding.request(request))
-                .map_err(NativeFunding::native_failure)?
-            {
+            let value = match value {
                 Ok(value) => value,
-                Err(_) => return Err(integer_domain_refusal(domain, funding)?),
+                Err(_) => return Err(integer_domain_refusal(domain, accounting)?),
             };
-            charge_retain_native(meter, 0, funding)?;
             ConvertedValue::Integer { value, loss }
         }
     };
-    let source = funding.numeric(|budget| source.quantity.try_clone_with_budget(budget))?;
-    let unit = unit.copy_native(funding)?;
+    let canonical = match canonical {
+        Cow::Owned(value) => value,
+        Cow::Borrowed(value) => accounting.copy_rational(value)?,
+    };
+    let source = Quantity::new(
+        accounting.copy_rational(source.value())?,
+        accounting.native(|funding| funding.unit_id(source.quantity.unit()))?,
+    );
+    let unit = accounting.native(|funding| unit.copy_native(funding))?;
+    retain_quantity_accounted(accounting)?;
     Ok(Conversion {
         source,
         canonical,
@@ -1770,108 +1659,116 @@ fn convert_native<E>(
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 fn integer_domain_refusal<E>(
     domain: &IntegerInterval,
-    funding: &NativeFunding<'_, E>,
-) -> Result<FundedStop<E>, FundingFailure<E>> {
-    let target = domain
-        .refusal_target_with_funding(&mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?;
-    Ok(FundedStop::Semantic(Stop::Refused(
-        Refusal::IntegerOutOfDomain { target },
-    )))
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<CheckedValueError<E>, CheckedValueError<E>> {
+    let target = accounting.native(|funding| {
+        domain
+            .refusal_target_with_funding(&mut |request| funding.request(request))
+            .map_err(NativeFunding::native_failure)
+    })?;
+    Ok(Stop::Refused(Refusal::IntegerOutOfDomain { target }).into())
 }
 
-/// The representation a placed coefficient is retained as, which selects the
-/// size amounts of its `unit.target-domain` charge.
+/// Distinguish the integer and decimal refusal target forms.
 #[derive(Clone, Copy)]
 enum Retained<'a> {
-    /// A decimal: `integer_bits` and `decimal_digits` of the coefficient.
     Decimal,
-    /// An integer of the declared domain: `integer_bits` of the rounded
-    /// integer only.
     Integer(&'a IntegerInterval),
 }
 
-/// Place `exact` at the decimal target's scale and charge
-/// `unit.target-domain` with the analytically sized retained coefficient
-/// before materializing it. Strict `exact` refuses before the charge.
+/// Place the exact value at the decimal target's scale on the caller's cursor,
+/// leaving result retention to the conversion owner.
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn place_native<E>(
+fn place_decimal_accounted<E>(
     exact: &Rational,
     decimal: &DecimalType,
+    inexact_conversion: bool,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<DecimalResult, CheckedValueError<E>> {
+    let outcome = accounting.provider(
+        |cursor, before| {
+            filament_exact::rational_to_decimal_unretained_v2_with_funding(
+                decimal,
+                exact,
+                cursor,
+                |ordinal| accounting.descriptor(ordinal),
+                &mut |request| before(request),
+            )
+        },
+        CheckedExactError::Decimal,
+    )?;
+    placement_outcome_accounted(outcome, Retained::Decimal, inexact_conversion, accounting)
+}
+
+/// Place the exact value at the scale-zero placement type of an integer
+/// domain on the caller's cursor, leaving result retention to the conversion
+/// owner.
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn place_integer_accounted<E>(
+    exact: &Rational,
+    placement: &DecimalType,
+    domain: &IntegerInterval,
+    inexact_conversion: bool,
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<IntegerPlacement, CheckedValueError<E>> {
+    let outcome = accounting.provider(
+        |cursor, before| {
+            filament_exact::rational_to_integer_v2_with_funding(
+                placement,
+                exact,
+                cursor,
+                |ordinal| accounting.descriptor(ordinal),
+                &mut |request| before(request),
+            )
+        },
+        CheckedExactError::Decimal,
+    )?;
+    placement_outcome_accounted(
+        outcome,
+        Retained::Integer(domain),
+        inexact_conversion,
+        accounting,
+    )
+}
+
+#[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
+fn placement_outcome_accounted<T, E>(
+    outcome: Outcome<T>,
     retained: Retained<'_>,
     inexact_conversion: bool,
-    meter: &mut Meter,
-    funding: &NativeFunding<'_, E>,
-) -> Result<Placed, FundedStop<E>> {
-    let placement = match decimal
-        .placement_with_funding(exact, &mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?
-    {
-        Ok(placement) => placement,
-        Err(refusal) => {
-            return Err(placement_refusal_native(
-                refusal,
-                retained,
-                inexact_conversion,
-                funding,
-            )?)
-        }
-    };
-    let numerator = exact.numerator();
-    let charge = Charge::new(ChargePoint::UnitTargetDomain);
-    let charge = match retained {
-        Retained::Decimal => {
-            let scale = u64::from(decimal.max_scale());
-            let bits =
-                sbits_with_funding(numerator, scale, &mut |request| funding.request(request))
-                    .map_err(NativeFunding::native_failure)?;
-            let charge = charge
-                .exact_size_with_funding(LimitKind::IntegerBits, bits, &mut |request| {
-                    funding.request(request)
-                })
-                .map_err(NativeFunding::native_failure)?;
-            let digits =
-                sdigits_with_funding(numerator, scale, &mut |request| funding.request(request))
-                    .map_err(NativeFunding::native_failure)?;
-            charge
-                .exact_size_with_funding(LimitKind::DecimalDigits, digits, &mut |request| {
-                    funding.request(request)
-                })
-                .map_err(NativeFunding::native_failure)?
-        }
-        Retained::Integer(_) => charge.size(LimitKind::IntegerBits, numerator.magnitude_bits()),
-    };
-    funding.charge(meter, charge)?;
-    match placement
-        .materialize_with_funding(&mut |request| funding.request(request))
-        .map_err(NativeFunding::native_failure)?
-    {
-        Ok(placed) => Ok(placed),
-        Err(refusal) => Err(placement_refusal_native(
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<T, CheckedValueError<E>> {
+    match outcome {
+        Outcome::Completed(placed) => Ok(placed),
+        Outcome::Refused(refusal) => Err(placement_refusal_accounted(
             refusal,
             retained,
             inexact_conversion,
-            funding,
+            accounting,
         )?),
+        Outcome::Undefined(reason) => Err(Stop::Undefined(reason).into()),
+        Outcome::Incomplete(record) => Err(Stop::Incomplete(record).into()),
     }
 }
 
 #[implements("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
-fn placement_refusal_native<E>(
+fn placement_refusal_accounted<E>(
     refusal: Refusal,
     retained: Retained<'_>,
     inexact_conversion: bool,
-    funding: &NativeFunding<'_, E>,
-) -> Result<FundedStop<E>, FundingFailure<E>> {
+    accounting: &CheckedAccounting<'_, '_, E>,
+) -> Result<CheckedValueError<E>, CheckedValueError<E>> {
     let refusal = match refusal {
         Refusal::InexactDecimal { target } => {
             let target = match retained {
                 Retained::Decimal => target,
-                Retained::Integer(domain) => InexactTarget::Integer(
-                    domain
-                        .refusal_target_with_funding(&mut |request| funding.request(request))
-                        .map_err(NativeFunding::native_failure)?,
-                ),
+                Retained::Integer(domain) => {
+                    InexactTarget::Integer(accounting.native(|funding| {
+                        domain
+                            .refusal_target_with_funding(&mut |request| funding.request(request))
+                            .map_err(NativeFunding::native_failure)
+                    })?)
+                }
             };
             if inexact_conversion {
                 Refusal::InexactConversion { target }
@@ -1879,64 +1776,24 @@ fn placement_refusal_native<E>(
                 Refusal::InexactDecimal { target }
             }
         }
+        Refusal::DecimalOutOfDomain { .. } => {
+            if let Retained::Integer(domain) = retained {
+                return integer_domain_refusal(domain, accounting);
+            }
+            refusal
+        }
         refusal => refusal,
     };
-    Ok(FundedStop::Semantic(refused(refusal)))
-}
-
-/// The top-level equality and ordering schedule: both root paths, left then
-/// right, with no operation event and no `unit.target-domain`.
-#[implements("FR-137-AC-1", "FR-137-AC-2", "FR-137-AC-6")]
-fn compare<E>(
-    left: UnitQuantity<'_>,
-    right: UnitQuantity<'_>,
-    meter: &mut Meter,
-    funding: &crate::native_funding::NativeFunding<'_, E>,
-) -> Result<Ordering, crate::native_funding::FundedStop<E>> {
-    read_identities_native([left, right], meter, funding)?;
-    funding.work(1)?;
-    let (left_edges, right_edges) = (to_root(left.unit), to_root(right.unit));
-    let count = left_edges
-        .len()
-        .checked_add(right_edges.len())
-        .ok_or(crate::declaration::StorageFailure::Capacity(
-            crate::declaration::StorageRequest::new(
-                usize::MAX,
-                crate::declaration::StorageUnit::Bytes,
-            ),
-        ))
-        .map_err(crate::native_funding::FundingFailure::from)?;
-    charge_edges_native(count, meter, funding)?;
-    let left = events_native(left.value(), left_edges, meter, funding)?;
-    let right = events_native(right.value(), right_edges, meter, funding)?;
-    charge_retain_native(meter, 1, funding)?;
-    left.compare_with_funding(&right, &mut |request| funding.request(request))
-        .map_err(crate::native_funding::NativeFunding::native_failure)
-        .map_err(crate::native_funding::FundedStop::from)
+    Ok(Stop::Refused(refusal).into())
 }
 
 #[cfg(test)]
 mod checked_invariant_tests {
     use super::*;
+    use crate::test_identity::{construction_account, construction_event};
     use crate::unit::{DimensionNode, NominalDeclaration, UnitNode};
-    use filament_exact::ScalarLimits;
+    use filament_exact::CheckedInvariantCause;
     use ix_trace_rs::trace;
-
-    fn test_meter() -> Meter {
-        Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 1024,
-            projection_bytes: 0,
-        })
-    }
 
     #[trace("FR-137-AC-2", "FR-137-AC-6")]
     #[test]
@@ -2024,9 +1881,14 @@ mod checked_invariant_tests {
             quantity: &quantity,
             unit: &unit,
         };
-        let mut meter = test_meter();
-
-        let outcome = evaluate_quantity(QuantityOperation::Negate(operand), &mut meter).unwrap();
+        let mut account = construction_account(10_000, 10_000);
+        let outcome = evaluate_quantity(
+            QuantityOperation::Negate(operand),
+            &mut account.cursor(),
+            &construction_event,
+        )
+        .unwrap()
+        .unwrap();
         let Outcome::Completed(result) = outcome else {
             panic!("dimensionless negation must complete exactly, got {outcome:?}");
         };
@@ -2109,9 +1971,14 @@ mod checked_invariant_tests {
                 quantity: &quantity,
                 unit: &compound,
             };
-            let mut meter = test_meter();
-            let outcome =
-                evaluate_quantity(QuantityOperation::Negate(operand), &mut meter).unwrap();
+            let mut account = construction_account(10_000, 10_000);
+            let outcome = evaluate_quantity(
+                QuantityOperation::Negate(operand),
+                &mut account.cursor(),
+                &construction_event,
+            )
+            .unwrap()
+            .unwrap();
             let Outcome::Completed(result) = outcome else {
                 panic!("negation must complete exactly, got {outcome:?}");
             };
@@ -2165,15 +2032,21 @@ mod checked_invariant_tests {
             quantity: &quantity,
             unit: &affine,
         };
-        let mut meter = test_meter();
-
+        let mut account = construction_account(10_000, 10_000);
+        let mut cursor = account.cursor();
+        let before = cursor.snapshot();
         assert_eq!(
-            evaluate_quantity(QuantityOperation::Negate(operand), &mut meter),
+            evaluate_quantity(
+                QuantityOperation::Negate(operand),
+                &mut cursor,
+                &construction_event,
+            )
+            .unwrap(),
             Err(QuantityRefusal::IllTyped(ill_typed(
                 IllTypedCause::AffineUnitArithmetic
             )))
         );
-        assert_eq!(meter, test_meter());
+        assert_eq!(cursor.snapshot(), before);
     }
 
     /// FR-497-AC-8: rational carried quantity conversion is exact and enforces
@@ -2193,13 +2066,17 @@ mod checked_invariant_tests {
             Rational::new(Integer::one(), Integer::from(4_i64)).unwrap(),
             unit_id,
         );
-        let mut meter = test_meter();
-        let converted = convert(
+        let mut account = construction_account(10_000, 10_000);
+        let converted = convert_quantity(
             table.resolve(&value).unwrap(),
             &unit,
-            &Target::Rational(&domain),
-            &mut meter,
+            &QuantityTarget::Rational(domain.clone()),
+            &mut account.cursor(),
+            &construction_event,
         )
+        .unwrap()
+        .unwrap()
+        .completed()
         .unwrap();
         assert_eq!(
             converted.value,
@@ -2210,15 +2087,18 @@ mod checked_invariant_tests {
             Rational::from_integer(Integer::from(8_i64)),
             value.unit().clone(),
         );
-        let mut meter = test_meter();
+        let mut account = construction_account(10_000, 10_000);
         assert!(matches!(
-            convert(
+            convert_quantity(
                 table.resolve(&out_of_range).unwrap(),
                 &unit,
-                &Target::Rational(&domain),
-                &mut meter,
-            ),
-            Err(Stop::Refused(Refusal::RationalOutOfDomain { .. }))
+                &QuantityTarget::Rational(domain),
+                &mut account.cursor(),
+                &construction_event,
+            )
+            .unwrap()
+            .unwrap(),
+            Outcome::Refused(Refusal::RationalOutOfDomain { .. })
         ));
     }
 
@@ -2243,29 +2123,22 @@ mod checked_invariant_tests {
             domain: &domain,
             inexact_conversion: false,
         };
-        let mut meter = Meter::new(ScalarLimits {
-            integer_bits: 1024,
-            decimal_digits: 1024,
-            scale_expansion: 1024,
-            text_input_bytes: 1024,
-            text_scalars: 1024,
-            normalized_scalars: 1024,
-            unit_edges: 1024,
-            value_occurrences: 1024,
-            work_units: 1024,
-            result_units: 1024,
-            projection_bytes: 0,
-        });
+        let mut account = construction_account(10_000, 10_000);
+        let mut cursor = account.cursor();
+        let mut before = |_| Ok::<(), core::convert::Infallible>(());
+        let accounting = CheckedAccounting::new(&mut cursor, &construction_event, &mut before);
         assert!(matches!(
-            convert(
+            convert_accounted(
                 table.resolve(&quantity).unwrap(),
                 &unit,
                 &target,
-                &mut meter
+                &accounting,
             ),
-            Err(Stop::Refused(Refusal::CheckedInvariant {
-                cause: CheckedInvariantCause::ExpectedIntegerPlacement
-            }))
+            Err(CheckedValueError::Semantic(Stop::Refused(
+                Refusal::CheckedInvariant {
+                    cause: CheckedInvariantCause::ExpectedIntegerPlacement
+                }
+            )))
         ));
     }
 }

@@ -85,11 +85,24 @@ an opaque cause does not authorize its later allocating projection.
    materialization SHALL publish no partially admitted successful result or table
    mutation. No fresh allowance, capacity-as-length, guessed map layout, private
    allocator, copied walker/formatter/scalar engine or dependency override is used.
-9. Existing Unit/Scalar semantic meters and their charge order SHALL not change
-   to pay mechanical work. Provider materialization does not authorize FSL-owned
+9. Logical Unit/Scalar accounting and its canonical grant order SHALL not be
+   duplicated to pay mechanical work. Provider materialization does not authorize FSL-owned
    observation/walk/rows staging, host containers or arbitrary later VM operations.
    Separate Unicode normalization and canonical retained-before-allocation criteria
    remain separate obligations.
+10. A runtime field-map projection SHALL preflight and commit `ProjectionRetention`
+    on the caller's exclusive accounting cursor before each completed field
+    value becomes retained in the projection, using its exact UTF-8 byte count
+    as P with no W increment. The opaque formatter runs once, placing its
+    fragments in a natively funded temporary buffer. Copy its complete bytes into
+    the retained field map only after the grant, independently of how the formatter
+    split its output, and release the temporary buffer. An empty field value adds
+    no event. Native field-index layout, spare capacity, allocation growth, temporary formatting, initialized
+    length and output-stage limits SHALL remain separate. On denial it SHALL
+    retain the reached event and paid prefix and cease before retaining the field
+    or publishing the projection. Long UTF-8 staging and retained copies SHALL observe
+    cancellation between bounded physical chunks of at most 256 bytes, without
+    additional projection grants.
 
 ## Acceptance Criteria
 
@@ -100,7 +113,8 @@ an opaque cause does not authorize its later allocating projection.
 | FR-138-AC-3 | Through native opaque refusal and undefined trait objects, permitting controlled projection preserves exact catalog code, required fields, None versus empty fields, reason, prefix and default undefined-code formatting for long/Unicode text and wide counts. A legacy-only family returns typed capability absence before its opaque allocating method executes. UnavailableObservation keeps Incomplete, None, occurrence index and its source-owned locus convention. | Test |
 | FR-138-AC-4 | Every projection denial/cancellation and actual allocator refusal retains the original error and admitted prefix, performs no declined or later formatting/copy/allocation and returns no partial successful record. Scalar formatting uses its native funded owner and logical output initialization remains distinct from physical capacity. | Test |
 | FR-138-AC-5 | Permitting native manifest, table, store, catalog conversion and state-view materialization matches ordinary identity, native order, duplicates/refusal precedence, completeness, overlapping/empty populations, empty supplied relationships, extent positions and retained roots. Original enumerator failure and one-past-row-limit partial outcomes retain their meanings. | Test |
-| FR-138-AC-6 | Cold construction and admitted-input reuse preserve an already-consumed original caller scope through every native visit, comparison, copy, conformance, sort, initialization and physical allocation. Zero/intermediate/late-child denial, cancellation and real allocation failure retain original typed causes and stop before later actions, with no partial successful publication, guessed bulk charge or repeated unchanged/shared payload debit. Ordinary APIs and Unit/Scalar semantic charges remain compatible. | Test and Inspection |
+| FR-138-AC-6 | Cold construction and admitted-input reuse preserve an already-consumed original caller scope through every native visit, comparison, copy, conformance, sort, initialization and physical allocation. Zero/intermediate/late-child denial, cancellation and real allocation failure retain original typed causes and stop before later actions, with no partial successful publication, guessed bulk charge or repeated unchanged/shared payload debit. Unit/Scalar logical grants and native materialization remain separate owners. | Test and Inspection |
+| FR-138-AC-7 | A Cursor-backed runtime projection of an opaque field map charges P for the exact projected UTF-8 bytes of each completed field before retention. The bytes and events are independent of heap layout, capacity growth and native formatting fragmentation. A one-short or cancelled admission preserves the first Exact stop and previous paid prefix without producing a partial map; temporary formatting and bounded physical copies do not add P or a routine W debit. | Test and Inspection |
 
 ## Dependencies
 

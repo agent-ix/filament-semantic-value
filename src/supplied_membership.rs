@@ -3,7 +3,7 @@
 //!
 //! The traversal owns event ordering and storage reservations. This module
 //! records only events it explicitly requests; it does not inspect values or
-//! debit the evaluator's meter.
+//! debit the caller's account.
 
 use ix_trace_rs::implements;
 

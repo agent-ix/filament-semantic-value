@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! FR-134 admission of dimension-class projections; runtime values keep using
-//! the quantity core's edge-by-edge meter.
+//! the quantity core's edge-by-edge Cursor events.
 
 use super::{Dimension, NominalUnitForm, UnitEdge, UnitGraph, UnmeteredAffine};
 use alloc::collections::{BTreeMap, BTreeSet};

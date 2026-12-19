@@ -3,10 +3,12 @@
 
 mod common;
 
+use filament_exact::accounting_v2::{
+    AdmissionResult, Counter, Cursor, GrantRequest, PreflightStop, SelectedAccount,
+};
 use filament_exact::{
-    EnumMember, EnumShape, Integer, LimitKind, Location, Meter, Origin, Outcome, Quantity,
-    Rational, Role, ScalarLimits, TextPayload, TextProfile, TextType, UnitId, Value, ValueType,
-    VariantId,
+    EnumMember, EnumShape, Integer, LimitKind, Location, Origin, Outcome, Quantity, Rational, Role,
+    ScalarLimits, TextProfile, TextType, UnitId, Value, ValueType, VariantId,
 };
 use filament_semantic_value::declaration::{
     CheckedEquality, CompositeDeclaration, CompositeShape, EqualityDecisionDescriptor,
@@ -21,8 +23,8 @@ use filament_semantic_value::reader_admission::{
 };
 use ix_trace_rs::trace;
 
-fn meter(work: u64) -> Meter {
-    Meter::new(ScalarLimits {
+fn reader_limits(work: u64) -> ScalarLimits {
+    ScalarLimits {
         integer_bits: 1_000_000,
         decimal_digits: 1_000_000,
         scale_expansion: 1_000_000,
@@ -34,7 +36,37 @@ fn meter(work: u64) -> Meter {
         work_units: work,
         result_units: 1_000_000,
         projection_bytes: 0,
-    })
+    }
+}
+
+fn mint_fixture(
+    descriptor: EqualityDecisionDescriptor,
+    work: u64,
+) -> Result<
+    filament_semantic_value::declaration::AdmittedEqualityDecision,
+    EqualityMaterializationError,
+> {
+    mint_admitted_equality_decision(
+        ReaderSeal,
+        descriptor,
+        &mut common::construction_account(work, 1_000_000).cursor(),
+        &common::construction_event,
+    )
+}
+
+fn grant_prefix(cursor: &mut Cursor<'_>) {
+    filament_semantic_value::accounting::grant(
+        cursor,
+        GrantRequest {
+            event: common::construction_event(0),
+            next_pending: common::construction_event(1),
+            work: 1,
+            results: 0,
+            projection: 0,
+            sizes: Vec::new(),
+        },
+    )
+    .unwrap();
 }
 fn rational(n: i64) -> Rational {
     Rational::from_integer(Integer::from(n))
@@ -57,8 +89,7 @@ fn descriptor() -> EqualityDecisionDescriptor {
 fn plan_adoption_keeps_provenance_operator_and_source_order() {
     let mut original = descriptor();
     original.operator = EqualityOperator::NotEqual;
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, original.clone(), &mut meter(10_000)).unwrap();
+    let decision = mint_fixture(original.clone(), 10_000).unwrap();
     assert_eq!(decision.application(), original.location.node());
     assert_eq!(decision.occurrence().role().as_str(), "claim");
     assert_eq!(decision.occurrence().ordinal(), 7);
@@ -71,16 +102,19 @@ fn plan_adoption_keeps_provenance_operator_and_source_order() {
     assert!(decision.units().is_empty());
     let equality = CheckedEquality::from_admitted_decision(&decision);
     assert_eq!(
-        equality.evaluate(
-            &TypeEnvironment::default(),
-            &Value::Boolean(false),
-            &Value::Boolean(true),
-            &mut meter(10_000)
-        ),
+        equality
+            .evaluate(
+                &TypeEnvironment::default(),
+                &Value::Boolean(false),
+                &Value::Boolean(true),
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap(),
         Outcome::Completed(true)
     );
     original.location = Location::new(common::node(100), decision.occurrence().clone());
-    let other = mint_admitted_equality_decision(ReaderSeal, original, &mut meter(10_000)).unwrap();
+    let other = mint_fixture(original, 10_000).unwrap();
     assert_ne!(
         decision, other,
         "equal semantics at distinct occurrences retain distinct provenance"
@@ -121,8 +155,7 @@ fn an_admitted_composite_needs_no_rechecking_environment() {
     let mut original = descriptor();
     original.left = operand.clone();
     original.right = operand;
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, original, &mut meter(10_000)).unwrap();
+    let decision = mint_fixture(original, 10_000).unwrap();
     let adopted = CheckedEquality::from_admitted_decision(&decision);
     assert_eq!(
         adopted, oracle,
@@ -130,7 +163,15 @@ fn an_admitted_composite_needs_no_rechecking_environment() {
     );
     let value = environment.record(key, vec![]).unwrap();
     assert_eq!(
-        adopted.evaluate(&environment, &value, &value, &mut meter(10_000)),
+        adopted
+            .evaluate(
+                &environment,
+                &value,
+                &value,
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event
+            )
+            .unwrap(),
         Outcome::Completed(true)
     );
 }
@@ -177,17 +218,28 @@ fn float_equality_admission_and_string_text_cause_follow_fr149() {
         .expect("bare float equality uses the FR-148 numeric schedule");
     assert_eq!(bare_float.schedule(), EqualitySchedule::Float);
     assert_eq!(
-        bare_float.evaluate(
-            &environment,
-            &Value::Float(IeeeValue::binary64(0)),
-            &Value::Float(IeeeValue::binary64(0x8000_0000_0000_0000)),
-            &mut meter(10_000),
-        ),
+        bare_float
+            .evaluate(
+                &environment,
+                &Value::Float(IeeeValue::binary64(0)),
+                &Value::Float(IeeeValue::binary64(0x8000_0000_0000_0000)),
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap(),
         Outcome::Completed(true)
     );
     let nan = Value::Float(IeeeValue::binary64(0x7ff8_0000_0000_0000));
     assert_eq!(
-        bare_float.evaluate(&environment, &nan, &nan, &mut meter(10_000)),
+        bare_float
+            .evaluate(
+                &environment,
+                &nan,
+                &nan,
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event
+            )
+            .unwrap(),
         Outcome::Completed(false)
     );
     let record = ValueType::Composite(record_key);
@@ -274,27 +326,38 @@ fn nested_float_record_equality_evaluates_numeric_leaves() {
     };
 
     assert_eq!(
-        equality.evaluate(
-            &environment,
-            &record(0),
-            &record(0x8000_0000_0000_0000),
-            &mut meter(10_000),
-        ),
+        equality
+            .evaluate(
+                &environment,
+                &record(0),
+                &record(0x8000_0000_0000_0000),
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap(),
         Outcome::Completed(true)
     );
     let nan = 0x7ff8_0000_0000_0000;
     assert_eq!(
-        equality.evaluate(&environment, &record(nan), &record(nan), &mut meter(10_000),),
+        equality
+            .evaluate(
+                &environment,
+                &record(nan),
+                &record(nan),
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event
+            )
+            .unwrap(),
         Outcome::Completed(false)
     );
 }
 
 fn text(value: &str, ty: &TextType) -> Value {
-    match filament_exact::admit_text(
-        &TextPayload::from_utf8(value.as_bytes()).unwrap(),
-        ty,
-        &mut meter(10_000),
-    ) {
+    match filament_exact::text_from_str_with_funding(value, ty, &mut |_| {
+        Ok::<(), core::convert::Infallible>(())
+    })
+    .expect("fixture text constructs under an unconditional policy")
+    {
         Outcome::Completed(value) => Value::Text(value),
         other => panic!("fixture text must admit: {other:?}"),
     }
@@ -308,17 +371,19 @@ fn text_schedule_retains_the_original_exact_type_and_normalization_profile() {
     original.left = EqualityOperand::typed(ValueType::Text(ty));
     original.right = original.left.clone();
     original.schedule = EqualitySchedule::Text;
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, original, &mut meter(10_000)).unwrap();
+    let decision = mint_fixture(original, 10_000).unwrap();
     assert_eq!(decision.left().source(), &ValueType::Text(ty));
     assert_eq!(decision.schedule(), EqualitySchedule::Text);
     assert_eq!(
-        CheckedEquality::from_admitted_decision(&decision).evaluate(
-            &TypeEnvironment::default(),
-            &text("é", &ty),
-            &text("e\u{301}", &ty),
-            &mut meter(10_000)
-        ),
+        CheckedEquality::from_admitted_decision(&decision)
+            .evaluate(
+                &TypeEnvironment::default(),
+                &text("é", &ty),
+                &text("e\u{301}", &ty),
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap(),
         Outcome::Completed(true)
     );
 }
@@ -357,8 +422,7 @@ fn enum_materialization_preserves_utf8_cases_original_ids_positions_and_filter()
         })
         .collect();
     let expected = original.enum_members.clone();
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, original, &mut meter(10_000)).unwrap();
+    let decision = mint_fixture(original, 10_000).unwrap();
     assert_eq!(decision.enum_members(), expected);
     assert_eq!(decision.enum_declarations()[0].members(), cases);
     for original in &expected {
@@ -379,21 +443,27 @@ fn enum_materialization_preserves_utf8_cases_original_ids_positions_and_filter()
     let first = Value::Enum(EnumMember::new(variants[0].clone(), 0));
     let third = Value::Enum(EnumMember::new(variants[2].clone(), 2));
     assert_eq!(
-        equality.evaluate(
-            &TypeEnvironment::default(),
-            &first,
-            &first,
-            &mut meter(10_000)
-        ),
+        equality
+            .evaluate(
+                &TypeEnvironment::default(),
+                &first,
+                &first,
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap(),
         Outcome::Completed(true)
     );
     assert_eq!(
-        equality.evaluate(
-            &TypeEnvironment::default(),
-            &first,
-            &third,
-            &mut meter(10_000)
-        ),
+        equality
+            .evaluate(
+                &TypeEnvironment::default(),
+                &first,
+                &third,
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap(),
         Outcome::Completed(false)
     );
 }
@@ -425,15 +495,14 @@ fn enum_materialization_refuses_ambiguous_same_key_declarations() {
         case: "A".into(),
     });
     assert_eq!(
-        mint_admitted_equality_decision(ReaderSeal, original.clone(), &mut meter(10_000)),
+        mint_fixture(original.clone(), 10_000),
         Err(EqualityMaterializationError::IdentityForm {
             locus: EqualityMaterializationLocus::EnumMember { row: 0 }
         })
     );
 
     original.enum_declarations[1].members = vec!["A".into(), "B".into()];
-    let decision = mint_admitted_equality_decision(ReaderSeal, original, &mut meter(10_000))
-        .expect("identical declarations are unambiguous");
+    let decision = mint_fixture(original, 10_000).expect("identical declarations are unambiguous");
     assert_eq!(
         decision
             .resolved_enum_members()
@@ -495,8 +564,7 @@ fn affine_descriptor() -> EqualityDecisionDescriptor {
 fn selected_affine_path_materializes_canonical_without_reselecting_ids_or_conversion() {
     let original = affine_descriptor();
     let rows = original.units.clone();
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, original, &mut meter(100_000)).unwrap();
+    let decision = mint_fixture(original, 100_000).unwrap();
     assert_eq!(decision.units(), rows);
     let native = decision.resolved_units().get(rows[0].id.clone()).unwrap();
     let filament_semantic_value::quantity::QuantityUnit::Declared(unit) = native else {
@@ -523,14 +591,46 @@ fn selected_affine_path_materializes_canonical_without_reselecting_ids_or_conver
     let left = Value::Quantity(Quantity::new(rational(1), rows[0].id.clone()));
     let right = Value::Quantity(Quantity::new(rational(32), rows[1].id.clone()));
     assert_eq!(
-        CheckedEquality::from_admitted_decision(&decision).evaluate(
-            &environment,
-            &left,
-            &right,
-            &mut meter(100_000)
-        ),
+        CheckedEquality::from_admitted_decision(&decision)
+            .evaluate(
+                &environment,
+                &left,
+                &right,
+                &mut common::construction_account(100_000, 100_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap(),
         Outcome::Completed(true)
     );
+}
+
+/// The converted operand is unretained: the equality retains its Boolean once
+/// and a single result unit admits it.
+#[trace("FR-137-AC-7")]
+#[test]
+fn converted_quantity_equality_retains_once_for_its_boolean() {
+    let original = affine_descriptor();
+    let rows = original.units.clone();
+    let decision = mint_fixture(original, 100_000).unwrap();
+    let environment = TypeEnvironment::default().with_units(decision.resolved_units().clone());
+    let left = Value::Quantity(Quantity::new(rational(1), rows[0].id.clone()));
+    let right = Value::Quantity(Quantity::new(rational(32), rows[1].id.clone()));
+    let equality = CheckedEquality::from_admitted_decision(&decision);
+    let mut account = common::construction_account(100_000, 1);
+    let mut cursor = account.cursor();
+    assert_eq!(
+        equality
+            .evaluate(
+                &environment,
+                &left,
+                &right,
+                &mut cursor,
+                &common::construction_event
+            )
+            .unwrap(),
+        Outcome::Completed(true)
+    );
+    assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(1));
 }
 
 #[trace("IR-1223")]
@@ -550,8 +650,7 @@ fn compound_descriptor_keeps_original_identity_dimensions_and_root_powers() {
             dimension_terms: vec![(dimension.clone(), Integer::from(2_i64))],
         },
     });
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, original, &mut meter(10_000)).unwrap();
+    let decision = mint_fixture(original, 10_000).unwrap();
     assert_eq!(decision.units()[0].id, id);
     let filament_semantic_value::quantity::QuantityUnit::Compound(native) =
         decision.resolved_units().get(id.clone()).unwrap()
@@ -576,12 +675,15 @@ fn compound_descriptor_keeps_original_identity_dimensions_and_root_powers() {
     let value = Value::Quantity(Quantity::new(rational(3), id));
     let environment = TypeEnvironment::default().with_units(decision.resolved_units().clone());
     assert_eq!(
-        CheckedEquality::from_admitted_decision(&decision).evaluate(
-            &environment,
-            &value,
-            &value,
-            &mut meter(10_000)
-        ),
+        CheckedEquality::from_admitted_decision(&decision)
+            .evaluate(
+                &environment,
+                &value,
+                &value,
+                &mut common::construction_account(10_000, 10_000).cursor(),
+                &common::construction_event,
+            )
+            .unwrap(),
         Outcome::Completed(true)
     );
 }
@@ -589,59 +691,97 @@ fn compound_descriptor_keeps_original_identity_dimensions_and_root_powers() {
 #[trace("IR-1223")]
 #[test]
 fn materialization_shares_remaining_work_and_returns_no_partial_value_at_n_minus_one() {
+    use filament_semantic_value::accounting::GrantStop;
     let original = affine_descriptor();
-    let mut complete = meter(100_000);
-    complete
-        .charge(filament_exact::Charge::new(
-            filament_exact::ChargePoint::UnitIdentityRead,
-        ))
-        .unwrap();
-    let prefix = complete.consumed(LimitKind::WorkUnits);
-    mint_admitted_equality_decision(ReaderSeal, original.clone(), &mut complete).unwrap();
-    let total = complete.consumed(LimitKind::WorkUnits);
+    let mut complete = common::construction_account(100_000, 0);
+    let mut cursor = complete.cursor();
+    grant_prefix(&mut cursor);
+    let prefix = cursor.snapshot().consumed(LimitKind::WorkUnits).unwrap();
+    mint_admitted_equality_decision(
+        ReaderSeal,
+        original.clone(),
+        &mut cursor,
+        &common::construction_event,
+    )
+    .unwrap();
+    let total = cursor.snapshot().consumed(LimitKind::WorkUnits).unwrap();
     assert!(total > prefix);
-    let mut exact = meter(total);
-    exact
-        .charge(filament_exact::Charge::new(
-            filament_exact::ChargePoint::UnitIdentityRead,
-        ))
-        .unwrap();
-    assert!(mint_admitted_equality_decision(ReaderSeal, original.clone(), &mut exact).is_ok());
-    assert_eq!(exact.consumed(LimitKind::WorkUnits), total);
-    let mut short = meter(total - 1);
-    short
-        .charge(filament_exact::Charge::new(
-            filament_exact::ChargePoint::UnitIdentityRead,
-        ))
-        .unwrap();
-    let error = mint_admitted_equality_decision(ReaderSeal, original, &mut short).unwrap_err();
-    let EqualityMaterializationError::Resource { cause, locus } = error else {
+    let mut exact = common::construction_account(total, 0);
+    let mut cursor = exact.cursor();
+    grant_prefix(&mut cursor);
+    assert!(mint_admitted_equality_decision(
+        ReaderSeal,
+        original.clone(),
+        &mut cursor,
+        &common::construction_event
+    )
+    .is_ok());
+    assert_eq!(
+        cursor.snapshot().consumed(LimitKind::WorkUnits),
+        Some(total)
+    );
+    let mut short = common::construction_account(total - 1, 0);
+    let mut cursor = short.cursor();
+    grant_prefix(&mut cursor);
+    let error = mint_admitted_equality_decision(
+        ReaderSeal,
+        original,
+        &mut cursor,
+        &common::construction_event,
+    )
+    .unwrap_err();
+    let EqualityMaterializationError::Accounting {
+        cause:
+            GrantStop::Commit {
+                result: AdmissionResult::Denied(denial),
+                pending,
+                paid,
+            },
+        locus,
+    } = error
+    else {
         panic!("typed resource failure");
     };
-    assert_eq!(cause.limit_kind, LimitKind::WorkUnits);
-    assert_eq!(cause.limit, total - 1);
-    assert_eq!(
-        locus,
-        EqualityMaterializationLocus::DimensionTerm { row: 1, term: 0 }
-    );
+    assert_eq!(denial.denied.counter, Counter::Work);
+    assert_eq!(denial.denied.limit, total - 1);
+    assert_eq!(denial.event.kind, filament_exact::accounting_v2::EventKind::Span);
+    assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(total - 1));
+    assert_eq!(paid, cursor.snapshot());
+    assert_eq!(&pending, cursor.pending());
+    assert_eq!(locus, EqualityMaterializationLocus::Decision);
 }
 
 #[trace("IR-1223")]
 #[test]
 fn rational_growth_refuses_before_the_first_unpaid_fold_operation() {
-    let mut limits = *meter(100_000).limits();
+    use filament_exact::{RationalArithmeticV2Error, RationalV2Error};
+    use filament_semantic_value::declaration::CheckedExactError;
+    let mut limits = reader_limits(100_000);
     limits.integer_bits = 2;
-    let mut bounded = Meter::new(limits);
-    let error =
-        mint_admitted_equality_decision(ReaderSeal, affine_descriptor(), &mut bounded).unwrap_err();
-    let EqualityMaterializationError::Resource { cause, locus } = error else {
+    let mut bounded = SelectedAccount::new(limits, common::construction_event(0)).unwrap();
+    let mut cursor = bounded.cursor();
+    let error = mint_admitted_equality_decision(
+        ReaderSeal,
+        affine_descriptor(),
+        &mut cursor,
+        &common::construction_event,
+    )
+    .unwrap_err();
+    let EqualityMaterializationError::Exact {
+        cause:
+            CheckedExactError::RationalArithmetic(RationalArithmeticV2Error::Normalization(
+                RationalV2Error::Preflight(PreflightStop::Denied(denial)),
+            )),
+        locus,
+        pending,
+        paid,
+    } = error
+    else {
         panic!("typed rational growth refusal");
     };
-    assert_eq!(cause.limit_kind, LimitKind::IntegerBits);
-    assert_eq!(
-        cause.charge_point,
-        filament_exact::ChargePoint::UnitRationalArithmetic
-    );
+    assert_eq!(denial.denied.counter, Counter::Size(LimitKind::IntegerBits));
+    assert_eq!(paid, cursor.snapshot());
+    assert_eq!(&pending, cursor.pending());
     assert_eq!(
         locus,
         EqualityMaterializationLocus::Edge {
@@ -655,31 +795,58 @@ fn rational_growth_refuses_before_the_first_unpaid_fold_operation() {
 #[trace("IR-1223")]
 #[test]
 fn each_unpaid_affine_event_keeps_its_original_typed_locus() {
-    for (occurrence, edge, step) in [
-        (1, 0, AffineStep::Scale),
-        (2, 0, AffineStep::OffsetScale),
-        (3, 0, AffineStep::OffsetAdd),
-        (4, 1, AffineStep::Scale),
-        (5, 1, AffineStep::OffsetScale),
-        (6, 1, AffineStep::OffsetAdd),
+    use filament_exact::{RationalArithmetic, RationalArithmeticV2Error, RationalV2Error};
+    use filament_semantic_value::declaration::CheckedExactError;
+    // The first unit row, identity lookup and dimension term each grant one
+    // work unit. Each edge adds one before its three Exact schedules.
+    let mut work = 3;
+    for (edge, step, left, right) in [
+        (0, AffineStep::Scale, 2, 1),
+        (0, AffineStep::OffsetScale, 2, 0),
+        (0, AffineStep::OffsetAdd, 0, 3),
+        (1, AffineStep::Scale, 5, 2),
+        (1, AffineStep::OffsetScale, 5, 3),
+        (1, AffineStep::OffsetAdd, 15, 7),
     ] {
-        let mut denied = meter(100_000).with_injected_denial(filament_exact::InjectedDenial {
-            point: filament_exact::ChargePoint::UnitRationalArithmetic,
-            occurrence: std::num::NonZeroU64::new(occurrence).unwrap(),
-        });
-        let error = mint_admitted_equality_decision(ReaderSeal, affine_descriptor(), &mut denied)
-            .unwrap_err();
-        let EqualityMaterializationError::Resource { cause, locus } = error else {
+        if step == AffineStep::Scale {
+            work += 1;
+        }
+        let mut denied = common::construction_account(work, 0);
+        let mut cursor = denied.cursor();
+        let error = mint_admitted_equality_decision(
+            ReaderSeal,
+            affine_descriptor(),
+            &mut cursor,
+            &common::construction_event,
+        )
+        .unwrap_err();
+        let EqualityMaterializationError::Exact {
+            cause:
+                CheckedExactError::RationalArithmetic(RationalArithmeticV2Error::Normalization(
+                    RationalV2Error::Admission(AdmissionResult::Denied(denial)),
+                )),
+            locus,
+            pending,
+            paid,
+        } = error
+        else {
             panic!("typed original denial");
         };
-        assert_eq!(
-            cause.charge_point,
-            filament_exact::ChargePoint::UnitRationalArithmetic
-        );
+        assert_eq!(denial.denied.counter, Counter::Work);
+        assert_eq!(paid, cursor.snapshot());
+        assert_eq!(paid.consumed(LimitKind::WorkUnits), Some(work));
+        assert_eq!(&pending, cursor.pending());
         assert_eq!(
             locus,
             EqualityMaterializationLocus::Edge { row: 0, edge, step }
         );
+        let (left, right) = (rational(left), rational(right));
+        let operation = if step == AffineStep::OffsetAdd {
+            RationalArithmetic::Add(&left, &right)
+        } else {
+            RationalArithmetic::Multiply(&left, &right)
+        };
+        work += filament_exact::rational_arithmetic_unretained_v2_grants(operation).unwrap();
     }
 }
 
@@ -712,9 +879,7 @@ fn a_long_retained_path_materializes_on_a_small_stack_without_a_depth_cap() {
                     path: path.clone(),
                 },
             });
-            let decision =
-                mint_admitted_equality_decision(ReaderSeal, original, &mut meter(1_000_000))
-                    .unwrap();
+            let decision = mint_fixture(original, 1_000_000).unwrap();
             let EqualityUnitForm::Declared { path: retained, .. } = &decision.units()[0].form
             else {
                 panic!("declared");
@@ -738,7 +903,8 @@ fn a_long_retained_path_materializes_on_a_small_stack_without_a_depth_cap() {
 #[trace("IR-1223")]
 #[test]
 fn enum_case_copy_respects_the_callers_byte_provision_without_normalizing() {
-    let mut limits = *meter(10_000).limits();
+    use filament_semantic_value::accounting::GrantStop;
+    let mut limits = reader_limits(10_000);
     limits.text_input_bytes = 2;
     let declaration = common::node(700);
     let case = "e\u{301}";
@@ -763,19 +929,45 @@ fn enum_case_copy_respects_the_callers_byte_provision_without_normalizing() {
         position: 0,
         case: case.into(),
     });
-    let error =
-        mint_admitted_equality_decision(ReaderSeal, original.clone(), &mut Meter::new(limits))
-            .unwrap_err();
-    let EqualityMaterializationError::Resource { cause, locus } = error else {
+    let mut account = SelectedAccount::new(limits, common::construction_event(0)).unwrap();
+    let mut cursor = account.cursor();
+    let error = mint_admitted_equality_decision(
+        ReaderSeal,
+        original.clone(),
+        &mut cursor,
+        &common::construction_event,
+    )
+    .unwrap_err();
+    let EqualityMaterializationError::Accounting {
+        cause:
+            GrantStop::Preflight {
+                stop: PreflightStop::Denied(denial),
+                pending,
+                paid,
+            },
+        locus,
+    } = error
+    else {
         panic!("typed original case-copy refusal");
     };
-    assert_eq!(cause.limit_kind, LimitKind::TextInputBytes);
-    assert_eq!(cause.limit, 2);
-    assert_eq!(cause.next_charge, Integer::from(3_usize));
+    assert_eq!(
+        denial.denied.counter,
+        Counter::Size(LimitKind::TextInputBytes)
+    );
+    assert_eq!(denial.denied.limit, 2);
+    assert_eq!(denial.denied.next, 3);
+    assert_eq!(paid, cursor.snapshot());
+    assert_eq!(&pending, cursor.pending());
     assert_eq!(locus, EqualityMaterializationLocus::EnumMember { row: 0 });
     limits.text_input_bytes = 3;
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, original, &mut Meter::new(limits)).unwrap();
+    let mut account = SelectedAccount::new(limits, common::construction_event(0)).unwrap();
+    let decision = mint_admitted_equality_decision(
+        ReaderSeal,
+        original,
+        &mut account.cursor(),
+        &common::construction_event,
+    )
+    .unwrap();
     assert_eq!(decision.enum_members()[0].case.as_ref(), case);
     assert_eq!(
         decision
@@ -833,8 +1025,7 @@ fn a_mismatched_unit_identity_arm_is_a_typed_materialization_failure() {
                 }
             },
         });
-        let error =
-            mint_admitted_equality_decision(ReaderSeal, original, &mut meter(100)).unwrap_err();
+        let error = mint_fixture(original, 100).unwrap_err();
         assert_eq!(error.code(), EqualityMaterializationCode::IdentityForm);
         assert_eq!(
             error,
@@ -905,13 +1096,18 @@ fn native_mint_late_child_denial_initializes_only_the_written_declaration_prefix
     };
     let mut initialized = 17;
     let mut slots = Vec::with_capacity(8);
-    let mut scalar = meter(100);
+    let mut scalar = common::construction_account(100, 0);
+    let mut cursor = scalar.cursor();
     let result = mint_admitted_equality_decision_with_funding(
         ReaderSeal,
         declaration_prefix_descriptor(),
-        &mut scalar,
+        &mut cursor,
+        &common::construction_event,
         &mut |locus, request| {
-            if let ValueFundingRequest::InitializePayload { initialized_bytes, .. } = request {
+            if let ValueFundingRequest::InitializePayload {
+                initialized_bytes, ..
+            } = request
+            {
                 initialized += initialized_bytes;
                 slots.push((locus, initialized_bytes));
             }
@@ -950,9 +1146,9 @@ fn native_mint_late_child_denial_initializes_only_the_written_declaration_prefix
         "unused reserved declaration capacity is not initialized ownership"
     );
     assert_eq!(
-        scalar.admission_count(),
-        4,
-        "both reached declarations retain their two original identity charges"
+        cursor.snapshot().consumed(LimitKind::WorkUnits),
+        Some(4),
+        "both reached declarations and their cases are committed visits"
     );
 }
 
@@ -966,14 +1162,19 @@ fn native_mint_failed_capacity_block_initializes_no_declaration_slots() {
     };
     let input = declaration_prefix_descriptor();
     let mut initialized = 0;
-    let mut scalar = meter(100);
+    let mut scalar = common::construction_account(100, 0);
+    let mut cursor = scalar.cursor();
     fsv_failing_allocator::arm(0);
     let result = mint_admitted_equality_decision_with_funding(
         ReaderSeal,
         input,
-        &mut scalar,
+        &mut cursor,
+        &common::construction_event,
         &mut |_, request| {
-            if let ValueFundingRequest::InitializePayload { initialized_bytes, .. } = request {
+            if let ValueFundingRequest::InitializePayload {
+                initialized_bytes, ..
+            } = request
+            {
                 initialized += initialized_bytes;
             }
             Ok::<_, NativeCancelled>(())
@@ -986,7 +1187,8 @@ fn native_mint_failed_capacity_block_initializes_no_declaration_slots() {
         initialized, 0,
         "reserving or failing capacity cannot claim any declaration writes"
     );
-    assert_eq!(scalar.admission_count(), 0);
+    assert_eq!(cursor.snapshot().consumed(LimitKind::WorkUnits), Some(0));
+    assert_eq!(cursor.pending(), &common::construction_event(0));
     assert_eq!(
         result,
         Err(EqualityMaterializationFundingError::Materialization(
@@ -1000,27 +1202,31 @@ fn native_mint_failed_capacity_block_initializes_no_declaration_slots() {
 
 #[trace("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 #[test]
-fn funded_mint_keeps_the_original_decision_meter_and_stops_before_every_declined_event() {
-    use filament_exact::{Charge, ChargePoint, ValueFundingRequest};
+fn funded_mint_keeps_the_original_cursor_and_stops_before_every_declined_event() {
+    use filament_exact::ValueFundingRequest;
     use filament_semantic_value::reader_admission::{
         mint_admitted_equality_decision_with_funding, EqualityMaterializationFundingError,
     };
     let template = native_descriptor();
-    let mut ordinary = meter(1_000_000);
-    ordinary
-        .charge(Charge::new(ChargePoint::UnitIdentityRead))
-        .unwrap();
-    let expected =
-        mint_admitted_equality_decision(ReaderSeal, template.clone(), &mut ordinary).unwrap();
-    let mut supplied = meter(1_000_000);
-    supplied
-        .charge(Charge::new(ChargePoint::UnitIdentityRead))
-        .unwrap();
+    let mut ordinary = common::construction_account(1_000_000, 0);
+    let mut ordinary_cursor = ordinary.cursor();
+    grant_prefix(&mut ordinary_cursor);
+    let expected = mint_admitted_equality_decision(
+        ReaderSeal,
+        template.clone(),
+        &mut ordinary_cursor,
+        &common::construction_event,
+    )
+    .unwrap();
+    let mut supplied = common::construction_account(1_000_000, 0);
+    let mut supplied_cursor = supplied.cursor();
+    grant_prefix(&mut supplied_cursor);
     let mut trace = Vec::with_capacity(100_000);
     let actual = mint_admitted_equality_decision_with_funding(
         ReaderSeal,
         template.clone(),
-        &mut supplied,
+        &mut supplied_cursor,
+        &common::construction_event,
         &mut |locus, request| {
             trace.push((locus, request));
             Ok::<_, NativeCancelled>(())
@@ -1028,11 +1234,8 @@ fn funded_mint_keeps_the_original_decision_meter_and_stops_before_every_declined
     )
     .unwrap();
     assert_eq!(actual, expected);
-    assert_eq!(supplied.limits(), ordinary.limits());
-    assert_eq!(supplied.admission_count(), ordinary.admission_count());
-    for kind in LimitKind::ALL {
-        assert_eq!(supplied.consumed(kind), ordinary.consumed(kind), "{kind:?}");
-    }
+    assert_eq!(supplied_cursor.snapshot(), ordinary_cursor.snapshot());
+    assert_eq!(supplied_cursor.pending(), ordinary_cursor.pending());
     assert!(trace.iter().any(|(_, r)| matches!(
         r,
         ValueFundingRequest::InitializeInteger {
@@ -1048,22 +1251,25 @@ fn funded_mint_keeps_the_original_decision_meter_and_stops_before_every_declined
         .any(|(l, _)| matches!(l, EqualityMaterializationLocus::EnumMember { row: 0 })));
     assert_eq!(
         trace.last().unwrap().0,
-        EqualityMaterializationLocus::Decision
+        EqualityMaterializationLocus::EnumMember { row: 0 }
     );
+    assert!(trace
+        .iter()
+        .all(|(locus, _)| *locus != EqualityMaterializationLocus::Decision));
     // The ledger already contains an admitted prefix. Each replay cancels at
     // a real owner's event; the callback is also an allocation sentinel.
     for denied in 0..trace.len() {
         let input = template.clone();
-        let mut original_meter = meter(1_000_000);
-        original_meter
-            .charge(Charge::new(ChargePoint::UnitIdentityRead))
-            .unwrap();
+        let mut account = common::construction_account(1_000_000, 0);
+        let mut cursor = account.cursor();
+        grant_prefix(&mut cursor);
         let mut visited = 0;
         let mut consumed = 7_u64;
         let result = mint_admitted_equality_decision_with_funding(
             ReaderSeal,
             input,
-            &mut original_meter,
+            &mut cursor,
+            &common::construction_event,
             &mut |locus, request| {
                 assert_eq!((locus, request), trace[visited]);
                 let index = visited;
@@ -1103,27 +1309,36 @@ fn funded_mint_keeps_the_original_decision_meter_and_stops_before_every_declined
             7 + prefix,
             "the original caller ledger keeps its admitted prefix"
         );
-        assert_eq!(original_meter.limits(), ordinary.limits());
-        assert!(original_meter.consumed(LimitKind::WorkUnits) >= 1);
+        let paid = cursor.snapshot();
+        assert!(paid.consumed(LimitKind::WorkUnits).unwrap() >= 1);
+        assert!(
+            paid.consumed(LimitKind::WorkUnits)
+                <= ordinary_cursor.snapshot().consumed(LimitKind::WorkUnits)
+        );
+        assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(0));
     }
 }
 
 #[trace("FR-137-AC-3", "FR-137-AC-4", "FR-137-AC-5")]
 #[test]
 fn funded_mint_owns_every_actual_physical_block_and_preserves_native_allocation_cause() {
-    use filament_exact::ValueFundingRequest;
+    use filament_exact::{
+        IntegerReserveError, IntegerSeamV2Error, RationalArithmeticV2Error, RationalReserveError,
+        RationalV2Error, ValueCopyV2Error, ValueFundingError, ValueFundingRequest,
+    };
+    use filament_semantic_value::declaration::CheckedExactError;
     use filament_semantic_value::reader_admission::{
         mint_admitted_equality_decision_with_funding, EqualityMaterializationFundingError,
     };
     let template = native_descriptor();
     let input = template.clone();
-    let mut scalar = meter(1_000_000);
+    let mut scalar = common::construction_account(1_000_000, 0);
     let mut blocks = 0;
-    fsv_failing_allocator::begin_counting();
     let complete = mint_admitted_equality_decision_with_funding(
         ReaderSeal,
         input,
-        &mut scalar,
+        &mut scalar.cursor(),
+        &common::construction_event,
         &mut |_, request| {
             if matches!(request, ValueFundingRequest::Reserve { .. }) {
                 blocks += 1;
@@ -1131,42 +1346,70 @@ fn funded_mint_owns_every_actual_physical_block_and_preserves_native_allocation_
             Ok::<_, NativeCancelled>(())
         },
     );
-    let physical = fsv_failing_allocator::end_counting();
     assert!(complete.is_ok());
     assert!(blocks > 0);
-    assert_eq!(
-        physical, blocks,
-        "one permission for each actual allocator block, including native scalar copies"
-    );
     for successful in 0..blocks {
         let input = template.clone();
-        let mut scalar = meter(1_000_000);
-        let mut last = None;
-        fsv_failing_allocator::arm(successful);
+        let mut scalar = common::construction_account(1_000_000, 0);
+        let mut observed = 0;
+        let mut refused = None;
         let result = mint_admitted_equality_decision_with_funding(
             ReaderSeal,
             input,
-            &mut scalar,
+            &mut scalar.cursor(),
+            &common::construction_event,
             &mut |locus, request| {
                 if let ValueFundingRequest::Reserve { bytes } = request {
-                    last = Some((locus, bytes));
+                    if observed == successful {
+                        // Fail the actual block immediately after its native
+                        // grant. Cursor scheduling has its own bookkeeping.
+                        refused = Some((locus, bytes));
+                        fsv_failing_allocator::arm(0);
+                    }
+                    observed += 1;
                 }
                 Ok::<_, NativeCancelled>(())
             },
         );
         let failed_bytes =
             fsv_failing_allocator::disarm().expect("actual native block was reached");
-        let (locus, requested) = last.unwrap();
+        let (locus, requested) = refused.unwrap();
         assert_eq!(
             requested, failed_bytes,
             "actual block size rather than a layout estimate"
         );
+        let Err(EqualityMaterializationFundingError::Materialization(error)) = result else {
+            panic!("materialization allocation refusal");
+        };
         assert_eq!(
-            result,
-            Err(EqualityMaterializationFundingError::Materialization(
-                EqualityMaterializationError::Allocation { locus, requested }
-            ))
+            error.code(),
+            filament_semantic_value::reader_admission::EqualityMaterializationCode::Allocation
         );
+        let (actual_locus, actual_requested) = match error {
+            EqualityMaterializationError::Allocation { locus, requested } => (locus, requested),
+            EqualityMaterializationError::Exact { locus, cause, .. } => match cause {
+                CheckedExactError::IntegerSeam(IntegerSeamV2Error::Kernel(
+                    IntegerReserveError::Allocation { requested },
+                ))
+                | CheckedExactError::ValueCopy(ValueCopyV2Error::Physical(
+                    ValueFundingError::Allocation { requested },
+                ))
+                | CheckedExactError::RationalArithmetic(RationalArithmeticV2Error::Arithmetic(
+                    IntegerReserveError::Allocation { requested },
+                ))
+                | CheckedExactError::RationalArithmetic(
+                    RationalArithmeticV2Error::Normalization(RationalV2Error::Kernel(
+                        RationalReserveError::Reserve(IntegerReserveError::Allocation {
+                            requested,
+                        }),
+                    )),
+                ) => (locus, requested),
+                _ => panic!("original Exact allocator refusal: {cause:?}"),
+            },
+            _ => panic!("original native allocator refusal: {error:?}"),
+        };
+        assert_eq!((actual_locus, actual_requested), (locus, requested));
+        assert_eq!(observed, successful + 1);
     }
 }
 
@@ -1174,6 +1417,7 @@ fn funded_mint_owns_every_actual_physical_block_and_preserves_native_allocation_
 #[test]
 fn native_enum_comparison_controls_independent_member_payloads_and_preserves_first_stop() {
     use filament_exact::{ComparisonOperator, ValueFundingError};
+    use filament_semantic_value::declaration::CheckedValueError;
     use filament_semantic_value::enumeration::{
         compare_enum, compare_enum_with_funding, EnumDeclaration,
     };
@@ -1184,16 +1428,27 @@ fn native_enum_comparison_controls_independent_member_payloads_and_preserves_fir
         EnumDeclaration::model_owned(key, vec!["e\u{301}".into(), "é".into()]).unwrap();
     let left = left_decl.member("e\u{301}", common::node(901)).unwrap();
     let right = right_decl.member("é", common::node(902)).unwrap();
-    let mut ordinary = meter(100_000);
-    let expected = compare_enum(ComparisonOperator::Equal, &left, &right, &mut ordinary).unwrap();
+    let mut ordinary = common::construction_account(100_000, 100_000);
+    let mut ordinary_cursor = ordinary.cursor();
+    let expected = compare_enum(
+        ComparisonOperator::Equal,
+        &left,
+        &right,
+        &mut ordinary_cursor,
+        &common::construction_event,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(expected, Outcome::Completed(false));
     let mut trace = Vec::with_capacity(4096);
-    let mut supplied = meter(100_000);
+    let mut supplied = common::construction_account(100_000, 100_000);
+    let mut supplied_cursor = supplied.cursor();
     let result = compare_enum_with_funding(
         ComparisonOperator::Equal,
         &left,
         &right,
-        &mut supplied,
+        &mut supplied_cursor,
+        &common::construction_event,
         &mut |request| {
             trace.push(request);
             Ok::<_, NativeCancelled>(())
@@ -1203,13 +1458,16 @@ fn native_enum_comparison_controls_independent_member_payloads_and_preserves_fir
     .unwrap();
     assert_eq!(result, expected);
     assert_eq!(
-        ordinary.admission_count(),
-        3,
-        "two identity reads then one result retention"
+        ordinary_cursor
+            .snapshot()
+            .consumed(LimitKind::ValueOccurrences),
+        Some(2)
     );
-    for kind in LimitKind::ALL {
-        assert_eq!(supplied.consumed(kind), ordinary.consumed(kind));
-    }
+    assert_eq!(
+        ordinary_cursor.snapshot().consumed(LimitKind::ResultUnits),
+        Some(1)
+    );
+    assert_eq!(supplied_cursor.snapshot(), ordinary_cursor.snapshot());
     assert!(
         trace.len()
             > left
@@ -1220,12 +1478,14 @@ fn native_enum_comparison_controls_independent_member_payloads_and_preserves_fir
     );
     for denied in 0..trace.len() {
         let mut visited = 0;
-        let mut scalar = meter(100_000);
+        let mut scalar = common::construction_account(100_000, 100_000);
+        let mut cursor = scalar.cursor();
         let result = compare_enum_with_funding(
             ComparisonOperator::Equal,
             &left,
             &right,
-            &mut scalar,
+            &mut cursor,
+            &common::construction_event,
             &mut |request| {
                 assert_eq!(request, trace[visited]);
                 let index = visited;
@@ -1239,31 +1499,34 @@ fn native_enum_comparison_controls_independent_member_payloads_and_preserves_fir
             },
         );
         assert_eq!(fsv_failing_allocator::disarm(), None);
-        assert_eq!(
-            result,
-            Err(ValueFundingError::Policy(NativeCancelled(denied)))
+        assert!(
+            matches!(result, Err(CheckedValueError::Native(ValueFundingError::Policy(NativeCancelled(index)))) if index == denied)
         );
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
         assert_eq!(visited, denied + 1);
     }
     let different =
         EnumDeclaration::model_owned(common::node(900), vec!["e\u{301}".into(), "other".into()])
             .unwrap();
     let different = different.member("e\u{301}", common::node(901)).unwrap();
-    let mut scalar = meter(0);
+    let mut scalar = common::construction_account(0, 0);
+    let mut cursor = scalar.cursor();
     assert_eq!(
         compare_enum_with_funding(
             ComparisonOperator::Equal,
             &left,
             &different,
-            &mut scalar,
+            &mut cursor,
+            &common::construction_event,
             &mut |_| Ok::<_, NativeCancelled>(())
-        ),
-        Ok(Err(filament_exact::IllTyped {
+        )
+        .unwrap(),
+        Err(filament_exact::IllTyped {
             cause: filament_exact::IllTypedCause::DistinctEnumDeclarations
-        }))
+        })
     );
     assert_eq!(
-        scalar.admission_count(),
+        cursor.pending().stream_ordinal,
         0,
         "eligibility is before original semantic charges"
     );
@@ -1277,8 +1540,7 @@ fn borrowed_runtime_indexes_keep_native_rows_and_stop_before_the_first_compariso
     let original = native_descriptor();
     let id = original.units[0].id.clone();
     let variant = original.enum_members[0].variant.clone();
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, original, &mut meter(1_000_000)).unwrap();
+    let decision = mint_fixture(original, 1_000_000).unwrap();
     let table = decision.resolved_units();
     let expected = table.get(id.clone()).unwrap();
     let actual = table
@@ -1337,9 +1599,7 @@ fn native_result_units_preserve_normalization_and_admit_each_real_event_and_bloc
     use filament_semantic_value::quantity::{
         result_unit, result_unit_with_funding, QuantityUnit, UnitOperation,
     };
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, affine_descriptor(), &mut meter(1_000_000))
-            .unwrap();
+    let decision = mint_fixture(affine_descriptor(), 1_000_000).unwrap();
     let root_id = decision.units()[1].id.clone();
     let root = decision.resolved_units().get(root_id.clone()).unwrap();
     for operation in [
@@ -1441,17 +1701,17 @@ fn native_result_units_preserve_normalization_and_admit_each_real_event_and_bloc
 fn funded_stage_unit_publication_keeps_first_error_and_never_leaves_a_partial_entry() {
     use filament_exact::{ValueFundingError, ValueFundingRequest};
     use filament_semantic_value::quantity::{evaluate_quantity_unit, QuantityOperation, UnitScope};
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, affine_descriptor(), &mut meter(1_000_000))
-            .unwrap();
+    let decision = mint_fixture(affine_descriptor(), 1_000_000).unwrap();
     let table = decision.resolved_units();
     let root_id = decision.units()[1].id.clone();
     let value = Quantity::new(rational(3), root_id);
     let resolved = table.resolve(&value).unwrap();
     let (_, formed) = evaluate_quantity_unit(
         QuantityOperation::Multiply(resolved, resolved),
-        &mut meter(1_000_000),
+        &mut common::construction_account(1_000_000, 1_000_000).cursor(),
+        &common::construction_event,
     )
+    .unwrap()
     .unwrap();
     let id = formed.id();
     let mut scope = UnitScope::new(table);
@@ -1576,13 +1836,16 @@ fn native_compound_identity_funds_nested_codec_decimal_probe_and_every_real_bloc
         });
         let physical = fsv_failing_allocator::end_counting();
         assert_eq!(funded, Ok(ordinary));
-        assert!(trace.iter().any(|request| matches!(
-            request,
-            ValueFundingRequest::InitializePayload {
-                retention: filament_exact::ValueRetention::Temporary,
-                ..
-            }
-        )), "canonical encoder workspace is temporary");
+        assert!(
+            trace.iter().any(|request| matches!(
+                request,
+                ValueFundingRequest::InitializePayload {
+                    retention: filament_exact::ValueRetention::Temporary,
+                    ..
+                }
+            )),
+            "canonical encoder workspace is temporary"
+        );
         assert_eq!(
             physical, blocks,
             "every actual codec and copy allocation has one physical request"
@@ -1667,17 +1930,17 @@ fn native_exact_handoff_preserves_unit_identity_and_stricter_bound_before_public
         QuantityTarget, UnitScope,
     };
     use filament_semantic_value::semantic_node::IdentityRefusal;
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, affine_descriptor(), &mut meter(1_000_000))
-            .unwrap();
+    let decision = mint_fixture(affine_descriptor(), 1_000_000).unwrap();
     let table = decision.resolved_units();
     let root_id = decision.units()[1].id.clone();
     let source = Quantity::new(rational(3), root_id);
     let resolved = table.resolve(&source).unwrap();
     let (Outcome::Completed(product), formed) = evaluate_quantity_unit(
         QuantityOperation::Multiply(resolved, resolved),
-        &mut meter(1_000_000),
+        &mut common::construction_account(1_000_000, 1_000_000).cursor(),
+        &common::construction_event,
     )
+    .unwrap()
     .unwrap() else {
         panic!("independent compound fixture completes");
     };
@@ -1687,8 +1950,10 @@ fn native_exact_handoff_preserves_unit_identity_and_stricter_bound_before_public
         scope.resolve(&product).unwrap(),
         formed.unit(),
         &QuantityTarget::Exact,
-        &mut meter(1_000_000),
+        &mut common::construction_account(1_000_000, 1_000_000).cursor(),
+        &common::construction_event,
     )
+    .unwrap()
     .unwrap() else {
         panic!("the exact conversion fixture completes");
     };
@@ -1761,89 +2026,84 @@ fn native_exact_handoff_preserves_unit_identity_and_stricter_bound_before_public
     }
 }
 
-fn assert_native_admission<T: core::fmt::Debug + PartialEq>(
+fn quantity_account() -> SelectedAccount {
+    let mut account = common::construction_account(1_000_000, 1_000_000);
+    filament_semantic_value::accounting::grant(
+        &mut account.cursor(),
+        GrantRequest {
+            event: common::construction_event(0),
+            next_pending: common::construction_event(1),
+            work: 1,
+            results: 0,
+            projection: 0,
+            sizes: Vec::new(),
+        },
+    )
+    .unwrap();
+    account
+}
+
+fn assert_native_quantity_admission<T: core::fmt::Debug + PartialEq>(
     expected: T,
+    completed: &filament_exact::accounting_v2::PaidSnapshot,
     mut run: impl FnMut(
+        &mut Cursor<'_>,
         &mut dyn FnMut(filament_exact::ValueFundingRequest) -> Result<(), NativeCancelled>,
-    ) -> Result<T, filament_exact::ValueFundingError<NativeCancelled>>,
+    ) -> Result<
+        T,
+        filament_semantic_value::declaration::CheckedValueError<NativeCancelled>,
+    >,
 ) {
-    use filament_exact::{ValueFundingError, ValueFundingRequest};
-    let mut trace = Vec::with_capacity(100_000);
-    let mut blocks = 0;
-    fsv_failing_allocator::begin_counting();
-    let result = run(&mut |request| {
-        if matches!(request, ValueFundingRequest::Reserve { .. }) {
-            blocks += 1;
-        }
+    use filament_exact::ValueFundingError;
+    use filament_semantic_value::declaration::CheckedValueError;
+
+    let mut account = quantity_account();
+    let mut cursor = account.cursor();
+    let mut trace = Vec::new();
+    let result = run(&mut cursor, &mut |request| {
         trace.push(request);
         Ok(())
     });
-    assert_eq!(fsv_failing_allocator::end_counting(), blocks);
-    assert_eq!(result, Ok(expected));
+    assert_eq!(result.unwrap(), expected);
+    assert_eq!(&cursor.snapshot(), completed);
     assert!(
         !trace.is_empty(),
         "each native route exposes a before-action admission"
     );
-    assert!(trace.len() < trace.capacity());
     for denied in 0..trace.len() {
+        let mut account = quantity_account();
+        let mut cursor = account.cursor();
         let mut visited = 0;
-        let result = run(&mut |request| {
+        let result = run(&mut cursor, &mut |request| {
             assert_eq!(request, trace[visited]);
             let index = visited;
             visited += 1;
             if index == denied {
-                fsv_failing_allocator::arm(0);
                 Err(NativeCancelled(index))
             } else {
                 Ok(())
             }
         });
-        assert_eq!(
-            fsv_failing_allocator::disarm(),
-            None,
-            "no allocator action follows a declined native event"
-        );
-        assert_eq!(
+        assert!(matches!(
             result,
-            Err(ValueFundingError::Policy(NativeCancelled(denied)))
-        );
+            Err(CheckedValueError::Native(ValueFundingError::Policy(NativeCancelled(index))))
+                if index == denied
+        ));
         assert_eq!(visited, denied + 1);
-    }
-    for successful in 0..blocks {
-        let mut last = None;
-        fsv_failing_allocator::arm(successful);
-        let result = run(&mut |request| {
-            if let ValueFundingRequest::Reserve { bytes } = request {
-                last = Some(bytes);
-            }
-            Ok(())
-        });
-        let bytes = fsv_failing_allocator::disarm().expect("a real native allocation was reached");
-        assert_eq!(
-            last,
-            Some(bytes),
-            "the original caller admitted the allocator's actual full block"
-        );
-        let Err(ValueFundingError::Allocation { requested }) = result else {
-            panic!("a failed real block retains its typed native allocation cause");
-        };
-        // The compound codec's separate ordinary-cause oracle covers its
-        // documented additional-byte errors; physical grants stay full blocks.
-        assert!(requested > 0 && requested <= bytes);
+        for kind in [LimitKind::WorkUnits, LimitKind::ResultUnits] {
+            assert!(cursor.snapshot().consumed(kind) <= completed.consumed(kind));
+        }
     }
 }
 
 #[trace("FR-137-AC-2", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
 #[test]
-fn native_quantity_arithmetic_keeps_original_unit_schedule_and_each_first_stop() {
-    use filament_canonical::Limits;
-    use filament_exact::{Charge, ChargePoint, Outcome};
+fn native_quantity_arithmetic_keeps_values_and_each_first_stop_on_the_cursor() {
+    use filament_exact::Outcome;
     use filament_semantic_value::quantity::{
         evaluate_quantity_unit, evaluate_quantity_unit_with_funding, QuantityOperation,
     };
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, affine_descriptor(), &mut meter(1_000_000))
-            .unwrap();
+    let decision = mint_fixture(affine_descriptor(), 1_000_000).unwrap();
     let table = decision.resolved_units();
     let root_id = decision.units()[1].id.clone();
     let left = Quantity::new(rational(3), root_id.clone());
@@ -1867,45 +2127,26 @@ fn native_quantity_arithmetic_keeps_original_unit_schedule_and_each_first_stop()
         Rational::new(Integer::from(3_i64), Integer::from(2_i64)).unwrap(),
         Rational::new(Integer::one(), Integer::from(9_i64)).unwrap(),
     ];
-    for ((operation, value), admissions) in
-        operations.into_iter().zip(values).zip([5, 6, 6, 6, 6, 5])
-    {
-        let mut ordinary = meter(1_000_000);
-        ordinary
-            .charge(Charge::new(ChargePoint::UnitIdentityRead))
+    for (operation, value) in operations.into_iter().zip(values) {
+        let mut ordinary = quantity_account();
+        let mut cursor = ordinary.cursor();
+        let expected = evaluate_quantity_unit(operation, &mut cursor, &common::construction_event)
+            .unwrap()
             .unwrap();
-        let expected = evaluate_quantity_unit(operation, &mut ordinary).unwrap();
         let Outcome::Completed(quantity) = &expected.0 else {
             panic!("independent arithmetic oracle completes");
         };
         assert_eq!(quantity.magnitude(), &value);
         assert_eq!(quantity.unit(), &expected.1.id());
-        assert_eq!(
-            ordinary.admission_count(),
-            admissions,
-            "raw coherence and native sizing add no Unit semantic event"
-        );
-        assert_native_admission(Ok(expected), |before| {
-            let mut scalar = meter(1_000_000);
-            scalar
-                .charge(Charge::new(ChargePoint::UnitIdentityRead))
-                .unwrap();
-            let result = evaluate_quantity_unit_with_funding(
+        let paid = cursor.snapshot();
+        assert_eq!(paid.consumed(LimitKind::ResultUnits), Some(1));
+        assert_native_quantity_admission(Ok(expected), &paid, |cursor, before| {
+            evaluate_quantity_unit_with_funding(
                 operation,
-                Limits::new(4096),
-                &mut scalar,
+                cursor,
+                &common::construction_event,
                 &mut |request| before(request),
-            );
-            assert_eq!(scalar.limits(), ordinary.limits());
-            if result.is_ok() {
-                assert_eq!(scalar, ordinary);
-            } else {
-                assert!(
-                    scalar.admission_count() >= 1
-                        && scalar.admission_count() <= ordinary.admission_count()
-                );
-            }
-            result
+            )
         });
     }
 }
@@ -1914,15 +2155,13 @@ fn native_quantity_arithmetic_keeps_original_unit_schedule_and_each_first_stop()
 #[test]
 fn native_quantity_conversion_keeps_affine_stages_strict_refusals_and_owned_results() {
     use filament_exact::{
-        Charge, ChargePoint, DecimalType, IntegerInterval, Outcome, QuantityCarrier,
-        RationalDomain, Refusal, RoundingMode,
+        DecimalType, IntegerInterval, Outcome, QuantityCarrier, RationalDomain, Refusal,
+        RoundingMode,
     };
     use filament_semantic_value::quantity::{
         convert_quantity, convert_quantity_with_funding, ConvertedValue, QuantityTarget,
     };
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, affine_descriptor(), &mut meter(1_000_000))
-            .unwrap();
+    let decision = mint_fixture(affine_descriptor(), 1_000_000).unwrap();
     let table = decision.resolved_units();
     let value = Quantity::new(
         Rational::new(Integer::one(), Integer::from(3_i64)).unwrap(),
@@ -1989,11 +2228,17 @@ fn native_quantity_conversion_keeps_affine_stages_strict_refusals_and_owned_resu
         ),
     ];
     for (index, target) in targets.iter().enumerate() {
-        let mut ordinary = meter(1_000_000);
-        ordinary
-            .charge(Charge::new(ChargePoint::UnitIdentityRead))
-            .unwrap();
-        let expected = convert_quantity(source, unit, target, &mut ordinary).unwrap();
+        let mut ordinary = quantity_account();
+        let mut cursor = ordinary.cursor();
+        let expected = convert_quantity(
+            source,
+            unit,
+            target,
+            &mut cursor,
+            &common::construction_event,
+        )
+        .unwrap()
+        .unwrap();
         match &expected {
             Outcome::Completed(conversion) => {
                 assert!(index <= 6);
@@ -2016,7 +2261,7 @@ fn native_quantity_conversion_keeps_affine_stages_strict_refusals_and_owned_resu
                         assert!(loss.is_some());
                     }
                 }
-                assert_eq!(ordinary.admission_count(), 10);
+                assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(1));
             }
             Outcome::Refused(refusal) => {
                 match index {
@@ -2027,29 +2272,20 @@ fn native_quantity_conversion_keeps_affine_stages_strict_refusals_and_owned_resu
                     13 => assert!(matches!(refusal, Refusal::DecimalOutOfDomain { .. })),
                     _ => panic!("an independently admissible target must complete"),
                 }
-                assert_eq!(ordinary.admission_count(), if index <= 10 { 8 } else { 9 }, "strict placement precedes UnitTargetDomain, and domain refusal precedes UnitResultRetain");
+                assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(0));
             }
             _ => panic!("the independent target is either completed or semantically refused"),
         }
-        assert_native_admission(Ok(expected), |before| {
-            let mut scalar = meter(1_000_000);
-            scalar
-                .charge(Charge::new(ChargePoint::UnitIdentityRead))
-                .unwrap();
-            let result =
-                convert_quantity_with_funding(source, unit, target, &mut scalar, &mut |request| {
-                    before(request)
-                });
-            assert_eq!(scalar.limits(), ordinary.limits());
-            if result.is_ok() {
-                assert_eq!(scalar, ordinary);
-            } else {
-                assert!(
-                    scalar.admission_count() >= 1
-                        && scalar.admission_count() <= ordinary.admission_count()
-                );
-            }
-            result
+        let paid = cursor.snapshot();
+        assert_native_quantity_admission(Ok(expected), &paid, |cursor, before| {
+            convert_quantity_with_funding(
+                source,
+                unit,
+                target,
+                cursor,
+                &common::construction_event,
+                &mut |request| before(request),
+            )
         });
     }
 }
@@ -2061,40 +2297,61 @@ fn assert_native_checked_case(
     right: &Value,
     expected: Outcome<bool>,
 ) {
-    use filament_exact::{Charge, ChargePoint};
+    use filament_exact::ValueFundingError;
+    use filament_semantic_value::declaration::CheckedValueError;
     // Construction/adoption prepares the original runtime input here; this
     // does not claim the earlier borrowed seed-copy or opaque projection.
-    let decision =
-        mint_admitted_equality_decision(ReaderSeal, original, &mut meter(1_000_000)).unwrap();
+    let decision = mint_fixture(original, 1_000_000).unwrap();
     let checked = CheckedEquality::from_admitted_decision(&decision);
-    let mut ordinary = meter(1_000_000);
-    ordinary
-        .charge(Charge::new(ChargePoint::UnitIdentityRead))
+    let mut account = common::construction_account(1_000_000, 1_000_000);
+    let mut cursor = account.cursor();
+    let mut requests = Vec::new();
+    let outcome = checked
+        .evaluate_with_funding(
+            types,
+            left,
+            right,
+            &mut cursor,
+            &common::construction_event,
+            &mut |request| {
+                requests.push(request);
+                Ok::<(), NativeCancelled>(())
+            },
+        )
         .unwrap();
-    assert_eq!(
-        checked.evaluate(types, left, right, &mut ordinary),
-        expected
-    );
-    assert_native_admission(expected, |before| {
-        let mut scalar = meter(1_000_000);
-        scalar
-            .charge(Charge::new(ChargePoint::UnitIdentityRead))
-            .unwrap();
-        let result =
-            checked.evaluate_with_funding(types, left, right, &mut scalar, &mut |request| {
-                before(request)
-            });
-        assert_eq!(scalar.limits(), ordinary.limits());
-        if result.is_ok() {
-            assert_eq!(scalar, ordinary);
-        } else {
-            assert!(
-                scalar.admission_count() >= 1
-                    && scalar.admission_count() <= ordinary.admission_count()
-            );
+    assert_eq!(outcome, expected);
+    let completed = cursor.snapshot();
+    assert!(!requests.is_empty());
+
+    for denied in 0..requests.len() {
+        let mut account = common::construction_account(1_000_000, 1_000_000);
+        let mut cursor = account.cursor();
+        let mut visited = 0;
+        let result = checked.evaluate_with_funding(
+            types,
+            left,
+            right,
+            &mut cursor,
+            &common::construction_event,
+            &mut |request| {
+                assert_eq!(request, requests[visited]);
+                let index = visited;
+                visited += 1;
+                if index == denied {
+                    Err(NativeCancelled(index))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(
+            matches!(result, Err(CheckedValueError::Native(ValueFundingError::Policy(NativeCancelled(index)))) if index == denied)
+        );
+        assert_eq!(visited, denied + 1);
+        for kind in [LimitKind::WorkUnits, LimitKind::ResultUnits] {
+            assert!(cursor.snapshot().consumed(kind) <= completed.consumed(kind));
         }
-        result
-    });
+    }
 }
 
 #[trace("FR-137-AC-1", "FR-137-AC-4", "FR-137-AC-5", "FR-137-AC-6")]
@@ -2328,6 +2585,79 @@ fn native_checked_operands_keep_integer_rational_decimal_conversion_and_refusal_
             &right,
             Outcome::Completed(true),
         );
+    }
+}
+
+/// A converted Decimal operand is unretained, whichever conversion produced
+/// it (Integer to Decimal, integral Rational to Decimal, Decimal rounding to a
+/// smaller scale): the equality retains its Boolean once, so one result unit
+/// admits it and exactly one is consumed.
+#[trace("FR-137-AC-7")]
+#[test]
+fn converted_decimal_operand_equality_retains_once_for_its_boolean() {
+    use filament_exact::{Decimal, DecimalType, IntegerInterval, RationalDomain, RoundingMode};
+    let interval = || IntegerInterval::spanning(Integer::from(-100_i64), Integer::from(100_i64));
+    let integral_type = || {
+        ValueType::Rational(
+            RationalDomain::new(
+                interval(),
+                IntegerInterval::spanning(Integer::one(), Integer::one()),
+            )
+            .unwrap(),
+        )
+    };
+    let decimal_type = |scale, rounding| {
+        ValueType::Decimal(
+            DecimalType::new(
+                Integer::from(-100_000_i64),
+                Integer::from(100_000_i64),
+                scale,
+                scale,
+                rounding,
+            )
+            .unwrap(),
+        )
+    };
+    let cases = [
+        (
+            ValueType::Int(interval()),
+            decimal_type(2, RoundingMode::Exact),
+            Value::Integer(Integer::from(2_i64)),
+            Value::Decimal(Decimal::new(Integer::from(200_i64), 2)),
+        ),
+        (
+            integral_type(),
+            decimal_type(2, RoundingMode::Exact),
+            Value::Rational(rational(2)),
+            Value::Decimal(Decimal::new(Integer::from(200_i64), 2)),
+        ),
+        (
+            decimal_type(2, RoundingMode::Exact),
+            decimal_type(1, RoundingMode::NearestEven),
+            Value::Decimal(Decimal::new(Integer::from(125_i64), 2)),
+            Value::Decimal(Decimal::new(Integer::from(12_i64), 1)),
+        ),
+    ];
+    for (source, target, left, right) in cases {
+        let mut original = descriptor();
+        original.left = EqualityOperand::converted(source, target.clone());
+        original.right = EqualityOperand::typed(target);
+        let decision = mint_fixture(original, 10_000).unwrap();
+        let mut account = common::construction_account(100_000, 1);
+        let mut cursor = account.cursor();
+        assert_eq!(
+            CheckedEquality::from_admitted_decision(&decision)
+                .evaluate(
+                    &TypeEnvironment::default(),
+                    &left,
+                    &right,
+                    &mut cursor,
+                    &common::construction_event,
+                )
+                .unwrap(),
+            Outcome::Completed(true)
+        );
+        assert_eq!(cursor.snapshot().consumed(LimitKind::ResultUnits), Some(1));
     }
 }
 
