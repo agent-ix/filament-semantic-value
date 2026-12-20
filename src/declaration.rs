@@ -6286,10 +6286,7 @@ fn integer_admitted(
     value: &Integer,
     scratch: &Scratch<'_>,
 ) -> Result<bool, Stop> {
-    let bounds = scratch.bounds();
-    interval
-        .try_contains_bounded(value, bounds.limits().integer_bits, bounds.cancel())
-        .map_err(membership::numeric_stop)
+    membership::interval_contains(interval, value, scratch.bounds())
 }
 
 #[cfg(any(test, kani))]
