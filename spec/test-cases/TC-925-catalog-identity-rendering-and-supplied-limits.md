@@ -11,7 +11,7 @@ relationships:
 ## Description
 
 Verify FR-126-AC-6 to AC-8 through the public `catalog` and `supplied_stop`
-API, and FR-126-AC-9 through the crate-internal step of `SuppliedRun` that
+API, and FR-126-AC-9 and AC-10 through the crate-internal step of `SuppliedRun` that
 `admit` applies to each bounded-admission error (a unit test inside the crate,
 because a public call cannot make the allocator deny or the size overflow on
 demand). TC-926 verifies FR-126-AC-1 to AC-5.
@@ -27,6 +27,9 @@ demand). TC-926 verifies FR-126-AC-1 to AC-5.
 4. Map each storage-bearing bounded-admission error through `SuppliedRun`'s
    internal error mapping
    (FR-126-AC-9).
+5. Map a kernel `ValueLimit` stop of every `LimitKind` through the same
+   mapping and assert the named limit, field, bound, next charge and attempted
+   count, including an unrepresentable need (FR-126-AC-10).
 
 ## Expected Results
 

@@ -79,6 +79,13 @@ do not obtain the expected count by reading the counter being tested.
     zero spent work, absent parameter/event/locus, and no returned run or token.
     Do not mutate the process-global counter or claim that an external caller
     can inject this condition.
+11. Under `integer_bits` L, check values of at most L bits against a Decimal
+    domain, an integer and a rational carried-quantity carrier, and an equality
+    operand's integer interval, each with an endpoint above L bits, in the
+    ordinary and the supplied walks: inside values are admitted, outside values
+    are refused as out of domain, and no endpoint stops. Raise one value part to
+    L + 1 bits and assert the kernel `IntegerBits` stop naming L and L + 1
+    (FR-109-AC-12).
 
 ## Expected Results
 

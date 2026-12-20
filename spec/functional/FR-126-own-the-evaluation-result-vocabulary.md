@@ -91,6 +91,14 @@ records here, and FSL FR-403's disposition table assigns the run and
 - `SuppliedRun` SHALL map a storage-bearing bounded-admission error to its own
   typed cause: an allocator denial is `Storage` and an unrepresentable size is
   `Capacity`.
+- `SuppliedRun` SHALL map a kernel value-limit stop reached in a supplied phase
+  to the limit the kernel named: `value_occurrences` and `scale_expansion` to
+  their own kinds and every other kernel limit to `SuppliedLimitKind::Value`
+  carrying that `LimitKind`, whose field is the kernel setting spelling.
+- The denied amount of a mapped kernel value limit SHALL be the kernel's needed
+  size, and an unrepresentable need SHALL be an overflowed attempted count.
+- `SuppliedRun` SHALL NOT report a kernel value-limit stop as
+  `supplied.numeric_magnitude_bits`; only an operand over B is that limit.
 - Building a refusal record at a source locus is not part of this crate.
 
 ## Acceptance Criteria
@@ -106,6 +114,7 @@ records here, and FSL FR-403's disposition table assigns the run and
 | FR-126-AC-7 | An `UndefinedCoded` implementation whose prefix is `STATE_MODEL_CATALOG_PREFIX` renders a `catalog_code` that begins with `state-model/`. | Test (TC-925) |
 | FR-126-AC-8 | `SuppliedLimits::default()` reports 16777216, 16777216 and 4096 for A, H and B; each of `with_admission_work_units`, `with_conversion_work_units` and `with_numeric_magnitude_bits` changes exactly its own field and leaves the other two unchanged. | Test (TC-925) |
 | FR-126-AC-9 | A `SuppliedRun` maps an allocator-denied bounded-admission error to a `Storage` cause and an unrepresentable size to a `Capacity` cause, each with its own unit, no limit and zero consumed. | Test (TC-925) |
+| FR-126-AC-10 | For every kernel `LimitKind`, a supplied-phase kernel `ValueLimit` stop maps to a `Limit` cause naming that limit (`ValueOccurrences`, `ScaleExpansion` or `Value(kind)`), its kernel bound, the needed size as next charge and attempted count (overflow for an unrepresentable need), no operand, and a field equal to the kernel setting spelling; none is `NumericMagnitudeBits`. | Test (TC-925) |
 
 ## Dependencies
 
