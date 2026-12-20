@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A declared numeric domain's endpoints belong to the admitted declaration:
 //! only the checked value's own parts are charged to the caller's
-//! `integer_bits`, in the supplied and the ordinary walks (FR-109-AC-12).
+//! `integer_bits` on every route that checks the domain under the caller's
+//! kernel bounds (FR-109-AC-12).
 
 mod common;
 #[path = "common/quantity.rs"]
 mod support;
 
 use filament_exact::{
-    Bounds, CarriedQuantityType, Decimal, Integer, LimitKind, Needed, Quantity, QuantityCarrier,
-    RationalDomain, RoundingMode, Stop, UnitId, Value, ValueLimits, ValueType,
+    Bounds, CarriedQuantityType, CheckedInvariantCause, Decimal, Integer, LimitKind, Needed,
+    Quantity, QuantityCarrier, RationalDomain, Refusal, RoundingMode, SemanticStop, Stop, UnitId,
+    Value, ValueLimits, ValueType,
 };
 use filament_semantic_value::declaration::{
-    EnvironmentError, TypeEnvironment, TypeEnvironmentLimits,
+    operand_value, EnvironmentError, EqualityOperand, TypeEnvironment, TypeEnvironmentLimits,
 };
+use filament_semantic_value::quantity::{UnitScope, UnitTable};
 use filament_semantic_value::supplied_membership::InvalidMembershipCause;
 use filament_semantic_value::supplied_stop::{
     AttemptedCount, SuppliedCause, SuppliedFailure, SuppliedLimit, SuppliedLimitKind,
@@ -195,4 +198,67 @@ fn a_carried_quantity_charges_only_its_own_parts() {
         Ok(false)
     );
     assert_eq!(ordinary(&wide, &quantity(1, 9), 3), Err(integer_bits(3, 4)));
+}
+
+/// The ordinary walk decides a Decimal domain without charging its endpoints
+/// to `integer_bits`, as the supplied walk does.
+#[trace("FR-109-AC-12", "TC-908")]
+#[test]
+fn an_ordinary_decimal_never_stops_on_an_endpoint() {
+    assert_eq!(
+        ordinary(&decimal_type(-1024, 1024), &decimal_value(5), 8),
+        Ok(true)
+    );
+    assert_eq!(
+        ordinary(&decimal_type(512, 1024), &decimal_value(100), 8),
+        Ok(false)
+    );
+}
+
+/// An equality operand converted between integer intervals charges only the
+/// operand value to `integer_bits`; its declared source and target intervals
+/// only widen the comparison.
+#[trace("FR-109-AC-12", "TC-908")]
+#[test]
+fn an_equality_operand_charges_only_its_value() {
+    let int = |lower: i64, upper: i64| {
+        ValueType::Int(support::interval(
+            Integer::from(lower),
+            Integer::from(upper),
+        ))
+    };
+    let units = UnitTable::default();
+    let check = |source: ValueType, target: ValueType, value: i64| {
+        operand_value(
+            &environment(),
+            &EqualityOperand::converted(source, target),
+            &Value::Integer(Integer::from(value)),
+            &UnitScope::new(&units),
+            &bounds_at(3),
+            &common::storage(),
+        )
+        .map(|_| ())
+    };
+    let invariant = |cause| {
+        Err(Stop::Semantic(SemanticStop::Refused(
+            Refusal::CheckedInvariant { cause },
+        )))
+    };
+    assert_eq!(check(int(-256, 256), int(-256, 256), -5), Ok(()));
+    assert_eq!(
+        check(int(8, 256), int(-256, 256), 7),
+        invariant(CheckedInvariantCause::EqualityOperandSourceNotAdmitted)
+    );
+    assert_eq!(
+        check(int(-256, 256), int(8, 256), 7),
+        invariant(CheckedInvariantCause::EqualityOperandTargetNotAdmitted)
+    );
+    assert_eq!(
+        check(int(-256, 256), int(-256, 256), 9),
+        Err(Stop::ValueLimit {
+            limit: LimitKind::IntegerBits,
+            bound: 3,
+            needed: Needed::Exact(4),
+        })
+    );
 }
