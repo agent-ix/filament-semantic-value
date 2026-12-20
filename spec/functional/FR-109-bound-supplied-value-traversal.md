@@ -103,6 +103,20 @@ declaration admission and semantic evaluation.
     still compared with the declared element type. This rule is limited to the
     supplied-argument route; object-closure attribute admission still refuses
     the marker (FR-106-AC-15).
+12. When a value is checked under the caller's kernel bounds against a declared
+    numeric domain (a Decimal domain in the supplied walk, an integer or rational
+    carried-quantity carrier in the ordinary walk, or an equality operand's
+    integer interval), the check SHALL charge
+    only the checked value's own parts (the integer, the
+    rational numerator and denominator, the Decimal authored and normalized
+    coefficients) to the caller's kernel `integer_bits` limit.
+13. The declared domain endpoints SHALL NOT be checked against the caller's
+    kernel value limits (FSpec TC-185 D15, D16, D20): they belong to the
+    admitted declaration. After the value's parts pass, the comparison's bit
+    ceiling SHALL be the larger of the caller's `integer_bits` and the
+    endpoints' own bits, and the check SHALL keep every other caller limit, the
+    storage budget and the original cancellation handle unchanged. B still bounds the value and
+    every endpoint as the helper table states.
 
 ### Helper qualification table
 
@@ -138,6 +152,7 @@ caller/admission input bound and the helper operation it constrains.
 | FR-109-AC-9 | At the process arena-ID boundary, the last issuable identifier creates one ordinary arena and the next and later requests return the same one-unit `ArenaIdentifiers` capacity error without reusing an ID. The supplied-run constructor maps that error to admission phase with zero consumed work and no parameter, event or locus; no run, arena or token escapes. An internal counter-controlled test exercises the production construction and mapping paths without mutating the process counter or claiming a public exhaustion trigger. | Test |
 | FR-109-AC-10 | A supplied argument whose `Sequence` holds an unavailable occurrence at the first, a middle, the last or several positions, or only that occurrence, is admitted. The same occurrence as an element of a Set, as an Option payload or as the root value is refused with the wrong-kind cause at its locus. A sequence also holding an element of the wrong kind is refused at that element. Walked as an object-closure attribute, the same sequence is still refused. | Test |
 | FR-109-AC-11 | A `MembershipPathArena` leases the capacity of its retained nodes from the invocation's storage budget before each growth, and the lease outlives the admitting call: the budget's live bytes equal the arena's retained bytes after the call returns, a second admission on the same budget respects them, a denied growth publishes no node and keeps the admitted prior capacity, and dropping the arena releases the lease. | Test |
+| FR-109-AC-12 | Under `integer_bits` L, a value of at most L bits checked against a domain whose endpoints need more than L bits is admitted when inside the domain and refused as out of domain otherwise, and never stops on an endpoint under `integer_bits`, on each route that checks it under the caller's kernel bounds: a Decimal domain in the supplied walk, an integer or rational carried-quantity carrier in the ordinary walk, and an equality operand's integer interval. A value part of L + 1 bits on those routes stops with the kernel `IntegerBits` value limit naming L and L + 1. The ordinary walk's Decimal domain never stops on an endpoint under `integer_bits` either. B still bounds endpoints in the supplied walk. | Test |
 
 ## Dependencies
 

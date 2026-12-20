@@ -259,7 +259,7 @@ fn leaf_cause(expected: &ValueType, value: &Value) -> InvalidMembershipCause {
 }
 
 /// The kernel stop of a numeric membership helper's failure.
-pub(super) fn numeric_stop(failure: NumericMembershipFailure) -> Stop {
+fn numeric_stop(failure: NumericMembershipFailure) -> Stop {
     match failure {
         NumericMembershipFailure::UnsupportedSize {
             measured_bits,
@@ -272,6 +272,98 @@ pub(super) fn numeric_stop(failure: NumericMembershipFailure) -> Stop {
         },
         NumericMembershipFailure::Cancelled(cause) => Stop::Cancelled { cause },
     }
+}
+
+/// Check the value's own parts against the caller's `integer_bits` and return
+/// the bit ceiling of comparing them with `endpoints`. The declared endpoints
+/// belong to the admitted declaration and are never charged to the caller's
+/// value limits; they only widen the comparison's ceiling to their own size.
+#[implements("FR-109-AC-12")]
+fn value_only_ceiling<'v>(
+    parts: impl IntoIterator<Item = &'v filament_exact::Integer>,
+    endpoints: impl IntoIterator<Item = &'v filament_exact::Integer>,
+    bounds: &filament_exact::Bounds,
+) -> Result<u64, Stop> {
+    bounds.poll()?;
+    let limit = bounds.limits().integer_bits;
+    let mut ceiling = limit;
+    for part in parts {
+        let bits = part.magnitude_bits();
+        if bits > limit {
+            return Err(Stop::ValueLimit {
+                limit: filament_exact::LimitKind::IntegerBits,
+                bound: limit,
+                needed: Needed::Exact(bits),
+            });
+        }
+    }
+    for endpoint in endpoints {
+        ceiling = ceiling.max(endpoint.magnitude_bits());
+    }
+    Ok(ceiling)
+}
+
+/// Integer interval membership charging only `value` to the caller's limits.
+pub(super) fn interval_contains(
+    interval: &filament_exact::IntegerInterval,
+    value: &filament_exact::Integer,
+    bounds: &filament_exact::Bounds,
+) -> Result<bool, Stop> {
+    let ceiling = value_only_ceiling([value], [interval.lower(), interval.upper()], bounds)?;
+    interval
+        .try_contains_bounded(value, ceiling, bounds.cancel())
+        .map_err(numeric_stop)
+}
+
+/// Rational domain membership charging only `value` to the caller's limits.
+fn rational_contains(
+    domain: &filament_exact::RationalDomain,
+    value: &filament_exact::Rational,
+    bounds: &filament_exact::Bounds,
+) -> Result<bool, Stop> {
+    let ceiling = value_only_ceiling(
+        [value.numerator(), value.denominator()],
+        [
+            domain.numerator().lower(),
+            domain.numerator().upper(),
+            domain.denominator().lower(),
+            domain.denominator().upper(),
+        ],
+        bounds,
+    )?;
+    domain
+        .try_contains_bounded(value, ceiling, bounds.cancel())
+        .map_err(numeric_stop)
+}
+
+/// Decimal domain membership charging only the value's authored coefficient to
+/// the caller's `integer_bits`; normalizing only drops trailing zeros, so the
+/// normalized coefficient is never wider. The kernel helper sizes every
+/// operand against one `integer_bits`, so it runs under the caller's limits
+/// with only that ceiling widened to the endpoints, and the caller's
+/// cancellation handle and storage.
+fn decimal_contains(
+    domain: &filament_exact::DecimalType,
+    value: &filament_exact::Decimal,
+    bounds: &filament_exact::Bounds,
+    storage: &filament_exact::StorageBudget,
+) -> Result<bool, Stop> {
+    let integer_bits = value_only_ceiling(
+        [value.representation().coefficient()],
+        [domain.lower(), domain.upper()],
+        bounds,
+    )?;
+    if integer_bits == bounds.limits().integer_bits {
+        return domain.try_contains(value, bounds, storage);
+    }
+    let endpoints = filament_exact::Bounds::new(
+        filament_exact::ValueLimits {
+            integer_bits,
+            ..*bounds.limits()
+        },
+        bounds.cancel().clone(),
+    );
+    domain.try_contains(value, &endpoints, storage)
 }
 
 /// A carried quantity value must already be a member of the carrier grid;
@@ -287,7 +379,6 @@ fn carried_quantity_admits(
         return Ok(false);
     }
     let bounds = scratch.bounds();
-    let ceiling = bounds.limits().integer_bits;
     match carried.carrier() {
         QuantityCarrier::Integer { domain, .. } => {
             scratch.poll()?;
@@ -297,9 +388,7 @@ fn carried_quantity_admits(
             if quantity.magnitude().denominator().to_u64() != Some(1) {
                 return Ok(false);
             }
-            domain
-                .try_contains_bounded(quantity.magnitude().numerator(), ceiling, bounds.cancel())
-                .map_err(numeric_stop)
+            interval_contains(domain, quantity.magnitude().numerator(), bounds)
         }
         QuantityCarrier::Decimal(domain) => {
             // The magnitude is a member when it places on the carrier grid with no
@@ -329,9 +418,9 @@ fn carried_quantity_admits(
                 filament_exact::Outcome::Stopped(stop) => Err(stop),
             }
         }
-        QuantityCarrier::Rational(domain) => domain
-            .try_contains_bounded(quantity.magnitude(), ceiling, bounds.cancel())
-            .map_err(numeric_stop),
+        QuantityCarrier::Rational(domain) => {
+            rational_contains(domain, quantity.magnitude(), bounds)
+        }
     }
 }
 
@@ -642,10 +731,14 @@ impl TypeEnvironment {
                                 });
                             }
                         }
-                        return domain
-                            .try_contains(decimal, scratch.bounds(), scratch.storage())
-                            .map(Some)
-                            .map_err(|stop| stopped::<Cause, Failure<Cause>>(stop, locus));
+                        return decimal_contains(
+                            domain,
+                            decimal,
+                            scratch.bounds(),
+                            scratch.storage(),
+                        )
+                        .map(Some)
+                        .map_err(|stop| stopped::<Cause, Failure<Cause>>(stop, locus));
                     }
                     let admitted = match (expected, value) {
                         (ValueType::Int(interval), Value::Integer(integer)) => {
@@ -1480,6 +1573,60 @@ mod tests {
             }
             other => panic!("expected a workspace limit, got {other:?}"),
         }
+    }
+
+    /// The shared interval check of carried integer quantities and equality
+    /// operands charges only the value to the caller's `integer_bits`: a
+    /// value of at most L bits is decided against endpoints of more than L
+    /// bits, a value of L + 1 bits stops on `integer_bits`, and a cancelled
+    /// handle reports its own cause.
+    #[trace("FR-109-AC-12", "TC-908")]
+    #[test]
+    fn interval_membership_charges_only_the_value() {
+        let at = |bits: u64, cancel: &Cancel| {
+            Bounds::new(
+                ValueLimits {
+                    integer_bits: bits,
+                    ..limits()
+                },
+                cancel.clone(),
+            )
+        };
+        let interval = |lower: i64, upper: i64| {
+            IntegerInterval::construct(
+                Integer::from(lower),
+                Integer::from(upper),
+                &bounds_for_build(),
+                &storage(1 << 20),
+            )
+            .expect("interval forms")
+        };
+        let cancel = Cancel::new();
+        let bounds = at(3, &cancel);
+        let wide = interval(-256, 256);
+        assert_eq!(
+            interval_contains(&wide, &Integer::from(-5_i64), &bounds),
+            Ok(true)
+        );
+        assert_eq!(
+            interval_contains(&interval(8, 256), &Integer::from(7_i64), &bounds),
+            Ok(false)
+        );
+        assert_eq!(
+            interval_contains(&wide, &Integer::from(9_i64), &bounds),
+            Err(Stop::ValueLimit {
+                limit: filament_exact::LimitKind::IntegerBits,
+                bound: 3,
+                needed: Needed::Exact(4),
+            })
+        );
+        cancel.cancel(CancelCause::Requested);
+        assert_eq!(
+            interval_contains(&wide, &Integer::from(9_i64), &bounds),
+            Err(Stop::Cancelled {
+                cause: CancelCause::Requested
+            })
+        );
     }
 
     /// A value at the caller's magnitude ceiling is admitted; one bit over is

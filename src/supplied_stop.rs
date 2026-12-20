@@ -16,8 +16,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use filament_exact::{
-    Bounds, CancelCause, Needed, NumericMembershipOperand, PhysicalStop, Stop, StorageBudget,
-    Value, ValueType,
+    Bounds, CancelCause, LimitKind, Needed, NumericMembershipOperand, PhysicalStop, Stop,
+    StorageBudget, Value, ValueType,
 };
 
 use crate::call::InputRefusal;
@@ -148,18 +148,21 @@ pub enum SuppliedLimitKind {
     /// B: one numeric operand's bit length, bounded per operand with no
     /// cumulative counter.
     NumericMagnitudeBits,
+    /// Another kernel value limit of the caller's bounds, named by the kernel.
+    Value(LimitKind),
 }
 
 impl SuppliedLimitKind {
     /// The caller field that raises this bound.
     #[must_use]
-    pub const fn field(self) -> &'static str {
+    pub fn field(self) -> &'static str {
         match self {
             Self::AdmissionWorkUnits => ADMISSION_WORK_UNITS,
             Self::ConversionWorkUnits => CONVERSION_WORK_UNITS,
             Self::ValueOccurrences => "value_occurrences",
             Self::ScaleExpansion => "scale_expansion",
             Self::NumericMagnitudeBits => NUMERIC_MAGNITUDE_BITS,
+            Self::Value(kind) => kind.as_str(),
         }
     }
 }
@@ -236,7 +239,7 @@ impl SuppliedNumericOperand {
 impl SuppliedLimit {
     /// The caller field that raises this bound.
     #[must_use]
-    pub const fn field(&self) -> &'static str {
+    pub fn field(&self) -> &'static str {
         self.limit_kind.field()
     }
 }
@@ -455,9 +458,9 @@ const fn event_of_part(part: MembershipPart) -> SuppliedEvent {
 /// A kernel stop as the supplied-phase cause that names it: cancellation
 /// keeps its cause, an allocator denial or a live-byte bound is `Storage`
 /// with the size in bytes, and an unrepresentable size is `Capacity`. A
-/// kernel value limit reached inside a helper is the numeric magnitude row.
+/// kernel value limit keeps the limit the kernel named and its needed size.
 fn cause_of_stop(stop: Stop, parameter: usize) -> SuppliedCause {
-    let bytes = |needed: Needed| match needed {
+    let amount = |needed: Needed| match needed {
         Needed::Exact(amount) | Needed::AtLeast(amount) => amount,
         Needed::Unrepresentable => u64::MAX,
     };
@@ -471,16 +474,27 @@ fn cause_of_stop(stop: Stop, parameter: usize) -> SuppliedCause {
             SuppliedCause::Storage(storage(u64::try_from(requested_bytes).unwrap_or(u64::MAX)))
         }
         Stop::Physical(PhysicalStop::WorkspaceLimit { requested, .. }) => {
-            SuppliedCause::Storage(storage(bytes(requested)))
+            SuppliedCause::Storage(storage(amount(requested)))
         }
         Stop::Physical(PhysicalStop::Capacity { requested }) => {
-            SuppliedCause::Capacity(storage(bytes(requested)))
+            SuppliedCause::Capacity(storage(amount(requested)))
         }
-        Stop::ValueLimit { bound, needed, .. } => SuppliedCause::Limit(SuppliedLimit {
-            limit_kind: SuppliedLimitKind::NumericMagnitudeBits,
+        Stop::ValueLimit {
+            limit,
+            bound,
+            needed,
+        } => SuppliedCause::Limit(SuppliedLimit {
+            limit_kind: match limit {
+                LimitKind::ValueOccurrences => SuppliedLimitKind::ValueOccurrences,
+                LimitKind::ScaleExpansion => SuppliedLimitKind::ScaleExpansion,
+                kind => SuppliedLimitKind::Value(kind),
+            },
             limit: bound,
-            next_charge: bytes(needed),
-            counter: AttemptedCount::Count(bytes(needed)),
+            next_charge: amount(needed),
+            counter: match needed {
+                Needed::Exact(amount) | Needed::AtLeast(amount) => AttemptedCount::Count(amount),
+                Needed::Unrepresentable => AttemptedCount::Overflow,
+            },
             operand: None,
         }),
         Stop::Semantic(_) => SuppliedCause::Input {
@@ -1069,6 +1083,52 @@ mod tests {
                 stop.context.locus.is_some(),
                 "the stop keeps the rooted locus of the failed event"
             );
+        }
+    }
+
+    /// FR-126-AC-10: a kernel value-limit stop keeps the limit the kernel
+    /// named, its bound and its needed size; none is reported as B.
+    #[trace("TC-925", "FR-126-AC-10")]
+    #[test]
+    fn kernel_value_limit_stops_name_their_own_limit() {
+        let run = run();
+        let at = locus(&run);
+        let kinds = LimitKind::ALL
+            .into_iter()
+            .chain([LimitKind::LiveOccurrences]);
+        for (index, kind) in kinds.enumerate() {
+            let bound = u64::try_from(index).expect("small index");
+            for (needed, counter) in [
+                (Needed::Exact(bound + 1), AttemptedCount::Count(bound + 1)),
+                (Needed::AtLeast(bound + 2), AttemptedCount::Count(bound + 2)),
+                (Needed::Unrepresentable, AttemptedCount::Overflow),
+            ] {
+                let error =
+                    BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Stopped {
+                        stop: Stop::ValueLimit {
+                            limit: kind,
+                            bound,
+                            needed,
+                        },
+                        locus: at,
+                    });
+                let stop = stop(run.bounded_failure_of(SuppliedPhase::Admission, 0, error));
+                let limit = stop.limit().expect("a value limit is a limit cause");
+                let expected_kind = match kind {
+                    LimitKind::ValueOccurrences => SuppliedLimitKind::ValueOccurrences,
+                    LimitKind::ScaleExpansion => SuppliedLimitKind::ScaleExpansion,
+                    other => SuppliedLimitKind::Value(other),
+                };
+                assert_eq!(limit.limit_kind, expected_kind, "{kind:?}");
+                assert_ne!(limit.limit_kind, SuppliedLimitKind::NumericMagnitudeBits);
+                assert_eq!(limit.field(), kind.as_str());
+                assert_eq!(limit.limit, bound);
+                assert_eq!(limit.counter, counter);
+                if let AttemptedCount::Count(amount) = counter {
+                    assert_eq!(limit.next_charge, amount);
+                }
+                assert_eq!(limit.operand, None);
+            }
         }
     }
 
