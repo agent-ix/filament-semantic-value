@@ -80,7 +80,7 @@ pub enum ValuePathSubject {
 }
 
 /// A typed FR-207 traversal step.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum ValuePathStep {
     /// A declared record field.
     Field(String),
@@ -97,7 +97,7 @@ pub enum ValuePathStep {
 }
 
 /// FSpec FR-207's complete typed runtime value path.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct RuntimeValuePath {
     /// The observation under which the value is read.
     pub observation: ObservationIdentity,

@@ -16,12 +16,13 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use filament_exact::{
-    Cancel, CancelCause, NumericMembershipOperand, NumericTypeEndpoint, Value, ValueType,
+    Bounds, CancelCause, LimitKind, Needed, NumericMembershipOperand, PhysicalStop, Stop,
+    StorageBudget, Value, ValueType,
 };
 
 use crate::call::InputRefusal;
 use crate::catalog::InternalFault;
-use crate::declaration::{StorageRequest, StorageUnit, TypeEnvironment};
+use crate::declaration::TypeEnvironment;
 use crate::supplied_membership::{
     BoundedSuppliedAdmissionError, DecimalMembershipOperand, InvalidMembershipCause,
     MembershipEvent, MembershipLocus, MembershipPart, MembershipPathArena, PathArenaCapacity,
@@ -139,8 +140,6 @@ pub enum SuppliedLimitKind {
     AdmissionWorkUnits,
     /// H: cumulative conversion helper events.
     ConversionWorkUnits,
-    /// FR-098's converted nodes C, bounded by `work_units`.
-    WorkUnits,
     /// The semantic occurrence count, bounded by `value_occurrences`.
     ValueOccurrences,
     /// A decimal quantity magnitude's power-of-ten expansion, bounded by
@@ -149,19 +148,21 @@ pub enum SuppliedLimitKind {
     /// B: one numeric operand's bit length, bounded per operand with no
     /// cumulative counter.
     NumericMagnitudeBits,
+    /// Another kernel value limit of the caller's bounds, named by the kernel.
+    Value(LimitKind),
 }
 
 impl SuppliedLimitKind {
     /// The caller field that raises this bound.
     #[must_use]
-    pub const fn field(self) -> &'static str {
+    pub fn field(self) -> &'static str {
         match self {
             Self::AdmissionWorkUnits => ADMISSION_WORK_UNITS,
             Self::ConversionWorkUnits => CONVERSION_WORK_UNITS,
-            Self::WorkUnits => "work_units",
             Self::ValueOccurrences => "value_occurrences",
             Self::ScaleExpansion => "scale_expansion",
             Self::NumericMagnitudeBits => NUMERIC_MAGNITUDE_BITS,
+            Self::Value(kind) => kind.as_str(),
         }
     }
 }
@@ -198,8 +199,6 @@ pub struct SuppliedLimit {
 pub enum SuppliedNumericOperand {
     /// An operand of one value-in-domain comparison.
     Value(NumericMembershipOperand),
-    /// An endpoint of one type-link comparison.
-    TypeLink(NumericTypeEndpoint),
     /// An operand of one Decimal value-in-domain comparison.
     Decimal(DecimalMembershipOperand),
     /// A bound of one retained `BoundedQuantity` type-link comparison.
@@ -233,40 +232,6 @@ impl SuppliedNumericOperand {
                 DecimalMembershipOperand::Lower => "lower",
                 DecimalMembershipOperand::Upper => "upper",
             },
-            Self::TypeLink(endpoint) => match endpoint {
-                NumericTypeEndpoint::IntegerExpectedLower => "type-link-expected-lower",
-                NumericTypeEndpoint::IntegerExpectedUpper => "type-link-expected-upper",
-                NumericTypeEndpoint::IntegerActualLower => "type-link-actual-lower",
-                NumericTypeEndpoint::IntegerActualUpper => "type-link-actual-upper",
-                NumericTypeEndpoint::RationalExpectedNumeratorLower => {
-                    "type-link-expected-lower-numerator"
-                }
-                NumericTypeEndpoint::RationalExpectedNumeratorUpper => {
-                    "type-link-expected-upper-numerator"
-                }
-                NumericTypeEndpoint::RationalExpectedDenominatorLower => {
-                    "type-link-expected-lower-denominator"
-                }
-                NumericTypeEndpoint::RationalExpectedDenominatorUpper => {
-                    "type-link-expected-upper-denominator"
-                }
-                NumericTypeEndpoint::RationalActualNumeratorLower => {
-                    "type-link-actual-lower-numerator"
-                }
-                NumericTypeEndpoint::RationalActualNumeratorUpper => {
-                    "type-link-actual-upper-numerator"
-                }
-                NumericTypeEndpoint::RationalActualDenominatorLower => {
-                    "type-link-actual-lower-denominator"
-                }
-                NumericTypeEndpoint::RationalActualDenominatorUpper => {
-                    "type-link-actual-upper-denominator"
-                }
-                NumericTypeEndpoint::DecimalExpectedLower => "type-link-expected-lower-coefficient",
-                NumericTypeEndpoint::DecimalExpectedUpper => "type-link-expected-upper-coefficient",
-                NumericTypeEndpoint::DecimalActualLower => "type-link-actual-lower-coefficient",
-                NumericTypeEndpoint::DecimalActualUpper => "type-link-actual-upper-coefficient",
-            },
         }
     }
 }
@@ -274,7 +239,7 @@ impl SuppliedNumericOperand {
 impl SuppliedLimit {
     /// The caller field that raises this bound.
     #[must_use]
-    pub const fn field(&self) -> &'static str {
+    pub fn field(&self) -> &'static str {
         self.limit_kind.field()
     }
 }
@@ -284,13 +249,8 @@ impl SuppliedLimit {
 pub enum SuppliedStorageUnit {
     /// Native bytes.
     Bytes,
-    /// Additional collection elements.
-    AdditionalElements,
     /// Distinct path-arena identifiers.
     ArenaIdentifiers,
-    /// Magnitude bits of the largest Decimal operand whose scratch layout
-    /// could not be represented.
-    MagnitudeBits,
 }
 
 /// The measured request of a storage or capacity stop, in its native unit.
@@ -495,13 +455,51 @@ const fn event_of_part(part: MembershipPart) -> SuppliedEvent {
     }
 }
 
-/// The measured storage request of a denied or overflowing reservation.
-fn storage_of_request(request: StorageRequest) -> SuppliedStorage {
-    SuppliedStorage {
-        requested: u64::try_from(request.amount()).unwrap_or(u64::MAX),
-        unit: match request.unit() {
-            StorageUnit::Bytes => SuppliedStorageUnit::Bytes,
-            StorageUnit::AdditionalElements => SuppliedStorageUnit::AdditionalElements,
+/// A kernel stop as the supplied-phase cause that names it: cancellation
+/// keeps its cause, an allocator denial or a live-byte bound is `Storage`
+/// with the size in bytes, and an unrepresentable size is `Capacity`. A
+/// kernel value limit keeps the limit the kernel named and its needed size.
+fn cause_of_stop(stop: Stop, parameter: usize) -> SuppliedCause {
+    let amount = |needed: Needed| match needed {
+        Needed::Exact(amount) | Needed::AtLeast(amount) => amount,
+        Needed::Unrepresentable => u64::MAX,
+    };
+    let storage = |requested| SuppliedStorage {
+        requested,
+        unit: SuppliedStorageUnit::Bytes,
+    };
+    match stop {
+        Stop::Cancelled { cause } => SuppliedCause::Cancelled(cause),
+        Stop::Physical(PhysicalStop::Allocation { requested_bytes }) => {
+            SuppliedCause::Storage(storage(u64::try_from(requested_bytes).unwrap_or(u64::MAX)))
+        }
+        Stop::Physical(PhysicalStop::WorkspaceLimit { requested, .. }) => {
+            SuppliedCause::Storage(storage(amount(requested)))
+        }
+        Stop::Physical(PhysicalStop::Capacity { requested }) => {
+            SuppliedCause::Capacity(storage(amount(requested)))
+        }
+        Stop::ValueLimit {
+            limit,
+            bound,
+            needed,
+        } => SuppliedCause::Limit(SuppliedLimit {
+            limit_kind: match limit {
+                LimitKind::ValueOccurrences => SuppliedLimitKind::ValueOccurrences,
+                LimitKind::ScaleExpansion => SuppliedLimitKind::ScaleExpansion,
+                kind => SuppliedLimitKind::Value(kind),
+            },
+            limit: bound,
+            next_charge: amount(needed),
+            counter: match needed {
+                Needed::Exact(amount) | Needed::AtLeast(amount) => AttemptedCount::Count(amount),
+                Needed::Unrepresentable => AttemptedCount::Overflow,
+            },
+            operand: None,
+        }),
+        Stop::Semantic(_) => SuppliedCause::Input {
+            refusal: InputRefusal::WrongValueKind { parameter },
+            membership: None,
         },
     }
 }
@@ -515,8 +513,8 @@ fn storage_of_arena(capacity: PathArenaCapacity) -> SuppliedStorage {
     }
 }
 
-/// Both phase budgets, the rooted-path arena and the original [`Cancel`] of
-/// one supplied invocation (FR-277). One run covers every supplied argument
+/// Both phase budgets, the rooted-path arena and the caller's bounds and
+/// storage budget of one supplied invocation (FR-277). One run covers every supplied argument
 /// and nested helper: nothing resets between arguments, and the handle is
 /// never replaced.
 #[derive(Debug)]
@@ -525,36 +523,29 @@ pub struct SuppliedRun {
     admission: SuppliedMembershipBudget,
     conversion: SuppliedMembershipBudget,
     arena: MembershipPathArena,
-    cancel: Cancel,
+    bounds: Bounds,
+    storage: StorageBudget,
     stopped: Option<SuppliedFailure>,
-    #[cfg(feature = "test-support")]
-    permit: Option<ReservationPermit>,
-}
-
-/// The test-only answer to each measured admission reservation.
-#[cfg(feature = "test-support")]
-struct ReservationPermit(Box<dyn Fn(StorageRequest) -> bool>);
-
-#[cfg(feature = "test-support")]
-impl core::fmt::Debug for ReservationPermit {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("ReservationPermit")
-    }
 }
 
 impl SuppliedRun {
-    /// A run at `limits` over the caller's original `cancel`.
+    /// A run at `limits` over the caller's `bounds` and `storage` budget.
     ///
     /// # Errors
     ///
     /// A capacity stop when the process has no path-arena identifier left.
-    pub fn new(limits: SuppliedLimits, cancel: Cancel) -> Result<Self, Box<SuppliedStop>> {
-        Self::with_arena(limits, cancel, MembershipPathArena::new())
+    pub fn new(
+        limits: SuppliedLimits,
+        bounds: Bounds,
+        storage: StorageBudget,
+    ) -> Result<Self, Box<SuppliedStop>> {
+        Self::with_arena(limits, bounds, storage, MembershipPathArena::new())
     }
 
     fn with_arena(
         limits: SuppliedLimits,
-        cancel: Cancel,
+        bounds: Bounds,
+        storage: StorageBudget,
         arena: Result<MembershipPathArena, PathArenaCapacity>,
     ) -> Result<Self, Box<SuppliedStop>> {
         let arena = arena.map_err(|capacity| {
@@ -574,25 +565,10 @@ impl SuppliedRun {
             admission: SuppliedMembershipBudget::new(limits.admission_work_units),
             conversion: SuppliedMembershipBudget::new(limits.conversion_work_units),
             arena,
-            cancel,
+            bounds,
+            storage,
             stopped: None,
-            #[cfg(feature = "test-support")]
-            permit: None,
         })
-    }
-
-    /// Answer every admission reservation with `permit` instead of the global
-    /// reservations: a `false` answer is a denied reservation. Public only
-    /// under `test-support`; the production path always uses the global
-    /// reservations.
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn with_reservation_permit(
-        mut self,
-        permit: impl Fn(StorageRequest) -> bool + 'static,
-    ) -> Self {
-        self.permit = Some(ReservationPermit(Box::new(permit)));
-        self
     }
 
     /// B: the numeric magnitude bound every Integer and Rational operand of
@@ -649,10 +625,16 @@ impl SuppliedRun {
         failure
     }
 
-    /// The original cancellation handle.
+    /// The caller's bounds, which carry the original cancellation handle.
     #[must_use]
-    pub const fn cancel(&self) -> &Cancel {
-        &self.cancel
+    pub const fn bounds(&self) -> &Bounds {
+        &self.bounds
+    }
+
+    /// The caller's storage budget.
+    #[must_use]
+    pub const fn storage(&self) -> &StorageBudget {
+        &self.storage
     }
 
     /// A's successful cumulative spend.
@@ -696,15 +678,14 @@ impl SuppliedRun {
             path: self.arena.root(parameter),
             part: MembershipPart::Value,
         };
-        let cancel = self.cancel.clone();
         let result = {
             let Self {
                 admission,
                 conversion,
                 arena,
                 numeric_magnitude_bits,
-                #[cfg(feature = "test-support")]
-                permit,
+                bounds,
+                storage,
                 ..
             } = self;
             let numeric_magnitude_bits = *numeric_magnitude_bits;
@@ -712,39 +693,14 @@ impl SuppliedRun {
                 SuppliedPhase::Admission => admission,
                 SuppliedPhase::Conversion => conversion,
             };
-            #[cfg(feature = "test-support")]
-            let injected = permit.as_ref();
-            #[cfg(feature = "test-support")]
-            if let Some(ReservationPermit(permit)) = injected {
-                types.admit_supplied_bounded_numeric_with_reservation::<InvalidMembershipCause>(
-                    expected,
-                    value,
-                    arena,
-                    at,
-                    budget,
-                    &cancel,
-                    numeric_magnitude_bits,
-                    permit,
-                )
-            } else {
-                types.admit_supplied_bounded_numeric::<InvalidMembershipCause>(
-                    expected,
-                    value,
-                    arena,
-                    at,
-                    budget,
-                    &cancel,
-                    numeric_magnitude_bits,
-                )
-            }
-            #[cfg(not(feature = "test-support"))]
             types.admit_supplied_bounded_numeric::<InvalidMembershipCause>(
                 expected,
                 value,
                 arena,
                 at,
                 budget,
-                &cancel,
+                bounds,
+                storage,
                 numeric_magnitude_bits,
             )
         };
@@ -792,31 +748,6 @@ impl SuppliedRun {
                 measured_bits,
                 locus,
             ),
-            BoundedSuppliedAdmissionError::DecimalCapacity {
-                magnitude_bits,
-                locus,
-            } => self.storage_stop(
-                phase,
-                parameter,
-                locus,
-                SuppliedCause::Capacity(SuppliedStorage {
-                    requested: magnitude_bits,
-                    unit: SuppliedStorageUnit::MagnitudeBits,
-                }),
-            ),
-            BoundedSuppliedAdmissionError::DecimalAllocation {
-                layout_bytes,
-                locus,
-                ..
-            } => self.storage_stop(
-                phase,
-                parameter,
-                locus,
-                SuppliedCause::Storage(SuppliedStorage {
-                    requested: u64::try_from(layout_bytes).unwrap_or(u64::MAX),
-                    unit: SuppliedStorageUnit::Bytes,
-                }),
-            ),
             BoundedSuppliedAdmissionError::QuantityBoundSize {
                 endpoint,
                 measured_bits,
@@ -830,24 +761,11 @@ impl SuppliedRun {
                 measured_bits,
                 locus,
             ),
-            BoundedSuppliedAdmissionError::NumericTypeSize {
-                position,
-                measured_bits,
-                locus,
-                ..
-            } => self.magnitude_stop(
-                phase,
-                parameter,
-                SuppliedEvent::TypeComparison,
-                SuppliedNumericOperand::TypeLink(position),
-                measured_bits,
-                locus,
-            ),
         }
     }
 
     /// Charge one FSL-owned conversion event to the conversion budget before
-    /// its work, polling the original [`Cancel`].
+    /// its work, polling the original [`filament_exact::Cancel`].
     ///
     /// # Errors
     ///
@@ -867,7 +785,6 @@ impl SuppliedRun {
             path: self.arena.root(parameter),
             part: MembershipPart::Value,
         };
-        let cancel = self.cancel.clone();
         let spent = self.conversion.spent();
         let ceiling = self.conversion.ceiling();
         let context = |consumed| SuppliedContext {
@@ -879,20 +796,18 @@ impl SuppliedRun {
         };
         let charged = self
             .conversion
-            .charge::<InvalidMembershipCause>(MembershipEvent::ValueVisit, at, &cancel)
+            .charge::<InvalidMembershipCause>(MembershipEvent::ValueVisit, at, &self.bounds)
             .map_err(|error| {
                 Box::new(match error {
-                    SuppliedAdmissionError::Cancelled { cause, spent, .. } => SuppliedStop {
+                    SuppliedAdmissionError::Stopped { stop, .. } => SuppliedStop {
                         context: context(spent),
-                        cause: SuppliedCause::Cancelled(cause),
+                        cause: cause_of_stop(stop, parameter),
                     },
                     // `charge` produces only a limit or a cancellation; any
                     // other reply is read as the limit it can only mean.
                     SuppliedAdmissionError::Limit { .. }
                     | SuppliedAdmissionError::Invalid { .. }
-                    | SuppliedAdmissionError::UnsupportedHelper { .. }
-                    | SuppliedAdmissionError::Allocation { .. }
-                    | SuppliedAdmissionError::Capacity { .. } => SuppliedStop {
+                    | SuppliedAdmissionError::UnsupportedHelper { .. } => SuppliedStop {
                         context: context(spent),
                         cause: SuppliedCause::Limit(SuppliedLimit {
                             limit_kind: SuppliedLimitKind::ConversionWorkUnits,
@@ -922,7 +837,7 @@ impl SuppliedRun {
         phase: SuppliedPhase,
         parameter: usize,
     ) -> Result<(), SuppliedFailure> {
-        let Some(cause) = self.cancel.cause() else {
+        let Err(stop) = self.bounds.poll() else {
             return Ok(());
         };
         let stop = SuppliedStop {
@@ -933,7 +848,7 @@ impl SuppliedRun {
                 locus: None,
                 consumed: self.spent(phase),
             },
-            cause: SuppliedCause::Cancelled(cause),
+            cause: cause_of_stop(stop, parameter),
         };
         Err(self.remember(SuppliedFailure::from(stop)))
     }
@@ -975,28 +890,6 @@ impl SuppliedRun {
                 counter: AttemptedCount::Count(measured_bits),
                 operand: Some(operand),
             }),
-        }
-        .into()
-    }
-
-    /// A Decimal helper's storage or capacity stop at the value visit that
-    /// requested it.
-    fn storage_stop(
-        &self,
-        phase: SuppliedPhase,
-        parameter: usize,
-        locus: MembershipLocus,
-        cause: SuppliedCause,
-    ) -> SuppliedFailure {
-        SuppliedStop {
-            context: SuppliedContext {
-                phase,
-                parameter: Some(parameter),
-                event: Some(SuppliedEvent::ValueVisit),
-                locus: self.locus_of(locus),
-                consumed: self.spent(phase),
-            },
-            cause,
         }
         .into()
     }
@@ -1053,24 +946,9 @@ impl SuppliedRun {
                 }),
             }
             .into(),
-            SuppliedAdmissionError::Cancelled {
-                cause,
-                spent,
-                event,
-                locus,
-            } => SuppliedStop {
-                context: context(Some(event_of_membership(event)), locus, spent),
-                cause: SuppliedCause::Cancelled(cause),
-            }
-            .into(),
-            SuppliedAdmissionError::Allocation { request, locus } => SuppliedStop {
+            SuppliedAdmissionError::Stopped { stop, locus } => SuppliedStop {
                 context: context(Some(event_of_part(locus.part)), locus, spent),
-                cause: SuppliedCause::Storage(storage_of_request(request)),
-            }
-            .into(),
-            SuppliedAdmissionError::Capacity { request, locus } => SuppliedStop {
-                context: context(Some(event_of_part(locus.part)), locus, spent),
-                cause: SuppliedCause::Capacity(storage_of_request(request)),
+                cause: cause_of_stop(stop, parameter),
             }
             .into(),
         }
@@ -1084,8 +962,26 @@ mod tests {
     use super::*;
     use ix_trace_rs::trace;
 
+    fn test_limits() -> filament_exact::ValueLimits {
+        filament_exact::ValueLimits {
+            integer_bits: u64::MAX,
+            decimal_digits: u64::MAX,
+            scale_expansion: u64::MAX,
+            text_input_bytes: u64::MAX,
+            text_scalars: u64::MAX,
+            normalized_scalars: u64::MAX,
+            unit_edges: u64::MAX,
+            value_occurrences: u64::MAX,
+        }
+    }
+
     fn run() -> SuppliedRun {
-        SuppliedRun::new(SuppliedLimits::default(), Cancel::new()).expect("the run")
+        SuppliedRun::new(
+            SuppliedLimits::default(),
+            Bounds::new(test_limits(), filament_exact::Cancel::new()),
+            StorageBudget::new(filament_exact::StorageClass::Workspace, u64::MAX),
+        )
+        .expect("the run")
     }
 
     fn locus(run: &SuppliedRun) -> MembershipLocus {
@@ -1109,7 +1005,8 @@ mod tests {
         let counter = AtomicUsize::new(usize::MAX);
         let failure = SuppliedRun::with_arena(
             SuppliedLimits::default(),
-            Cancel::new(),
+            Bounds::new(test_limits(), filament_exact::Cancel::new()),
+            StorageBudget::new(filament_exact::StorageClass::Workspace, u64::MAX),
             MembershipPathArena::new_with_test_counter(&counter),
         )
         .expect_err("no supplied run can exist without a path arena");
@@ -1132,67 +1029,137 @@ mod tests {
         );
     }
 
-    /// FR-126-AC-9: every storage-bearing arm of FSV's bounded
-    /// admission error maps to its own typed cause: an allocator denial is
-    /// `Storage`, a size that cannot be represented is `Capacity`, and neither
-    /// is a type refusal or a limit.
-    #[trace("TC-925", "FR-126-AC-9")]
+    /// FR-126-AC-9: every storage-bearing kernel stop maps to its own typed
+    /// cause in bytes: an allocator denial or a live-byte bound is `Storage`,
+    /// a size that cannot be represented is `Capacity`, cancellation keeps
+    /// its cause, and none is a type refusal or a limit.
+    #[trace("TC-925", "FR-126-AC-9", "FR-109-AC-8")]
     #[test]
-    fn storage_and_capacity_arms_map_to_their_own_typed_causes() {
-        let request = StorageRequest::new(usize::MAX, StorageUnit::AdditionalElements);
+    fn storage_and_capacity_stops_map_to_their_own_typed_causes() {
         let run = run();
         let at = locus(&run);
+        let bytes = SuppliedStorage {
+            requested: 64,
+            unit: SuppliedStorageUnit::Bytes,
+        };
         let cases = [
             (
-                BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Allocation {
-                    request,
-                    locus: at,
+                Stop::Physical(PhysicalStop::Allocation {
+                    requested_bytes: 64,
                 }),
-                false,
-                SuppliedStorageUnit::AdditionalElements,
+                SuppliedCause::Storage(bytes),
             ),
             (
-                BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Capacity {
-                    request,
-                    locus: at,
+                Stop::Physical(PhysicalStop::WorkspaceLimit {
+                    class: filament_exact::StorageClass::Workspace,
+                    bound: 8,
+                    requested: Needed::Exact(64),
                 }),
-                true,
-                SuppliedStorageUnit::AdditionalElements,
+                SuppliedCause::Storage(bytes),
             ),
             (
-                BoundedSuppliedAdmissionError::DecimalAllocation {
-                    additional_elements: 3,
-                    element_width: 4,
-                    layout_bytes: 12,
-                    locus: at,
-                },
-                false,
-                SuppliedStorageUnit::Bytes,
+                Stop::Physical(PhysicalStop::Capacity {
+                    requested: Needed::Exact(64),
+                }),
+                SuppliedCause::Capacity(bytes),
             ),
             (
-                BoundedSuppliedAdmissionError::DecimalCapacity {
-                    magnitude_bits: 77,
-                    locus: at,
+                Stop::Cancelled {
+                    cause: CancelCause::Deadline,
                 },
-                true,
-                SuppliedStorageUnit::MagnitudeBits,
+                SuppliedCause::Cancelled(CancelCause::Deadline),
             ),
         ];
-        for (error, capacity, unit) in cases {
+        for (kernel, expected) in cases {
+            let error = BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Stopped {
+                stop: kernel,
+                locus: at,
+            });
             let stop = stop(run.bounded_failure_of(SuppliedPhase::Admission, 0, error));
-            let (SuppliedCause::Storage(storage) | SuppliedCause::Capacity(storage)) = &stop.cause
-            else {
-                panic!("a storage-bearing cause, got {:?}", stop.cause);
-            };
-            assert_eq!(
-                matches!(stop.cause, SuppliedCause::Capacity(_)),
-                capacity,
-                "{error:?}"
-            );
-            assert_eq!(storage.unit, unit);
+            assert_eq!(stop.cause, expected);
             assert!(stop.limit().is_none());
             assert_eq!(stop.context.consumed, 0);
+            assert!(
+                stop.context.locus.is_some(),
+                "the stop keeps the rooted locus of the failed event"
+            );
         }
+    }
+
+    /// FR-126-AC-10: a kernel value-limit stop keeps the limit the kernel
+    /// named, its bound and its needed size; none is reported as B.
+    #[trace("TC-925", "FR-126-AC-10")]
+    #[test]
+    fn kernel_value_limit_stops_name_their_own_limit() {
+        let run = run();
+        let at = locus(&run);
+        let kinds = LimitKind::ALL
+            .into_iter()
+            .chain([LimitKind::LiveOccurrences]);
+        for (index, kind) in kinds.enumerate() {
+            let bound = u64::try_from(index).expect("small index");
+            for (needed, counter) in [
+                (Needed::Exact(bound + 1), AttemptedCount::Count(bound + 1)),
+                (Needed::AtLeast(bound + 2), AttemptedCount::Count(bound + 2)),
+                (Needed::Unrepresentable, AttemptedCount::Overflow),
+            ] {
+                let error =
+                    BoundedSuppliedAdmissionError::Admission(SuppliedAdmissionError::Stopped {
+                        stop: Stop::ValueLimit {
+                            limit: kind,
+                            bound,
+                            needed,
+                        },
+                        locus: at,
+                    });
+                let stop = stop(run.bounded_failure_of(SuppliedPhase::Admission, 0, error));
+                let limit = stop.limit().expect("a value limit is a limit cause");
+                let expected_kind = match kind {
+                    LimitKind::ValueOccurrences => SuppliedLimitKind::ValueOccurrences,
+                    LimitKind::ScaleExpansion => SuppliedLimitKind::ScaleExpansion,
+                    other => SuppliedLimitKind::Value(other),
+                };
+                assert_eq!(limit.limit_kind, expected_kind, "{kind:?}");
+                assert_ne!(limit.limit_kind, SuppliedLimitKind::NumericMagnitudeBits);
+                assert_eq!(limit.field(), kind.as_str());
+                assert_eq!(limit.limit, bound);
+                assert_eq!(limit.counter, counter);
+                if let AttemptedCount::Count(amount) = counter {
+                    assert_eq!(limit.next_charge, amount);
+                }
+                assert_eq!(limit.operand, None);
+            }
+        }
+    }
+
+    /// The conversion charge reports a tripped handle as its cancellation
+    /// cause, not as the conversion limit.
+    #[trace("TC-925", "FR-126-AC-9")]
+    #[test]
+    fn conversion_charge_reports_cancellation_not_a_limit() {
+        let cancel = filament_exact::Cancel::new();
+        let mut run = SuppliedRun::new(
+            SuppliedLimits::default(),
+            Bounds::new(test_limits(), cancel.clone()),
+            StorageBudget::new(filament_exact::StorageClass::Workspace, u64::MAX),
+        )
+        .expect("the run");
+        cancel.cancel(CancelCause::Requested);
+        let failure = run
+            .charge_conversion(
+                0,
+                SuppliedEvent::ValueVisit,
+                SuppliedLocus::Membership {
+                    argument: 0,
+                    steps_from_leaf: Vec::new(),
+                    part: MembershipPart::Value,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure.cause,
+            SuppliedCause::Cancelled(CancelCause::Requested)
+        );
     }
 
     /// FR-126-AC-8: the defaults are A = H = 16777216 and B = 4096, and each

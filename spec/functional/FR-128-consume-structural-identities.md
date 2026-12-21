@@ -38,7 +38,7 @@ no-minting boundary is [FR-060](./FR-060-the-crate-mints-no-identity.md).
 3. **No byte bridge.** The crate SHALL not index a unit or dimension by `[u8; 32]`, call
    `NodeKey::as_bytes`, use `NODE_KEY_DOMAIN` or `COMPOUND_UNIT_DOMAIN`, or rebuild a typed
    identity from constituent bytes. When a referenced node is malformed or absent, the crate SHALL
-   retain the existing typed refusal and charge order.
+   retain the existing typed refusal and order.
 
 ## Acceptance Criteria
 
@@ -46,9 +46,9 @@ no-minting boundary is [FR-060](./FR-060-the-crate-mints-no-identity.md).
 |----|----------|--------------|
 | FR-128-AC-1 | Two admitted `NodeKey` values that differ only by package, path or ordinal remain distinct in dimension, unit, composite and enum lookups; an absent target keeps the existing missing-node refusal rather than resolving to a similarly named node. | Test |
 | FR-128-AC-2 | Two admitted `EffectiveId` values that differ only by owner chain or original declaration key remain distinct in model-object lookup, conformance and reference checks; the unknown or foreign identity retains its typed refusal. | Test |
-| FR-128-AC-3 | Unit lookup and quantity handoff preserve the declared `UnitId::Declared(r)` arm and the compound `UnitId::Compound([(r, 1)])` arm as unequal even though both carry the same admitted root node `r`; the declared arm orders first, compound terms remain in admitted canonical order, the 16 MiB bounded handoff refusal of FR-124-AC-4 remains, and the result and meter behavior of two-step conversion stay unchanged. | Test |
+| FR-128-AC-3 | Unit lookup and quantity handoff preserve the declared `UnitId::Declared(r)` arm and the compound `UnitId::Compound([(r, 1)])` arm as unequal even though both carry the same admitted root node `r`; the declared arm orders first, compound terms remain in admitted canonical order, the 16 MiB bounded handoff refusal of FR-124-AC-4 remains, and the result of two-step conversion stays unchanged. | Test |
 | FR-128-AC-4 | Source inspection finds no `NodeKey::as_bytes`, `[u8; 32]` identity index, digest-domain constant, fixed digest oracle or structural-to-digest bridge in production unit, quantity, semantic-node, declaration or enumeration code. | Inspection |
-| FR-128-AC-5 | For a malformed or missing dimension or unit reference, the first typed structural refusal and the charge count match the corresponding pre-migration behavior; no candidate is selected by partial structural identity. | Test |
+| FR-128-AC-5 | For a malformed or missing dimension or unit reference, the first typed structural refusal matches the corresponding pre-migration behavior; no candidate is selected by partial structural identity. | Test |
 
 ## Dependencies
 

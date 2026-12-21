@@ -1,16 +1,16 @@
 ---
 id: TC-931
-title: "Dimension equivalence preserves exact values, identities and meter boundaries"
+title: "Dimension equivalence preserves exact values, identities and limit boundaries"
 type: TC
 relationships:
   - target: ix://agent-ix/filament-semantic-value/FR-134
     type: verifies
 ---
-# TC-931: Dimension equivalence preserves exact values, identities and meter boundaries
+# TC-931: Dimension equivalence preserves exact values, identities and limit boundaries
 
 ## Description
 
-Verify [FR-134](../functional/FR-134-meter-dimension-equivalence-through-the-unit-graph.md)
+Verify [FR-134](../functional/FR-134-dimension-equivalence-through-the-unit-graph.md)
 using FSV's public graph, unit-table and quantity APIs. Construct structural
 keys whose ordering makes Time the class representative, and a Time root `s`,
 unit `ms = s/1000`, Beat root `beat`, unit `bar = 4 beat`, and a third member
@@ -25,10 +25,8 @@ root `pulse`. Use exact rational scales, not floating-point tolerances.
 2. Run exact beat-to-second, second-to-beat and bar-to-millisecond conversions,
    then a separate Beat scale-one class. Check the exact values and both
    members returned by `Conversion::identified_quantity` (AC-2).
-3. Observe named charge points through the existing meter injection seam for
-   conversions Beat-to-Time, Beat-to-Pulse, and bar-to-ms, in both directions.
-   Check one, two and three total traversed edges respectively, all edge
-   charges before rational events, and forward multiply/add versus reverse
+3. Observe the rational events for conversions Beat-to-Time, Beat-to-Pulse, and bar-to-ms, in both directions.
+   Check one, two and three total traversed edges respectively, the edge count checked before rational events, and forward multiply/add versus reverse
    subtract/divide events. Include a scale-one identification edge (AC-3).
 4. Evaluate `6 s / 3 beat` and `6 s / (3/4 s)`, compare their magnitude `8`
    and empty compound terms. Compare products and powers formed from the two
@@ -40,13 +38,9 @@ root `pulse`. Use exact rational scales, not floating-point tolerances.
    `beat` with scale one and offset two: exact `1 shifted -> 3/4 s` must still
    complete via its ordinary affine edge and the zero-offset class edge
    (AC-5).
-6. Starting from a successful conversion's measured schedule, reduce work,
-   unit-edge, integer-bit, occurrence and result ceilings at their individual
-   boundaries. Inject denial at identity-read, edge, rational-arithmetic,
-   target-domain and result-retain. Compare the returned record and counters
-   with the attempted charge and assert absence of a completed conversion.
+6. Starting from a successful conversion, reduce the unit-edge, integer-bit and occurrence ceilings at their individual boundaries and pre-cancel the handle. Compare the returned `Stop` with the limit reached and assert absence of a completed conversion.
    Compare an empty overlay's existing same-dimension conversion with the
-   original graph's result and schedule (AC-6).
+   original graph's result (AC-6).
 7. Compare graph and table nominal preimages before and after projection,
    along with `dimension_node()` and declared unit ids. Check representative
    compound terms, combined and cancelled exponents, and declared/compound
@@ -64,14 +58,13 @@ root `pulse`. Use exact rational scales, not floating-point tolerances.
 ## Expected Results
 
 - Overlay refusals match the named cause/key and leave the original graph
-  unchanged. The successful star graph charges its actual projected edges,
+  unchanged. The successful star graph traverses its actual projected edges,
   independently of the number of equivalence declarations used by the caller.
 - Exact scalar and compound values, requested target units and structural
   identities match the independent rational and root-term expectations.
-- Distinct-unit and incompatible-dimension refusals occur before charging;
+- Distinct-unit and incompatible-dimension refusals occur before any edge is checked;
   ordinary affine conversion remains valid, while affine arithmetic refuses.
-- Every denied charge preserves its atomic accounting record and returns no
-  completed result. No FSL-specific callback or unmetered runtime arithmetic
+- Every stop returns the kernel `Stop` and no completed result. No FSL-specific callback or unchecked runtime arithmetic
   is needed to obtain any expected value.
 - Source/package admission and BareWorld source-to-result tests remain the
   FSL lane's separate acceptance evidence for QSL-2734.

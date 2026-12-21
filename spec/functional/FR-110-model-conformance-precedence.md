@@ -48,8 +48,8 @@ retain strict declaration checking.
    existence and cycles, `redefines` target existence and proper ancestry,
    undominated redefinition conflicts, and duplicate names among distinct
    flattened fields that do not redefine one another. It SHALL check
-   ancestor-step limits, work limits, storage failures, and cancellation at
-   their existing checkpoints. It SHALL preserve the established typed
+   ancestor-step limits, storage failures, and cancellation at
+   every poll point. It SHALL preserve the established typed
    cause, bound/counter or measured reservation request, and locus where
    one exists. An invalid or ambiguous member SHALL NOT become available
    through a staged query.
@@ -86,7 +86,7 @@ retain strict declaration checking.
    the caller-side precondition: it follows all required variance and
    refinement checks after actual checked clause and fact admission, every
    owning writer lineage, the all-model conformance barrier, and full
-   failure collection under the same meter. Any FSV
+   failure collection under the same bounds. Any FSV
    declaration or resource failure reached during completion SHALL retain its
    original typed result. FSV SHALL NOT treat the FSL verdict as permission
    to skip effective-slot, lineage, name, or value-type safety checks.
@@ -107,8 +107,8 @@ retain strict declaration checking.
    evaluation before completion. FSV's restricted pending reads in step 3 SHALL
    leave the state pending and SHALL NOT mint a proof or substitute a synthetic
    clause for FSL's checked source. The existing
-   `new`, `bounded`, and `bounded_with_cancel` entry points SHALL retain
-   strict admission and their observable refusal behavior for direct FSV
+   `bounded` entry point SHALL retain
+   strict admission and its observable refusal behavior for direct FSV
    callers. FSV SHALL use one admission implementation and one effective
    attribute algorithm for both paths. No public path from the pending
    state SHALL bypass FSV's final safety checks. FSV SHALL share the same
@@ -120,9 +120,9 @@ retain strict declaration checking.
 | ID | Criteria | Verification |
 | --- | --- | --- |
 | FR-110-AC-1 | Given a structurally valid model-derived redefinition whose complete FSL conformance stage refuses variance, multiplicity, or refinement after checked facts and all-model barriers, FSL returns its collected conformance refusal and abandons FSV's pending admission before FSV reports `RedefinitionWidens`; no completed FSV environment or attribute can be observed. FSV needs no FSL failure payload to abandon admission. | Test |
-| FR-110-AC-2 | Given an unknown member type, a composite or supertype cycle, a missing supertype, an invalid `redefines` target, an undominated redefinition conflict, a duplicate name on unrelated flattened fields, exhausted `ancestor_steps` or `work_units`, or cancellation at an existing charge checkpoint, staged FSV admission stops with its established typed structural or resource failure before FSL's later conformance verdict. No ambiguous member or completed environment is exposed, and the exact bound/counter and cancellation handle are retained. | Test |
-| FR-110-AC-3 | Given FSL acceptance for the identical model declaration set, effective attribute lookup and reference admission become available only after FSV completion and before dispatch finalization or public checked-graph sealing, with the same slot and lineage result and work accounting as strict admission of a valid set. If completion refuses or runs out of resources, no partial environment escapes. | Test |
-| FR-110-AC-4 | Direct calls to `new`, `bounded`, and `bounded_with_cancel` still refuse an invalid redefinition target, undominated conflict, widening, and duplicate effective name with their existing FSV causes, and admit a valid redefinition with its existing effective attributes. No path from a pending result can expose a completed environment without FSV's final safety checks. | Test |
+| FR-110-AC-2 | Given an unknown member type, a composite or supertype cycle, a missing supertype, an invalid `redefines` target, an undominated redefinition conflict, a duplicate name on unrelated flattened fields, exhausted `ancestor_steps`, a storage bound, or cancellation, staged FSV admission stops with its established typed structural or resource failure before FSL's later conformance verdict. No ambiguous member or completed environment is exposed, and the exact bound/counter and cancellation handle are retained. | Test |
+| FR-110-AC-3 | Given FSL acceptance for the identical model declaration set, effective attribute lookup and reference admission become available only after FSV completion and before dispatch finalization or public checked-graph sealing, with the same slot and lineage result as strict admission of a valid set. If completion refuses or runs out of resources, no partial environment escapes. | Test |
+| FR-110-AC-4 | Direct calls to `bounded` still refuse an invalid redefinition target, undominated conflict, widening, and duplicate effective name with their existing FSV causes, and admit a valid redefinition with its existing effective attributes. No path from a pending result can expose a completed environment without FSV's final safety checks. | Test |
 | FR-110-AC-5 | During pending admission, a source-backed `self.f` read for a redefining child returns the immediate parent's actual `FieldRef`, declared type and presence, while retaining the original child `self.f` source occurrence and FSL observation identity on the same checked-fact graph under the original budget and cancellation handle. It never substitutes the child's narrowed declaration, invents a fact or parent source occurrence, or permits evaluation. An unknown or ambiguous member refuses before a fact can use it. | Test |
 | FR-110-AC-6 | The FSL-owned and direct entry points share FSV's structural admission and effective-attribute algorithms; no second model redefinition checker, unchecked public `TypeEnvironment`, or alternate completion path is introduced. | Inspection |
 | FR-110-AC-7 | Given a structurally valid model whose child field `Reference<S>` redefines a parent field `Reference<T>`, where `S` is a proper subtype of `T`, multiplicity and presence are unchanged, and no exposed operation writes that field, the complete FSL conformance verdict and FSV finalization succeed. The completed FSV environment admits an `S` reference through the `T` field without changing its most-specific identity. Reversing `S` and `T` or using unrelated object types refuses. With an exposed writer narrowing that object-typed field, FSL instead refuses `undefined_expression`/`unproved-refinement` with obligation `no-proof-form`, regardless of authored facts; FSV finalization does not run. Numeric interval and presence narrowing retain their separate actual checked-fact route. | Test |

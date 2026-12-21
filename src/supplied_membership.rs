@@ -7,13 +7,10 @@
 
 use ix_trace_rs::implements;
 
-#[cfg(test)]
-use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
-use core::alloc::Layout;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use filament_exact::{Cancel, CancelCause, NumericMembershipOperand, NumericTypeEndpoint};
+use filament_exact::{Bounds, NumericMembershipOperand, Stop, StorageLease};
 
 /// A bound of a retained `BoundedQuantity` type link checked against the
 /// caller's admitted magnitude ceiling, in the stable measuring order.
@@ -40,7 +37,8 @@ pub enum DecimalMembershipOperand {
     Upper,
 }
 
-use crate::declaration::{ReservationPolicy, StorageFailure, StorageRequest, StorageUnit};
+use crate::declaration::{native_growth, StorageFailure};
+use crate::scratch::Scratch;
 
 /// The phase that owns every result from supplied-value membership.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -125,10 +123,17 @@ struct PathNode {
 /// Store it with the result until the consumer resolves any error locus. One
 /// node is stored per actually scheduled child; a denied scheduling event
 /// still resolves through its parent token and [`MembershipPart::Child`].
+///
+/// The arena owns the lease that covers its retained node capacity. Each
+/// growth reserves its bytes from the storage budget of the invocation that
+/// first grew the arena before the vector grows, and the lease is released
+/// when the arena is dropped, so the bytes stay counted while a diagnostic
+/// holds the arena after the admission returned.
 #[derive(Debug)]
 pub struct MembershipPathArena {
     id: usize,
     nodes: Vec<PathNode>,
+    lease: Option<StorageLease>,
     #[cfg(test)]
     growth_probe: Option<PathArenaGrowthProbe>,
 }
@@ -153,7 +158,7 @@ pub enum PathArenaCapacityUnit {
 /// No arena or token is returned in this case. This is a capacity failure
 /// before supplied traversal begins, separate from path-vector allocation.
 /// There is no membership locus yet, and this request is not a worklist
-/// [`StorageRequest`].
+/// storage reservation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PathArenaCapacity {
     /// The number of identifiers requested at the failed boundary.
@@ -179,7 +184,7 @@ fn next_arena_id(counter: &AtomicUsize) -> Result<usize, PathArenaCapacity> {
         })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PathAppendError<Cause> {
     ForeignParent,
     Admission(SuppliedAdmissionError<Cause>),
@@ -196,6 +201,7 @@ impl MembershipPathArena {
         Ok(Self {
             id,
             nodes: Vec::new(),
+            lease: None,
             #[cfg(test)]
             growth_probe: None,
         })
@@ -215,30 +221,10 @@ impl MembershipPathArena {
         Self {
             id: SCOPED_ARENA_ID,
             nodes: Vec::new(),
+            lease: None,
             #[cfg(test)]
             growth_probe: None,
         }
-    }
-
-    /// Preallocate test observation outside the measured traversal.
-    #[cfg(test)]
-    pub(crate) fn probe_growth(&mut self, max_transitions: usize) -> Result<(), TryReserveError> {
-        let mut transitions = Vec::new();
-        transitions.try_reserve_exact(max_transitions)?;
-        self.growth_probe = Some(PathArenaGrowthProbe {
-            transitions,
-            truncated: false,
-        });
-        Ok(())
-    }
-
-    /// Test-only path node count and observed capacity transitions.
-    #[cfg(test)]
-    pub(crate) fn growth_observation(&self) -> (usize, &PathArenaGrowthProbe) {
-        (
-            self.nodes.len(),
-            self.growth_probe.as_ref().expect("growth probe enabled"),
-        )
     }
 
     /// Native node size for the test-only relocation bound.
@@ -256,17 +242,14 @@ impl MembershipPathArena {
         }
     }
 
-    /// Retain one scheduled child after its logical event was permitted.
-    ///
-    /// `permit` sees the measured native reservation only when the vector
-    /// must grow. A false response represents a real reservation denial,
-    /// separately from checked capacity failure and allocator refusal.
-    #[cfg(test)]
+    /// Retain one scheduled child, reserving its node from the caller's
+    /// storage budget before the arena grows.
+    #[implements("FR-106-AC-17")]
     pub(crate) fn append_child<Cause>(
         &mut self,
         parent: PathToken,
         step: PathStep,
-        permit: &mut impl FnMut(StorageRequest) -> bool,
+        scratch: &Scratch<'_>,
     ) -> Result<PathToken, PathAppendError<Cause>> {
         let locus = MembershipLocus {
             path: parent,
@@ -275,45 +258,8 @@ impl MembershipPathArena {
         if self.resolve(locus).is_none() {
             return Err(PathAppendError::ForeignParent);
         }
-        self.append_child_owned(parent, step, locus, &mut || Ok(()), &mut |request, _, _| {
-            if permit(request) {
-                Ok(())
-            } else {
-                Err(StorageFailure::Allocation(request))
-            }
-        })
-        .map_err(PathAppendError::Admission)
-    }
-
-    /// Retain a child while preserving both allocation and capacity
-    /// classifications from the shared reservation policy.
-    #[implements("FR-106-AC-17")]
-    pub(crate) fn append_child_with_reservations<Cause>(
-        &mut self,
-        parent: PathToken,
-        step: PathStep,
-        reservation: &impl ReservationPolicy,
-    ) -> Result<PathToken, PathAppendError<Cause>> {
-        let locus = MembershipLocus {
-            path: parent,
-            part: MembershipPart::Child(step),
-        };
-        if self.resolve(locus).is_none() {
-            return Err(PathAppendError::ForeignParent);
-        }
-        self.append_child_owned(
-            parent,
-            step,
-            locus,
-            &mut || {
-                reservation.initialize_payload(
-                    filament_exact::ValueRetention::Kept,
-                    core::mem::size_of::<PathNode>(),
-                )
-            },
-            &mut |request, bytes, moved| reservation.check_reservation(request, bytes, moved),
-        )
-        .map_err(PathAppendError::Admission)
+        self.append_child_owned(parent, step, locus, scratch)
+            .map_err(PathAppendError::Admission)
     }
 
     #[implements("FR-106-AC-17")]
@@ -322,70 +268,14 @@ impl MembershipPathArena {
         parent: PathToken,
         step: PathStep,
         locus: MembershipLocus,
-        initialize: &mut impl FnMut() -> Result<(), StorageFailure>,
-        reserve: &mut impl FnMut(StorageRequest, usize, usize) -> Result<(), StorageFailure>,
+        scratch: &Scratch<'_>,
     ) -> Result<PathToken, SuppliedAdmissionError<Cause>> {
-        let one = StorageRequest::new(1, StorageUnit::AdditionalElements);
-        let required = self
-            .nodes
-            .len()
-            .checked_add(1)
-            .ok_or(SuppliedAdmissionError::Capacity {
-                request: one,
-                locus,
-            })?;
-        let layout =
-            Layout::array::<PathNode>(required).map_err(|_| SuppliedAdmissionError::Capacity {
-                request: one,
-                locus,
-            })?;
-        if layout.size() > isize::MAX as usize {
-            return Err(SuppliedAdmissionError::Capacity {
-                request: one,
-                locus,
-            });
-        }
-        initialize().map_err(|failure| match failure {
-            StorageFailure::Allocation(request) => {
-                SuppliedAdmissionError::Allocation { request, locus }
-            }
-            StorageFailure::Capacity(request) => {
-                SuppliedAdmissionError::Capacity { request, locus }
-            }
-        })?;
-        if required > self.nodes.capacity() {
-            // Amortize path growth while keeping the requested additional
-            // elements exactly equal to the fallible Vec reservation. If
-            // doubling is not representable, reserve only the required node.
-            let doubled = self
-                .nodes
-                .capacity()
-                .checked_mul(2)
-                .unwrap_or(required)
-                .max(required);
-            let target = match Layout::array::<PathNode>(doubled) {
-                Ok(layout) if layout.size() <= isize::MAX as usize => doubled,
-                _ => required,
-            };
-            let additional = target - self.nodes.len();
-            let request = StorageRequest::new(additional, StorageUnit::AdditionalElements);
-            let bytes = Layout::array::<PathNode>(target)
-                .map_err(|_| SuppliedAdmissionError::Capacity { request, locus })?
-                .size();
-            reserve(request, bytes, self.nodes.len()).map_err(|failure| match failure {
-                StorageFailure::Allocation(request) => {
-                    SuppliedAdmissionError::Allocation { request, locus }
-                }
-                StorageFailure::Capacity(request) => {
-                    SuppliedAdmissionError::Capacity { request, locus }
-                }
-            })?;
-            #[cfg(test)]
-            let previous_capacity = self.nodes.capacity();
-            self.nodes
-                .try_reserve_exact(additional)
-                .map_err(|_| SuppliedAdmissionError::Allocation { request, locus })?;
-            #[cfg(test)]
+        let stopped = |stop| SuppliedAdmissionError::Stopped { stop, locus };
+        #[cfg(test)]
+        let previous_capacity = self.nodes.capacity();
+        self.reserve_node(scratch).map_err(stopped)?;
+        #[cfg(test)]
+        if self.nodes.capacity() != previous_capacity {
             if let Some(probe) = &mut self.growth_probe {
                 if probe.transitions.len() < probe.transitions.capacity() {
                     probe
@@ -403,6 +293,42 @@ impl MembershipPathArena {
         };
         self.nodes.push(PathNode { parent, step });
         Ok(token)
+    }
+
+    /// Reserve the bytes of one more node, then grow the vector. The arena's
+    /// own lease takes the grown capacity before the allocation; a denied
+    /// reservation or allocation leaves the nodes, their capacity and the
+    /// lease as they were.
+    #[implements("FR-109-AC-11")]
+    fn reserve_node(&mut self, scratch: &Scratch<'_>) -> Result<(), Stop> {
+        scratch.poll()?;
+        let Some((additional, bytes)) =
+            native_growth::<PathNode>(self.nodes.len(), self.nodes.capacity(), 1)?
+        else {
+            return Ok(());
+        };
+        let total = u64::try_from(bytes).map_err(|_| StorageFailure::Capacity)?;
+        let before = self.lease.as_ref().map(StorageLease::bytes);
+        match self.lease.as_mut() {
+            Some(lease) => lease.resize(total)?,
+            None => self.lease = Some(scratch.storage().reserve(total)?),
+        }
+        if self.nodes.try_reserve_exact(additional).is_err() {
+            match (before, self.lease.as_mut()) {
+                (Some(previous), Some(lease)) => {
+                    let _ = lease.resize(previous);
+                }
+                (None, _) => self.lease = None,
+                (Some(_), None) => {}
+            }
+            return Err(StorageFailure::Allocation(bytes).into());
+        }
+        Ok(())
+    }
+
+    /// Bytes this arena's own lease keeps reserved for its retained nodes.
+    pub fn retained_bytes(&self) -> u64 {
+        self.lease.as_ref().map_or(0, StorageLease::bytes)
     }
 
     /// Resolve a retained event locus without allocating or replaying work.
@@ -503,7 +429,7 @@ pub enum UnsupportedHelperFamily {
 /// `Cause` is the owning supported family's invalid-membership cause. A
 /// traversal callback can retain that type instead of projecting it into a
 /// generic mismatch. The other variants are independent of `Cause`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SuppliedAdmissionError<Cause = InvalidMembershipCause> {
     /// The input failed a membership rule at the given locus.
     Invalid {
@@ -532,29 +458,12 @@ pub enum SuppliedAdmissionError<Cause = InvalidMembershipCause> {
         /// Where the event would have occurred.
         locus: MembershipLocus,
     },
-    /// The caller's original cancellation handle stopped this boundary.
-    Cancelled {
-        /// The cause recorded on the original handle.
-        cause: CancelCause,
-        /// Successful cumulative work before cancellation.
-        spent: u64,
-        /// The event or helper boundary at which cancellation was observed.
-        event: MembershipEvent,
-        /// Where cancellation was observed.
-        locus: MembershipLocus,
-    },
-    /// A real supplied-worklist reservation was denied.
-    Allocation {
-        /// The measured request at the reservation boundary.
-        request: StorageRequest,
-        /// Where the reservation was needed.
-        locus: MembershipLocus,
-    },
-    /// Checked worklist size or representation arithmetic overflowed.
-    Capacity {
-        /// The measured request whose size could not be represented.
-        request: StorageRequest,
-        /// Where the reservation was needed.
+    /// The caller's bounds stopped this boundary: cancellation, a storage
+    /// bound or an allocator denial, as the kernel stop with its byte size.
+    Stopped {
+        /// The kernel stop, unchanged.
+        stop: Stop,
+        /// Where the stop was observed.
         locus: MembershipLocus,
     },
 }
@@ -563,7 +472,7 @@ pub enum SuppliedAdmissionError<Cause = InvalidMembershipCause> {
 ///
 /// The ordinary admission stop retains its typed limit, cancellation, and
 /// storage distinctions. An operand above `magnitude_bits` has its own variant.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BoundedSuppliedAdmissionError<Cause = InvalidMembershipCause> {
     /// An ordinary supplied admission stop.
     Admission(SuppliedAdmissionError<Cause>),
@@ -576,17 +485,6 @@ pub enum BoundedSuppliedAdmissionError<Cause = InvalidMembershipCause> {
         /// The caller's authenticated ceiling.
         limit_bits: u64,
         /// The rooted value occurrence containing this operand.
-        locus: MembershipLocus,
-    },
-    /// A retained numeric type endpoint exceeds the caller's magnitude ceiling.
-    NumericTypeSize {
-        /// The endpoint checked by the exact kernel, including its side.
-        position: NumericTypeEndpoint,
-        /// Its measured magnitude bits; zero counts as one.
-        measured_bits: u64,
-        /// The caller's authenticated ceiling.
-        limit_bits: u64,
-        /// The rooted type link containing this endpoint.
         locus: MembershipLocus,
     },
     /// A retained `BoundedQuantity` bound exceeds the caller's magnitude
@@ -611,24 +509,6 @@ pub enum BoundedSuppliedAdmissionError<Cause = InvalidMembershipCause> {
         /// Caller-authenticated ceiling in magnitude bits.
         limit_bits: u64,
         /// The rooted value occurrence containing this operand.
-        locus: MembershipLocus,
-    },
-    /// The Decimal helper could not represent its native scratch layout.
-    DecimalCapacity {
-        /// Largest operand magnitude bit length measured by the kernel.
-        magnitude_bits: u64,
-        /// The rooted value occurrence that requested the helper.
-        locus: MembershipLocus,
-    },
-    /// The allocator denied the Decimal helper's actual scratch reservation.
-    DecimalAllocation {
-        /// Additional `u32` elements requested from the empty buffer.
-        additional_elements: usize,
-        /// Native width of one element in bytes.
-        element_width: usize,
-        /// Actual requested layout bytes.
-        layout_bytes: usize,
-        /// The rooted value occurrence that requested the helper.
         locus: MembershipLocus,
     },
 }
@@ -679,14 +559,14 @@ impl SuppliedMembershipBudget {
         self.spent
     }
 
-    /// Request one event before performing it, polling the original handle.
+    /// Request one event before performing it, polling the caller's bounds.
     pub fn charge<Cause>(
         &mut self,
         event: MembershipEvent,
         locus: MembershipLocus,
-        cancel: &Cancel,
+        bounds: &Bounds,
     ) -> Result<(), SuppliedAdmissionError<Cause>> {
-        self.check_cancel(event, locus, cancel)?;
+        self.check_cancel(event, locus, bounds)?;
         match self.spent.checked_add(1) {
             Some(next) if next <= self.ceiling => {
                 self.spent = next;
@@ -705,20 +585,13 @@ impl SuppliedMembershipBudget {
     /// Poll after an indivisible helper, without charging another event.
     pub fn check_cancel<Cause>(
         &self,
-        event: MembershipEvent,
+        _event: MembershipEvent,
         locus: MembershipLocus,
-        cancel: &Cancel,
+        bounds: &Bounds,
     ) -> Result<(), SuppliedAdmissionError<Cause>> {
-        let _ = cancel.poll();
-        if let Some(cause) = cancel.cause() {
-            return Err(SuppliedAdmissionError::Cancelled {
-                cause,
-                spent: self.spent,
-                event,
-                locus,
-            });
-        }
-        Ok(())
+        bounds
+            .poll()
+            .map_err(|stop| SuppliedAdmissionError::Stopped { stop, locus })
     }
 }
 
@@ -727,9 +600,12 @@ mod tests {
     use alloc::{vec, vec::Vec};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use filament_exact::{Cancel, CancelCause};
+    use filament_exact::{
+        Bounds, Cancel, CancelCause, Needed, PhysicalStop, Stop, StorageBudget, StorageClass,
+        ValueLimits,
+    };
 
-    use crate::declaration::{StorageRequest, StorageUnit};
+    use crate::scratch::Scratch;
 
     use super::{
         InvalidMembershipCause, MembershipEvent, MembershipLocus, MembershipPart,
@@ -740,6 +616,26 @@ mod tests {
 
     fn locus(path: PathToken, part: MembershipPart) -> MembershipLocus {
         MembershipLocus { path, part }
+    }
+
+    fn bounds_with(cancel: &Cancel) -> Bounds {
+        Bounds::new(
+            ValueLimits {
+                integer_bits: u64::MAX,
+                decimal_digits: u64::MAX,
+                scale_expansion: u64::MAX,
+                text_input_bytes: u64::MAX,
+                text_scalars: u64::MAX,
+                normalized_scalars: u64::MAX,
+                unit_edges: u64::MAX,
+                value_occurrences: u64::MAX,
+            },
+            cancel.clone(),
+        )
+    }
+
+    fn open_storage() -> StorageBudget {
+        StorageBudget::new(StorageClass::Workspace, u64::MAX)
     }
 
     /// Trace: FR-109-AC-9
@@ -819,10 +715,11 @@ mod tests {
             ),
         ];
         let cancel = Cancel::new();
+        let bounds = bounds_with(&cancel);
         for ceiling in [0, 5, 6] {
             let mut budget = SuppliedMembershipBudget::new(ceiling);
             let result = events.iter().copied().try_for_each(|(event, at)| {
-                budget.charge::<InvalidMembershipCause>(event, at, &cancel)
+                budget.charge::<InvalidMembershipCause>(event, at, &bounds)
             });
             if ceiling == 6 {
                 assert_eq!(result, Ok(()));
@@ -853,25 +750,26 @@ mod tests {
     #[test]
     fn original_handle_cancellation_stops_before_next_event() {
         let cancel = Cancel::new();
+        let bounds = bounds_with(&cancel);
         let mut budget = SuppliedMembershipBudget::new(3);
         let arena = MembershipPathArena::new().unwrap();
         let path = arena.root(0);
         let first = locus(path, MembershipPart::Value);
         let next = locus(path, MembershipPart::TypeLink(0));
         budget
-            .charge::<InvalidMembershipCause>(MembershipEvent::ValueVisit, first, &cancel)
+            .charge::<InvalidMembershipCause>(MembershipEvent::ValueVisit, first, &bounds)
             .unwrap();
         cancel.cancel(CancelCause::Requested);
         assert_eq!(
             budget.charge::<InvalidMembershipCause>(
                 MembershipEvent::TypeLinkComparison,
                 next,
-                &cancel
+                &bounds
             ),
-            Err(SuppliedAdmissionError::Cancelled {
-                cause: CancelCause::Requested,
-                spent: 1,
-                event: MembershipEvent::TypeLinkComparison,
+            Err(SuppliedAdmissionError::Stopped {
+                stop: Stop::Cancelled {
+                    cause: CancelCause::Requested
+                },
                 locus: next,
             })
         );
@@ -884,23 +782,24 @@ mod tests {
     #[test]
     fn cancellation_after_bounded_helper_keeps_successful_event_spend() {
         let cancel = Cancel::new();
+        let bounds = bounds_with(&cancel);
         let mut budget = SuppliedMembershipBudget::new(1);
         let arena = MembershipPathArena::new().unwrap();
         let at = locus(arena.root(0), MembershipPart::Descriptor(0));
         budget
-            .charge::<InvalidMembershipCause>(MembershipEvent::DescriptorQuery, at, &cancel)
+            .charge::<InvalidMembershipCause>(MembershipEvent::DescriptorQuery, at, &bounds)
             .unwrap();
         cancel.cancel(CancelCause::Deadline);
         assert_eq!(
             budget.check_cancel::<InvalidMembershipCause>(
                 MembershipEvent::DescriptorQuery,
                 at,
-                &cancel
+                &bounds
             ),
-            Err(SuppliedAdmissionError::Cancelled {
-                cause: CancelCause::Deadline,
-                spent: 1,
-                event: MembershipEvent::DescriptorQuery,
+            Err(SuppliedAdmissionError::Stopped {
+                stop: Stop::Cancelled {
+                    cause: CancelCause::Deadline
+                },
                 locus: at,
             })
         );
@@ -913,47 +812,36 @@ mod tests {
     fn sibling_payloads_and_repeated_occurrences_keep_distinct_rooted_paths() {
         let mut arena = MembershipPathArena::new().unwrap();
         let root = arena.root(2);
-        let mut permit = |_| true;
+        let (bounds, storage) = (bounds_with(&Cancel::new()), open_storage());
+        let permit = Scratch::new(&bounds, &storage);
         let first = arena
-            .append_child::<InvalidMembershipCause>(
-                root,
-                PathStep::CollectionElement(0),
-                &mut permit,
-            )
+            .append_child::<InvalidMembershipCause>(root, PathStep::CollectionElement(0), &permit)
             .unwrap();
         let first_payload = arena
-            .append_child::<InvalidMembershipCause>(first, PathStep::OptionPayload, &mut permit)
+            .append_child::<InvalidMembershipCause>(first, PathStep::OptionPayload, &permit)
             .unwrap();
         let second = arena
-            .append_child::<InvalidMembershipCause>(
-                root,
-                PathStep::CollectionElement(1),
-                &mut permit,
-            )
+            .append_child::<InvalidMembershipCause>(root, PathStep::CollectionElement(1), &permit)
             .unwrap();
         let second_payload = arena
-            .append_child::<InvalidMembershipCause>(second, PathStep::OptionPayload, &mut permit)
+            .append_child::<InvalidMembershipCause>(second, PathStep::OptionPayload, &permit)
             .unwrap();
         let first_nested = arena
             .append_child::<InvalidMembershipCause>(
                 first_payload,
                 PathStep::TuplePosition(0),
-                &mut permit,
+                &permit,
             )
             .unwrap();
         let sibling_nested = arena
             .append_child::<InvalidMembershipCause>(
                 first_payload,
                 PathStep::TuplePosition(1),
-                &mut permit,
+                &permit,
             )
             .unwrap();
         let repeated = arena
-            .append_child::<InvalidMembershipCause>(
-                root,
-                PathStep::CollectionElement(2),
-                &mut permit,
-            )
+            .append_child::<InvalidMembershipCause>(root, PathStep::CollectionElement(2), &permit)
             .unwrap();
 
         let steps = |path| {
@@ -999,23 +887,21 @@ mod tests {
     fn denied_child_event_and_reservation_keep_resolvable_parent_path() {
         let mut arena = MembershipPathArena::new().unwrap();
         let root = arena.root(0);
-        let mut permit = |_| true;
+        let (bounds, storage) = (bounds_with(&Cancel::new()), open_storage());
+        let permit = Scratch::new(&bounds, &storage);
         let collection_child = arena
-            .append_child::<InvalidMembershipCause>(
-                root,
-                PathStep::CollectionElement(1),
-                &mut permit,
-            )
+            .append_child::<InvalidMembershipCause>(root, PathStep::CollectionElement(1), &permit)
             .unwrap();
         let payload = arena
             .append_child::<InvalidMembershipCause>(
                 collection_child,
                 PathStep::OptionPayload,
-                &mut permit,
+                &permit,
             )
             .unwrap();
         let denied_at = locus(payload, MembershipPart::Child(PathStep::TuplePosition(0)));
         let cancel = Cancel::new();
+        let bounds = bounds_with(&cancel);
         let mut budget = SuppliedMembershipBudget::new(2);
         for (event, at) in [
             (
@@ -1028,11 +914,11 @@ mod tests {
             ),
         ] {
             budget
-                .charge::<InvalidMembershipCause>(event, at, &cancel)
+                .charge::<InvalidMembershipCause>(event, at, &bounds)
                 .unwrap();
         }
         let denied = budget
-            .charge::<InvalidMembershipCause>(MembershipEvent::ChildScheduling, denied_at, &cancel)
+            .charge::<InvalidMembershipCause>(MembershipEvent::ChildScheduling, denied_at, &bounds)
             .unwrap_err();
         assert_eq!(
             denied,
@@ -1057,26 +943,28 @@ mod tests {
 
         let mut empty = MembershipPathArena::new().unwrap();
         let other_root = empty.root(3);
-        let request = StorageRequest::new(1, StorageUnit::AdditionalElements);
-        let mut denied_request = None;
+        let node_bytes = u64::try_from(MembershipPathArena::path_node_size()).unwrap();
+        let denied_storage = StorageBudget::new(StorageClass::Workspace, node_bytes - 1);
+        let denied_scratch = Scratch::new(&bounds, &denied_storage);
         let allocation = empty
             .append_child::<InvalidMembershipCause>(
                 other_root,
                 PathStep::OptionPayload,
-                &mut |seen| {
-                    denied_request = Some(seen);
-                    false
-                },
+                &denied_scratch,
             )
             .unwrap_err();
-        assert_eq!(denied_request, Some(request));
         assert_eq!(
             allocation,
-            PathAppendError::Admission(SuppliedAdmissionError::Allocation {
-                request,
+            PathAppendError::Admission(SuppliedAdmissionError::Stopped {
+                stop: Stop::Physical(PhysicalStop::WorkspaceLimit {
+                    class: StorageClass::Workspace,
+                    bound: node_bytes - 1,
+                    requested: Needed::Exact(node_bytes),
+                }),
                 locus: locus(other_root, MembershipPart::Child(PathStep::OptionPayload)),
             })
         );
+        assert_eq!(denied_storage.live(), 0);
         let unresolved_child = empty
             .resolve(locus(
                 other_root,
@@ -1086,11 +974,7 @@ mod tests {
         assert_eq!(unresolved_child.argument(), 3);
         assert!(unresolved_child.steps_from_leaf().next().is_none());
         let retry = empty
-            .append_child::<InvalidMembershipCause>(
-                other_root,
-                PathStep::OptionPayload,
-                &mut permit,
-            )
+            .append_child::<InvalidMembershipCause>(other_root, PathStep::OptionPayload, &permit)
             .unwrap();
         assert_eq!(
             empty
@@ -1102,6 +986,67 @@ mod tests {
         );
     }
 
+    /// The arena's retained node bytes are leased from the caller's storage
+    /// owner after the admitting scratch is gone, a denied growth keeps the
+    /// admitted prior capacity, and dropping the arena releases the lease.
+    #[ix_trace_rs::trace("FR-109-AC-11")]
+    #[test]
+    fn the_arena_leases_its_retained_nodes_until_it_drops() {
+        let node = u64::try_from(MembershipPathArena::path_node_size()).unwrap();
+        let bounds = bounds_with(&Cancel::new());
+        let storage = StorageBudget::new(StorageClass::Workspace, node);
+        let mut arena = MembershipPathArena::new().unwrap();
+        let root = arena.root(0);
+        let first = {
+            let scratch = Scratch::new(&bounds, &storage);
+            arena
+                .append_child::<InvalidMembershipCause>(root, PathStep::OptionPayload, &scratch)
+                .unwrap()
+        };
+        assert_eq!(arena.retained_bytes(), node);
+        assert_eq!(storage.live(), node);
+
+        let denied = {
+            let scratch = Scratch::new(&bounds, &storage);
+            arena
+                .append_child::<InvalidMembershipCause>(first, PathStep::OptionPayload, &scratch)
+                .unwrap_err()
+        };
+        assert!(matches!(
+            denied,
+            PathAppendError::Admission(SuppliedAdmissionError::Stopped {
+                stop: Stop::Physical(PhysicalStop::WorkspaceLimit { .. }),
+                ..
+            })
+        ));
+        assert_eq!(arena.retained_bytes(), node);
+        assert_eq!(storage.live(), node);
+        assert_eq!(
+            arena
+                .resolve(locus(first, MembershipPart::Value))
+                .unwrap()
+                .steps_from_leaf()
+                .collect::<Vec<_>>(),
+            vec![PathStep::OptionPayload]
+        );
+
+        let second = Scratch::new(&bounds, &storage);
+        let mut other = MembershipPathArena::new().unwrap();
+        let other_root = other.root(0);
+        assert!(other
+            .append_child::<InvalidMembershipCause>(other_root, PathStep::OptionPayload, &second)
+            .is_err());
+
+        drop(arena);
+        assert_eq!(storage.live(), 0);
+        assert!(other
+            .append_child::<InvalidMembershipCause>(other_root, PathStep::OptionPayload, &second)
+            .is_ok());
+        assert_eq!(storage.live(), node);
+        drop(other);
+        assert_eq!(storage.live(), 0);
+    }
+
     /// Trace: FR-109-AC-4, FR-109-AC-5
     #[ix_trace_rs::trace("TC-908", "FR-109-AC-4", "FR-109-AC-5")]
     #[test]
@@ -1110,19 +1055,16 @@ mod tests {
         let mut second = MembershipPathArena::new().unwrap();
         let first_root = first.root(0);
         let second_root = second.root(0);
-        let mut permit = |_| true;
+        let (bounds, storage) = (bounds_with(&Cancel::new()), open_storage());
+        let permit = Scratch::new(&bounds, &storage);
         let first_child = first
-            .append_child::<InvalidMembershipCause>(
-                first_root,
-                PathStep::OptionPayload,
-                &mut permit,
-            )
+            .append_child::<InvalidMembershipCause>(first_root, PathStep::OptionPayload, &permit)
             .unwrap();
         let second_child = second
             .append_child::<InvalidMembershipCause>(
                 second_root,
                 PathStep::CollectionElement(0),
-                &mut permit,
+                &permit,
             )
             .unwrap();
         assert_eq!(first_child.node, second_child.node);
@@ -1158,7 +1100,7 @@ mod tests {
             second.append_child::<InvalidMembershipCause>(
                 first_child,
                 PathStep::OptionPayload,
-                &mut permit
+                &permit
             ),
             Err(PathAppendError::ForeignParent)
         );
@@ -1176,9 +1118,10 @@ mod tests {
         let arena = MembershipPathArena::new().unwrap();
         let at = locus(arena.root(1), MembershipPart::Descriptor(0));
         let cancel = Cancel::new();
+        let bounds = bounds_with(&cancel);
         let mut budget = SuppliedMembershipBudget::new(2);
         let mut callback = |event, locus| -> Result<(), SuppliedAdmissionError<FamilyCause>> {
-            budget.charge::<FamilyCause>(event, locus, &cancel)?;
+            budget.charge::<FamilyCause>(event, locus, &bounds)?;
             if event == MembershipEvent::DescriptorQuery {
                 return Err(SuppliedAdmissionError::Invalid {
                     cause: FamilyCause::WrongMember { rank: 7 },

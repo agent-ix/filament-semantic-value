@@ -6,60 +6,30 @@
 )]
 
 mod common;
+#[path = "common/quantity.rs"]
+mod support;
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
 
 use filament_exact::{
-    ChargePoint, DecimalType, InexactTarget, InjectedDenial, Integer, IntegerInterval, LimitKind,
-    Meter, NodeKey, Outcome, Quantity, QuantityCarrier, Rational, Refusal, RoundingMode,
-    ScalarLimits, UnitDomain, UnitId,
+    InexactTarget, Integer, NodeKey, Outcome, Quantity, QuantityCarrier, Rational, Refusal,
+    RoundingMode, SemanticStop, Stop, UnitDomain, UnitId,
 };
 use filament_semantic_value::quantity::{
-    convert_quantity, Conversion, ConvertedValue, HandoffRefusal, QuantityTarget, QuantityUnit,
-    UnitScope, UnitTable,
+    Conversion, ConvertedValue, HandoffRefusal, QuantityTarget, QuantityUnit, UnitScope, UnitTable,
 };
 use filament_semantic_value::semantic_node::IdentityRefusal;
 use filament_semantic_value::unit::{
     CompoundUnit, DimensionNode, NominalDeclaration, UnitGraph, UnitNode,
 };
 use ix_trace_rs::trace;
+use support::{convert_quantity, ConversionFixture, Fixture, TableFixture, UnitFixture};
 
-fn meter() -> Meter {
-    Meter::new(ScalarLimits {
-        integer_bits: 1024,
-        decimal_digits: 1024,
-        scale_expansion: 1024,
-        text_input_bytes: 1024,
-        text_scalars: 1024,
-        normalized_scalars: 1024,
-        unit_edges: 1024,
-        value_occurrences: 1024,
-        work_units: 1024,
-        result_units: 1024,
-        projection_bytes: 0,
-    })
-}
-
-fn tight_meter(
-    work_units: u64,
-    result_units: u64,
-    value_occurrences: u64,
-    decimal_digits: u64,
-) -> Meter {
-    Meter::new(ScalarLimits {
-        integer_bits: 2,
-        decimal_digits,
-        scale_expansion: 0,
-        text_input_bytes: 0,
-        text_scalars: 0,
-        normalized_scalars: 0,
-        unit_edges: 0,
-        value_occurrences,
-        work_units,
-        result_units,
-        projection_bytes: 0,
-    })
+fn refused(outcome: Outcome<Conversion>) -> Refusal {
+    match outcome {
+        Outcome::Stopped(Stop::Semantic(SemanticStop::Refused(refusal))) => refusal,
+        other => panic!("the conversion refuses: {other:?}"),
+    }
 }
 
 fn int(n: i64) -> Integer {
@@ -67,7 +37,7 @@ fn int(n: i64) -> Integer {
 }
 
 fn rational(n: i64) -> Rational {
-    Rational::from_integer(int(n))
+    support::rational_of(int(n), int(1)).unwrap()
 }
 
 fn key(n: u8) -> NodeKey {
@@ -106,7 +76,7 @@ const MILLIJOULE: u8 = 15;
 /// The compound unit kg m^2 s^-2 as `graph` builds it.
 fn si_energy(graph: &UnitGraph) -> CompoundUnit {
     graph
-        .compound_unit(&[
+        .compound(&[
             (key(KILOGRAM), int(1)),
             (key(METRE), int(2)),
             (key(SECOND), int(-2)),
@@ -137,28 +107,22 @@ fn energy_graph() -> UnitGraph {
             unit(
                 ENERGY,
                 Some(JOULE),
-                Rational::new(int(1), int(1000)).unwrap(),
+                support::rational_of(int(1), int(1000)).unwrap(),
             ),
         ),
     ]);
-    UnitGraph::from_checked_nodes(&dimensions, &units).unwrap()
+    support::graph_from(&dimensions, &units).unwrap()
 }
 
-fn declared(table: &UnitTable, node: u8) -> QuantityUnit {
-    table.get(UnitId::declared(key(node))).unwrap().clone()
+fn declared(table: &UnitTable, node: u8) -> &QuantityUnit {
+    table.get(UnitId::Declared(key(node))).unwrap()
 }
 
-fn exact(
-    table: &UnitTable,
-    quantity: &Quantity,
-    unit: &QuantityUnit,
-    meter: &mut Meter,
-) -> Conversion {
+fn exact(table: &UnitTable, quantity: &Quantity, unit: &QuantityUnit) -> Conversion {
     let Outcome::Completed(conversion) = convert_quantity(
         table.resolve(quantity).unwrap(),
         unit,
         &QuantityTarget::Exact,
-        meter,
     )
     .unwrap() else {
         panic!("the conversion completes");
@@ -171,16 +135,16 @@ fn exact(
 #[test]
 fn an_exact_conversion_hands_over_its_quantity_and_identified_unit() {
     let graph = energy_graph();
-    let table = UnitTable::declared(&graph);
-    let joule = Quantity::new(rational(1), UnitId::declared(key(JOULE)));
-    let compound = QuantityUnit::Compound(si_energy(&graph));
+    let table = support::table_of(&graph);
+    let joule = Quantity::new(rational(1), UnitId::Declared(key(JOULE)));
+    let compound_unit = QuantityUnit::Compound(si_energy(&graph));
     let milli = declared(&table, MILLIJOULE);
-    for (target, expected) in [(compound, 1), (milli, 1000)] {
-        let conversion = exact(&table, &joule, &target, &mut meter());
-        let (quantity, identified) = conversion.identified_quantity().unwrap();
+    for (target, expected) in [(&compound_unit, 1), (milli, 1000)] {
+        let conversion = exact(&table, &joule, target);
+        let (quantity, identified) = conversion.handoff().unwrap();
         assert_eq!(quantity.magnitude(), &rational(expected));
         assert_eq!(quantity.unit(), &identified.id());
-        assert_eq!(identified.id(), target.id().unwrap());
+        assert_eq!(identified.id(), target.unit_id());
         assert_eq!(identified.unit(), conversion.unit());
     }
 }
@@ -190,114 +154,30 @@ fn an_exact_conversion_hands_over_its_quantity_and_identified_unit() {
 #[test]
 fn the_handed_over_quantity_resolves_and_converts_on_to_joules() {
     let graph = energy_graph();
-    let table = UnitTable::declared(&graph);
-    let joule_id = UnitId::declared(key(JOULE));
+    let table = support::table_of(&graph);
+    let joule_id = UnitId::Declared(key(JOULE));
     let start = Quantity::new(rational(1), joule_id.clone());
     let compound = QuantityUnit::Compound(si_energy(&graph));
 
-    let mut first = meter();
-    let conversion = exact(&table, &start, &compound, &mut first);
-    let (quantity, identified) = conversion.identified_quantity().unwrap();
+    let conversion = exact(&table, &start, &compound);
+    let (quantity, identified) = conversion.handoff().unwrap();
 
     let mut scope = UnitScope::new(&table);
-    assert_eq!(scope.form(identified), quantity.unit().clone());
+    assert_eq!(
+        support::form(&mut scope, identified),
+        quantity.unit().clone()
+    );
     let resolved = scope.resolve(&quantity).unwrap();
     assert_eq!(resolved.unit(), conversion.unit());
 
-    let mut second = meter();
-    let Outcome::Completed(back) = convert_quantity(
-        resolved,
-        &declared(&table, JOULE),
-        &QuantityTarget::Exact,
-        &mut second,
-    )
-    .unwrap() else {
+    let Outcome::Completed(back) =
+        convert_quantity(resolved, declared(&table, JOULE), &QuantityTarget::Exact).unwrap()
+    else {
         panic!("the conversion to joules completes");
     };
-    let (joules, _) = back.identified_quantity().unwrap();
+    let (joules, _) = back.handoff().unwrap();
     assert_eq!(joules.magnitude(), &rational(1));
     assert_eq!(joules.unit(), &joule_id);
-
-    // One identity read, one target domain and one result retain per
-    // conversion, and no edge: the source and target are roots.
-    for meter in [&first, &second] {
-        assert_eq!(meter.admission_count(), 3);
-        assert_eq!(meter.consumed(filament_exact::LimitKind::UnitEdges), 0);
-    }
-
-    // The same, per charge point, through the injected-denial seam: denying
-    // occurrence 1 stops the conversion at that point, and denying
-    // occurrence 2 (or any edge) never fires because each is charged once.
-    let hop_back = declared(&table, JOULE);
-    let hops = [
-        (&start, &compound, &table),
-        (
-            &quantity,
-            &hop_back,
-            &table_with(&table, &identified_unit(&conversion)),
-        ),
-    ];
-    for (source, target, table) in hops {
-        for point in [
-            ChargePoint::UnitIdentityRead,
-            ChargePoint::UnitTargetDomain,
-            ChargePoint::UnitResultRetain,
-        ] {
-            let denied = convert_denying(table, source, target, point, 1);
-            assert!(
-                matches!(&denied, Outcome::Incomplete(record) if record.charge_point == point),
-                "occurrence 1 of {point:?} fires"
-            );
-            assert!(
-                matches!(
-                    convert_denying(table, source, target, point, 2),
-                    Outcome::Completed(_)
-                ),
-                "occurrence 2 of {point:?} never fires"
-            );
-        }
-        assert!(matches!(
-            convert_denying(table, source, target, ChargePoint::UnitEdge, 1),
-            Outcome::Completed(_)
-        ));
-    }
-}
-
-fn identified_unit(conversion: &Conversion) -> filament_semantic_value::quantity::IdentifiedUnit {
-    conversion.identified_quantity().unwrap().1
-}
-
-/// A copy of `table` that also holds the identified unit.
-fn table_with(
-    table: &UnitTable,
-    unit: &filament_semantic_value::quantity::IdentifiedUnit,
-) -> UnitTable {
-    let mut scope = UnitScope::new(table);
-    scope.form(unit.clone());
-    let mut copy = UnitTable::default();
-    copy.append(table.clone());
-    copy.append(scope.into_formed());
-    copy
-}
-
-fn convert_denying(
-    table: &UnitTable,
-    source: &Quantity,
-    target: &QuantityUnit,
-    point: ChargePoint,
-    occurrence: u64,
-) -> Outcome<Conversion> {
-    let mut denying = meter().with_injected_denial(InjectedDenial {
-        point,
-        occurrence: NonZeroU64::new(occurrence).unwrap(),
-    });
-    convert_quantity(
-        table.resolve(source).unwrap(),
-        target,
-        &QuantityTarget::Exact,
-        &mut denying,
-    )
-    .unwrap()
 }
 
 /// Trace: FR-124-AC-3
@@ -305,28 +185,24 @@ fn convert_denying(
 #[test]
 fn a_decimal_or_integer_conversion_is_not_a_quantity() {
     let graph = energy_graph();
-    let table = UnitTable::declared(&graph);
-    let joule = Quantity::new(rational(1), UnitId::declared(key(JOULE)));
+    let table = support::table_of(&graph);
+    let joule = Quantity::new(rational(1), UnitId::Declared(key(JOULE)));
     let target = declared(&table, MILLIJOULE);
     let source = table.resolve(&joule).unwrap();
-    let decimal =
-        filament_exact::DecimalType::new(int(0), int(10_000), 0, 0, RoundingMode::Exact).unwrap();
+    let decimal = support::decimal(int(0), int(10_000), 0, 0, RoundingMode::Exact);
     for representation in [
         QuantityTarget::Decimal(decimal),
         QuantityTarget::Integer {
-            domain: IntegerInterval::spanning(int(0), int(10_000)),
+            domain: support::interval(int(0), int(10_000)),
             rounding: RoundingMode::Exact,
         },
     ] {
         let Outcome::Completed(conversion) =
-            convert_quantity(source, &target, &representation, &mut meter()).unwrap()
+            convert_quantity(source, target, &representation).unwrap()
         else {
             panic!("the conversion completes");
         };
-        assert_eq!(
-            conversion.identified_quantity(),
-            Err(HandoffRefusal::NotExact)
-        );
+        assert_eq!(conversion.handoff(), Err(HandoffRefusal::NotExact));
     }
 }
 
@@ -336,49 +212,54 @@ fn a_decimal_or_integer_conversion_is_not_a_quantity() {
 #[test]
 fn carried_quantity_targets_map_exact_refusals_and_preserve_rounding() {
     let graph = energy_graph();
-    let table = UnitTable::declared(&graph);
-    let source_quantity = Quantity::new(rational(1), UnitId::declared(key(MILLIJOULE)));
+    let table = support::table_of(&graph);
+    let source_quantity = Quantity::new(rational(1), UnitId::Declared(key(MILLIJOULE)));
     let source = table.resolve(&source_quantity).unwrap();
     let target_unit = declared(&table, JOULE);
 
-    let exact_decimal = DecimalType::new(int(1), int(2), 2, 2, RoundingMode::Exact).unwrap();
-    let exact_integer = IntegerInterval::spanning(int(1), int(2));
-    let carried_targets = [
-        (
-            QuantityCarrier::Decimal(exact_decimal.clone()),
-            InexactTarget::Decimal(Box::new(exact_decimal)),
-        ),
-        (
-            QuantityCarrier::Integer {
-                domain: exact_integer.clone(),
-                rounding: RoundingMode::Exact,
-            },
-            InexactTarget::Integer(Box::new(exact_integer)),
-        ),
-    ];
-
-    for (carrier, expected) in carried_targets {
-        let Outcome::Refused(refusal) = convert_quantity(
+    let exact_decimal = support::decimal(int(1), int(2), 2, 2, RoundingMode::Exact);
+    let carried_decimal =
+        QuantityCarrier::Decimal(support::decimal(int(1), int(2), 2, 2, RoundingMode::Exact));
+    let refusal = refused(
+        convert_quantity(
             source,
-            &target_unit,
-            &QuantityTarget::Carried(carrier),
-            &mut meter(),
+            target_unit,
+            &QuantityTarget::Carried(carried_decimal),
         )
-        .unwrap() else {
-            panic!("exact carried placement refuses");
-        };
-        assert_eq!(refusal, Refusal::InexactConversion { target: expected });
-        assert_eq!(refusal.code(), Some("inexact_conversion"));
-        assert_eq!(refusal.cause(), Some("inexact-conversion"));
-    }
+        .unwrap(),
+    );
+    assert!(matches!(
+        &refusal,
+        Refusal::InexactConversion { target: InexactTarget::Decimal(t) } if **t == exact_decimal
+    ));
+    assert_eq!(refusal.code(), Some("inexact_conversion"));
+    assert_eq!(refusal.cause(), Some("inexact-conversion"));
+    let carried_integer = QuantityCarrier::Integer {
+        domain: support::interval(int(1), int(2)),
+        rounding: RoundingMode::Exact,
+    };
+    let refusal = refused(
+        convert_quantity(
+            source,
+            target_unit,
+            &QuantityTarget::Carried(carried_integer),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        &refusal,
+        Refusal::InexactConversion {
+            target: InexactTarget::Integer(t),
+        } if **t == support::interval(int(1), int(2))
+    ));
+    assert_eq!(refusal.code(), Some("inexact_conversion"));
+    assert_eq!(refusal.cause(), Some("inexact-conversion"));
 
-    let rounded_decimal =
-        DecimalType::new(int(-1), int(1), 2, 2, RoundingMode::NearestEven).unwrap();
+    let rounded_decimal = support::decimal(int(-1), int(1), 2, 2, RoundingMode::NearestEven);
     let Outcome::Completed(conversion) = convert_quantity(
         source,
-        &target_unit,
+        target_unit,
         &QuantityTarget::Carried(QuantityCarrier::Decimal(rounded_decimal)),
-        &mut meter(),
     )
     .unwrap() else {
         panic!("nearest-even carried Decimal placement completes");
@@ -387,197 +268,28 @@ fn carried_quantity_targets_map_exact_refusals_and_preserve_rounding() {
         panic!("carried Decimal placement retains a Decimal result");
     };
     assert!(result.loss().is_some());
-    assert_eq!(result.value().normalized().coefficient(), &Integer::zero());
+    assert_eq!(
+        result.value().representation().coefficient(),
+        &Integer::zero()
+    );
 
-    let rounded_integer = IntegerInterval::spanning(int(-1), int(1));
+    let rounded_integer = support::interval(int(-1), int(1));
     let Outcome::Completed(conversion) = convert_quantity(
         source,
-        &target_unit,
+        target_unit,
         &QuantityTarget::Carried(QuantityCarrier::Integer {
             domain: rounded_integer,
             rounding: RoundingMode::NearestEven,
         }),
-        &mut meter(),
     )
     .unwrap() else {
         panic!("nearest-even carried Int placement completes");
     };
-    let ConvertedValue::Integer { value, loss } = conversion.value() else {
+    let ConvertedValue::Integer { value, placed } = conversion.value() else {
         panic!("carried Int placement retains an Integer result");
     };
-    assert!(loss.is_some());
-    assert_eq!(value.value(), &Integer::zero());
-}
-
-/// QSpec CQ-E13 and TC-187 U29: an exact integer carrier keeps its retained
-/// value at the published two-work boundary.
-#[trace("FR-124-AC-7", "FR-142-AC-28")]
-#[test]
-fn exact_integer_conversion_retains_at_two_work_units() {
-    let graph = energy_graph();
-    let table = UnitTable::declared(&graph);
-    let source = Quantity::new(rational(2), UnitId::declared(key(METRE)));
-    let target_unit = declared(&table, METRE);
-    let target = QuantityTarget::Carried(QuantityCarrier::Integer {
-        domain: IntegerInterval::spanning(int(-2), int(2)),
-        rounding: RoundingMode::Exact,
-    });
-    let mut meter = tight_meter(2, 1, 1, 0);
-
-    let Outcome::Completed(conversion) = convert_quantity(
-        table.resolve(&source).unwrap(),
-        &target_unit,
-        &target,
-        &mut meter,
-    )
-    .unwrap() else {
-        panic!("CQ-E13 completes at its published limits");
-    };
-    let ConvertedValue::Integer { value, loss } = conversion.value() else {
-        panic!("CQ-E13 retains an integer");
-    };
-    assert_eq!(value.value(), &int(2));
-    assert_eq!(loss, &None);
-    assert_eq!(meter.consumed(LimitKind::WorkUnits), 2);
-    assert_eq!(meter.consumed(LimitKind::ResultUnits), 1);
-    assert_eq!(meter.consumed(LimitKind::ValueOccurrences), 1);
-    assert_eq!(meter.admission_count(), 3);
-}
-
-/// The integer result charge remains atomic and named, and target-domain work
-/// denial precedes retention at the one-work boundary.
-#[trace("FR-124-AC-7", "FR-142-AC-28")]
-#[test]
-fn integer_conversion_retention_boundaries_are_atomic() {
-    let graph = energy_graph();
-    let table = UnitTable::declared(&graph);
-    let source = Quantity::new(rational(2), UnitId::declared(key(METRE)));
-    let target_unit = declared(&table, METRE);
-    let target = QuantityTarget::Carried(QuantityCarrier::Integer {
-        domain: IntegerInterval::spanning(int(-2), int(2)),
-        rounding: RoundingMode::Exact,
-    });
-
-    for (mut meter, kind, point, consumed, work, occurrences) in [
-        (
-            tight_meter(1, 1, 1, 0),
-            LimitKind::WorkUnits,
-            ChargePoint::UnitTargetDomain,
-            1,
-            1,
-            1,
-        ),
-        (
-            tight_meter(2, 0, 1, 0),
-            LimitKind::ResultUnits,
-            ChargePoint::UnitResultRetain,
-            0,
-            2,
-            1,
-        ),
-        (
-            tight_meter(2, 1, 0, 0),
-            LimitKind::ValueOccurrences,
-            ChargePoint::UnitIdentityRead,
-            0,
-            0,
-            0,
-        ),
-    ] {
-        let Outcome::Incomplete(incomplete) = convert_quantity(
-            table.resolve(&source).unwrap(),
-            &target_unit,
-            &target,
-            &mut meter,
-        )
-        .unwrap() else {
-            panic!("the selected boundary denies conversion");
-        };
-        assert_eq!(incomplete.limit_kind, kind);
-        assert_eq!(incomplete.charge_point, point);
-        assert_eq!(incomplete.consumed, consumed);
-        assert_eq!(incomplete.next_charge, int(1));
-        assert_eq!(meter.consumed(LimitKind::WorkUnits), work);
-        assert_eq!(meter.consumed(LimitKind::ResultUnits), 0);
-        assert_eq!(meter.consumed(LimitKind::ValueOccurrences), occurrences);
-        assert_eq!(meter.admission_count(), work);
-    }
-
-    let mut injected = tight_meter(2, 1, 1, 0).with_injected_denial(InjectedDenial {
-        point: ChargePoint::UnitResultRetain,
-        occurrence: NonZeroU64::new(1).unwrap(),
-    });
-    let Outcome::Incomplete(incomplete) = convert_quantity(
-        table.resolve(&source).unwrap(),
-        &target_unit,
-        &target,
-        &mut injected,
-    )
-    .unwrap() else {
-        panic!("the named integer retention charge is injectable");
-    };
-    assert_eq!(incomplete.limit_kind, LimitKind::WorkUnits);
-    assert_eq!(incomplete.charge_point, ChargePoint::UnitResultRetain);
-    assert_eq!(incomplete.consumed, 2);
-    assert_eq!(incomplete.next_charge, int(0));
-    assert_eq!(injected.consumed(LimitKind::ResultUnits), 0);
-    assert_eq!(injected.admission_count(), 2);
-}
-
-/// Exact rational and decimal conversion retain their existing one-work
-/// charge; the integer exception does not change their values.
-#[trace("FR-124-AC-7")]
-#[test]
-fn noninteger_conversion_retention_keeps_one_work_unit() {
-    let graph = energy_graph();
-    let table = UnitTable::declared(&graph);
-    let source = Quantity::new(rational(2), UnitId::declared(key(METRE)));
-    let target_unit = declared(&table, METRE);
-    let decimal = DecimalType::new(int(-2), int(2), 0, 0, RoundingMode::Exact).unwrap();
-
-    for target in [QuantityTarget::Exact, QuantityTarget::Decimal(decimal)] {
-        let decimal_digits = if matches!(&target, QuantityTarget::Decimal(_)) {
-            1
-        } else {
-            0
-        };
-        let mut tight = tight_meter(2, 1, 1, decimal_digits);
-        let Outcome::Incomplete(incomplete) = convert_quantity(
-            table.resolve(&source).unwrap(),
-            &target_unit,
-            &target,
-            &mut tight,
-        )
-        .unwrap() else {
-            panic!("noninteger retention needs a third work unit");
-        };
-        assert_eq!(incomplete.limit_kind, LimitKind::WorkUnits);
-        assert_eq!(incomplete.charge_point, ChargePoint::UnitResultRetain);
-        assert_eq!(incomplete.consumed, 2);
-        assert_eq!(incomplete.next_charge, int(1));
-        assert_eq!(tight.consumed(LimitKind::ResultUnits), 0);
-
-        let mut admitted = tight_meter(3, 1, 1, decimal_digits);
-        let Outcome::Completed(conversion) = convert_quantity(
-            table.resolve(&source).unwrap(),
-            &target_unit,
-            &target,
-            &mut admitted,
-        )
-        .unwrap() else {
-            panic!("noninteger conversion completes with three work units");
-        };
-        match conversion.value() {
-            ConvertedValue::Exact(value) => assert_eq!(value, &rational(2)),
-            ConvertedValue::Decimal(value) => {
-                assert_eq!(value.value().normalized().coefficient(), &int(2));
-                assert_eq!(value.loss(), None);
-            }
-            ConvertedValue::Integer { .. } => panic!("the target was not integer"),
-        }
-        assert_eq!(admitted.consumed(LimitKind::WorkUnits), 3);
-        assert_eq!(admitted.consumed(LimitKind::ResultUnits), 1);
-    }
+    assert!(placed.loss().is_some());
+    assert_eq!(value, &Integer::zero());
 }
 
 /// Ordinary conversion targets keep their old refusal identity, while carried
@@ -586,74 +298,94 @@ fn noninteger_conversion_retention_keeps_one_work_unit() {
 #[test]
 fn carried_refusals_precede_membership_without_changing_legacy_targets() {
     let graph = energy_graph();
-    let table = UnitTable::declared(&graph);
-    let source_quantity = Quantity::new(rational(1), UnitId::declared(key(MILLIJOULE)));
+    let table = support::table_of(&graph);
+    let source_quantity = Quantity::new(rational(1), UnitId::Declared(key(MILLIJOULE)));
     let source = table.resolve(&source_quantity).unwrap();
     let target_unit = declared(&table, JOULE);
 
-    let legacy_decimal = DecimalType::new(int(1), int(2), 2, 2, RoundingMode::Exact).unwrap();
-    let legacy_integer = IntegerInterval::spanning(int(1), int(2));
-    for (target, expected) in [
-        (
-            QuantityTarget::Decimal(legacy_decimal.clone()),
-            InexactTarget::Decimal(Box::new(legacy_decimal)),
-        ),
-        (
-            QuantityTarget::Integer {
-                domain: legacy_integer.clone(),
+    let legacy_decimal = support::decimal(int(1), int(2), 2, 2, RoundingMode::Exact);
+    let refusal = refused(
+        convert_quantity(
+            source,
+            target_unit,
+            &QuantityTarget::Decimal(support::decimal(int(1), int(2), 2, 2, RoundingMode::Exact)),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        &refusal,
+        Refusal::InexactDecimal { target: InexactTarget::Decimal(t) } if **t == legacy_decimal
+    ));
+    assert_eq!(refusal.code(), Some("inexact_decimal"));
+    let refusal = refused(
+        convert_quantity(
+            source,
+            target_unit,
+            &QuantityTarget::Integer {
+                domain: support::interval(int(1), int(2)),
                 rounding: RoundingMode::Exact,
             },
-            InexactTarget::Integer(Box::new(legacy_integer)),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        &refusal,
+        Refusal::InexactDecimal {
+            target: InexactTarget::Integer(t),
+        } if **t == support::interval(int(1), int(2))
+    ));
+    assert_eq!(refusal.code(), Some("inexact_decimal"));
+
+    let exact_outside = support::decimal(int(1), int(2), 2, 2, RoundingMode::Exact);
+    assert!(matches!(
+        refused(
+            convert_quantity(
+                source,
+                target_unit,
+                &QuantityTarget::Carried(QuantityCarrier::Decimal(exact_outside)),
+            )
+            .unwrap()
         ),
-    ] {
-        let Outcome::Refused(refusal) =
-            convert_quantity(source, &target_unit, &target, &mut meter()).unwrap()
-        else {
-            panic!("legacy exact placement refuses");
-        };
-        assert_eq!(refusal, Refusal::InexactDecimal { target: expected });
-        assert_eq!(refusal.code(), Some("inexact_decimal"));
-    }
-
-    let exact_outside = DecimalType::new(int(1), int(2), 2, 2, RoundingMode::Exact).unwrap();
-    assert!(matches!(
-        convert_quantity(
-            source,
-            &target_unit,
-            &QuantityTarget::Carried(QuantityCarrier::Decimal(exact_outside)),
-            &mut meter(),
-        )
-        .unwrap(),
-        Outcome::Refused(Refusal::InexactConversion { .. })
+        Refusal::InexactConversion { .. }
     ));
 
-    let rounded_outside =
-        DecimalType::new(int(1), int(2), 2, 2, RoundingMode::NearestEven).unwrap();
+    let rounded_outside = support::decimal(int(1), int(2), 2, 2, RoundingMode::NearestEven);
     assert!(matches!(
-        convert_quantity(
-            source,
-            &target_unit,
-            &QuantityTarget::Carried(QuantityCarrier::Decimal(rounded_outside)),
-            &mut meter(),
-        )
-        .unwrap(),
-        Outcome::Refused(Refusal::DecimalOutOfDomain { .. })
+        refused(
+            convert_quantity(
+                source,
+                target_unit,
+                &QuantityTarget::Carried(QuantityCarrier::Decimal(rounded_outside)),
+            )
+            .unwrap()
+        ),
+        Refusal::DecimalOutOfDomain { .. }
     ));
 
-    let rounded_integer_outside = IntegerInterval::spanning(int(1), int(2));
+    let rounded_integer_outside = support::interval(int(1), int(2));
     assert!(matches!(
-        convert_quantity(
-            source,
-            &target_unit,
-            &QuantityTarget::Carried(QuantityCarrier::Integer {
-                domain: rounded_integer_outside,
-                rounding: RoundingMode::NearestEven,
-            }),
-            &mut meter(),
-        )
-        .unwrap(),
-        Outcome::Refused(Refusal::IntegerOutOfDomain { .. })
+        refused(
+            convert_quantity(
+                source,
+                target_unit,
+                &QuantityTarget::Carried(QuantityCarrier::Integer {
+                    domain: rounded_integer_outside,
+                    rounding: RoundingMode::NearestEven,
+                }),
+            )
+            .unwrap()
+        ),
+        Refusal::IntegerOutOfDomain { .. }
     ));
+}
+
+/// Roots in the cancelling target: enough that its structural encoding exceeds
+/// `INPUT_BYTES`.
+const ROOTS: u32 = 200;
+const INPUT_BYTES: u64 = 4096;
+
+fn small_limits() -> filament_canonical::Limits {
+    filament_canonical::Limits::new(INPUT_BYTES)
 }
 
 /// A source unit with no terms, and a target of `roots` dimension-cancelling
@@ -687,8 +419,8 @@ fn cancelling(roots: u32) -> (UnitGraph, CompoundUnit) {
         );
         terms.push((id(2, n), int(if n < roots / 2 { 1 } else { -1 })));
     }
-    let graph = UnitGraph::from_checked_nodes(&dimensions, &units).unwrap();
-    let target = graph.compound_unit(&terms).unwrap();
+    let graph = support::graph_from(&dimensions, &units).unwrap();
+    let target = graph.compound(&terms).unwrap();
     (graph, target)
 }
 
@@ -696,25 +428,32 @@ fn cancelling(roots: u32) -> (UnitGraph, CompoundUnit) {
 #[trace("TC-923", "FR-124-AC-4", "FR-128-AC-3")]
 #[test]
 fn an_unidentifiable_target_is_refused_with_the_identity_refusal() {
-    let (graph, target) = cancelling(200_000);
+    let (graph, target) = cancelling(ROOTS);
     let target = QuantityUnit::Compound(target);
-    let source_unit = QuantityUnit::Compound(graph.compound_unit(&[]).unwrap());
+    let source_unit = QuantityUnit::Compound(graph.compound(&[]).unwrap());
     assert!(target.has_dimension_of(&source_unit));
 
-    let mut table = UnitTable::declared(&graph);
-    let source_id = table.insert(source_unit.clone()).unwrap();
+    let mut table = support::table_of(&graph);
+    let source_id = table.admit(QuantityUnit::Compound(graph.compound(&[]).unwrap()));
     let scope = UnitScope::new(&table);
     let source = Quantity::new(rational(1), source_id);
-    let conversion = exact(&table, &source, &target, &mut meter());
+    let conversion = exact(&table, &source, &target);
 
-    let Err(refusal @ IdentityRefusal::InputBytes { bound, required }) = target.id() else {
+    let Ok(Err(refusal @ IdentityRefusal::InputBytes { bound, required })) =
+        target.id(small_limits(), &support::bounds(), &support::storage())
+    else {
         panic!("the structural term encoding exceeds its input bound");
     };
-    assert_eq!(bound, 16_777_216);
+    assert_eq!(bound, INPUT_BYTES);
     assert!(required > bound);
-    assert_eq!(target.id(), Err(refusal));
     assert_eq!(
-        conversion.identified_quantity(),
+        target.id(small_limits(), &support::bounds(), &support::storage()),
+        Ok(Err(refusal))
+    );
+    assert_eq!(
+        conversion
+            .identified_quantity(small_limits(), &support::bounds(), &support::storage())
+            .unwrap(),
         Err(HandoffRefusal::Identity(refusal))
     );
     // `identified_quantity` takes `&self` and no scope, so it cannot form a
@@ -727,17 +466,13 @@ fn an_unidentifiable_target_is_refused_with_the_identity_refusal() {
 #[test]
 fn a_declared_root_and_a_single_root_compound_keep_distinct_ids() {
     let graph = energy_graph();
-    let table = UnitTable::declared(&graph);
-    let joule = Quantity::new(rational(1), UnitId::declared(key(JOULE)));
-    let compound = QuantityUnit::Compound(graph.compound_unit(&[(key(JOULE), int(1))]).unwrap());
+    let table = support::table_of(&graph);
+    let joule = Quantity::new(rational(1), UnitId::Declared(key(JOULE)));
+    let compound = QuantityUnit::Compound(graph.compound(&[(key(JOULE), int(1))]).unwrap());
     let twin = declared(&table, JOULE);
 
-    let (declared_quantity, declared_unit) = exact(&table, &joule, &twin, &mut meter())
-        .identified_quantity()
-        .unwrap();
-    let (compound_quantity, compound_unit) = exact(&table, &joule, &compound, &mut meter())
-        .identified_quantity()
-        .unwrap();
+    let (declared_quantity, declared_unit) = exact(&table, &joule, twin).handoff().unwrap();
+    let (compound_quantity, compound_unit) = exact(&table, &joule, &compound).handoff().unwrap();
     assert_eq!(declared_unit.id().declared_key(), Some(&key(JOULE)));
     assert_eq!(
         compound_unit.id().compound_terms(),
@@ -748,9 +483,9 @@ fn a_declared_root_and_a_single_root_compound_keep_distinct_ids() {
     assert_ne!(declared_unit.id(), compound_unit.id());
 
     let mut scope = UnitScope::new(&table);
-    scope.form(compound_unit);
+    support::form(&mut scope, compound_unit);
     assert_eq!(scope.resolve(&compound_quantity).unwrap().unit(), &compound);
-    assert_ne!(scope.resolve(&compound_quantity).unwrap().unit(), &twin);
+    assert_ne!(scope.resolve(&compound_quantity).unwrap().unit(), twin);
     assert_eq!(declared_quantity.unit(), &declared_unit.id());
 }
 
@@ -758,26 +493,89 @@ fn a_declared_root_and_a_single_root_compound_keep_distinct_ids() {
 #[trace("TC-923", "FR-124-AC-3")]
 #[test]
 fn a_non_exact_conversion_into_an_unidentifiable_target_is_not_exact() {
-    let (graph, target) = cancelling(200_000);
+    let (graph, target) = cancelling(ROOTS);
     let target = QuantityUnit::Compound(target);
-    let source_unit = QuantityUnit::Compound(graph.compound_unit(&[]).unwrap());
-    let mut table = UnitTable::declared(&graph);
-    let source_id = table.insert(source_unit).unwrap();
+    let source_unit = QuantityUnit::Compound(graph.compound(&[]).unwrap());
+    let mut table = support::table_of(&graph);
+    let source_id = table.admit(source_unit);
     let source = Quantity::new(rational(1), source_id);
-    let decimal =
-        filament_exact::DecimalType::new(int(0), int(10), 0, 0, RoundingMode::Exact).unwrap();
+    let decimal = support::decimal(int(0), int(10), 0, 0, RoundingMode::Exact);
     let Outcome::Completed(conversion) = convert_quantity(
         table.resolve(&source).unwrap(),
         &target,
         &QuantityTarget::Decimal(decimal),
-        &mut meter(),
     )
     .unwrap() else {
         panic!("the conversion completes");
     };
-    assert!(target.id().is_err());
+    assert!(matches!(
+        target.id(small_limits(), &support::bounds(), &support::storage()),
+        Ok(Err(_))
+    ));
     assert_eq!(
-        conversion.identified_quantity(),
+        conversion
+            .identified_quantity(small_limits(), &support::bounds(), &support::storage())
+            .unwrap(),
         Err(HandoffRefusal::NotExact)
     );
+}
+
+fn metre_graph_table() -> UnitTable {
+    support::table_of(&energy_graph())
+}
+
+fn into_integer(bounds: &filament_exact::Bounds) -> Outcome<Conversion> {
+    let table = metre_graph_table();
+    let quantity = Quantity::new(rational(2), UnitId::Declared(key(METRE)));
+    filament_semantic_value::quantity::convert_quantity(
+        table.resolve(&quantity).unwrap(),
+        declared(&table, METRE),
+        &QuantityTarget::Integer {
+            domain: support::interval(int(-2), int(2)),
+            rounding: RoundingMode::Exact,
+        },
+        bounds,
+        &support::storage(),
+    )
+    .unwrap()
+}
+
+/// Exact `2 m` into `Int[-2, 2]` completes as the integer `2` with no loss; an
+/// occurrence limit of 0 stops with `ValueOccurrences` and returns nothing; a
+/// cancelled handle stops with the recorded cause.
+#[trace("TC-923", "FR-124-AC-7")]
+#[test]
+fn an_exact_integer_placement_completes_and_stops_on_a_limit_or_cancellation() {
+    let Outcome::Completed(conversion) = into_integer(&support::bounds()) else {
+        panic!("the conversion completes");
+    };
+    assert!(matches!(
+        conversion.value(),
+        ConvertedValue::Integer { value, .. } if value == &int(2)
+    ));
+    assert!(conversion.value().loss().is_none());
+
+    let mut limits = support::limits();
+    limits.value_occurrences = 0;
+    assert!(matches!(
+        into_integer(&support::bounds_with(limits)),
+        Outcome::Stopped(Stop::ValueLimit {
+            limit: filament_exact::LimitKind::ValueOccurrences,
+            ..
+        })
+    ));
+
+    for cause in [
+        filament_exact::CancelCause::Requested,
+        filament_exact::CancelCause::Deadline,
+    ] {
+        let cancel = filament_exact::Cancel::new();
+        cancel.cancel(cause);
+        let mut limits = support::limits();
+        limits.value_occurrences = u64::MAX;
+        assert!(matches!(
+            into_integer(&filament_exact::Bounds::new(limits, cancel)),
+            Outcome::Stopped(Stop::Cancelled { cause: seen }) if seen == cause
+        ));
+    }
 }

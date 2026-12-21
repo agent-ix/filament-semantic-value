@@ -33,11 +33,11 @@ carrier and QExact bounded retained-type equality helper are available.
    zero endpoint returns the typed size stop. An actual-only bound mutant must
    fail the expected-endpoint cases.
 3. Pre-cancel the original handle and cancel it on a late observed kernel limb
-   step. Assert original cause, rooted type-link locus and cumulative spend
+   step. Assert original cause, rooted type-link locus and cumulative supplied-event count
    equal to the independently enumerated prior events plus this link's one
    event, with no following step or result. Exercise a genuinely reachable
    kernel size conversion or allocation denial if one exists and inspect its
-   typed request at the same locus. Observe that evaluator charges do not move.
+   typed request at the same locus.
 4. Repeat a paired numeric link without a configured B at FSV's direct API. Assert one
    permitted type-link event then `UnsupportedHelper::NumericDomain`, with no
    equality work. Deny that event and cancel at its boundary separately to
@@ -51,7 +51,7 @@ carrier and QExact bounded retained-type equality helper are available.
 The event count and rooted ordinal follow the existing walk. Bounded numeric
 equality completes or returns the distinct typed kernel stop at that locus;
 limb work creates no new logical event. With no authentic B the helper remains
-unsupported after its initiating event. No evaluator charge or partial
+unsupported after its initiating event. No partial
 admission escapes.
 
 ## Status

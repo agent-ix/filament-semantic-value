@@ -47,9 +47,9 @@ attached to its producer-verified final key and member bindings.
    before attachment. Failed validation or reservation SHALL leave the logical
    descriptor, member index and joins unchanged. A retry SHALL retain successful
    identical input to succeed after the denial is removed.
-4. Union topology admission SHALL charge the environment's one admission work
-   limit and poll its cancellation handle; running out SHALL be the named work
-   limit. Sealing and Union member lookup SHALL NOT take a separate budget.
+4. Union topology admission SHALL poll the caller's cancellation handle;
+   a cancellation SHALL be the recorded `Stop::Cancelled`. Sealing and Union member
+   lookup SHALL NOT take a separate budget.
    Union payload membership SHALL be decided by the single typed-event
    admission walk (FR-109), never by a second walk in this module. Existing
    non-Union declaration admission charge points and typed causes SHALL remain
@@ -67,7 +67,7 @@ attached to its producer-verified final key and member bindings.
 | FR-115-AC-1 | Resolved identifiers and ordered position types are readable before binding, including named Option-escaping recursion and all-member IEEE inspection; unsealed runtime member construction and admission refuse. | Test |
 | FR-115-AC-2 | Exact complete verified sealing retains the original handle and topology and exposes inverse final-key joins. Wrong count/order/name/declaration, resealing and final-key collisions preserve their typed cause and leave the environment unchanged. With the structural `VariantId` from exact #101, a member's key is derived from the final declaration key and its identifier, so a distinct-name duplicate member key is unrepresentable; duplicate member names remain refused during topology admission. | Test |
 | FR-115-AC-3 | Actual Union registry, traversal and each sealing destination reservation can deny with FR-108's exact native request and classification. No partial binding or join is exposed; identical input succeeds after removing denial. Byte-request and capacity controls retain distinct carriers. | Test |
-| FR-115-AC-4 | Union topology admission charges the environment's admission work limit with exact N/N-1 behaviour over the 5,000-member and 1,000-Option fixtures, and observes its cancellation handle. Released non-Union limits and both Record/Tuple prior-stop regressions remain unchanged. | Test |
+| FR-115-AC-4 | Union topology admission over the 5,000-member and 1,000-Option fixtures completes, and a cancelled handle stops it with the recorded cause. Released non-Union limits and both Record/Tuple prior-stop regressions remain unchanged. | Test |
 | FR-115-AC-5 | A Record or Tuple carrier keyed with a union's internal handle or final key is not admitted at that union's type, directly or inside an Option, before and after sealing. | Test |
 
 ## Dependencies

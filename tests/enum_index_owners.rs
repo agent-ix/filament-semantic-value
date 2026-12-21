@@ -5,7 +5,8 @@ mod common;
 use std::cell::Cell;
 use triomphe::Arc;
 
-use filament_semantic_value::enumeration::{EnumDeclaration, EnumMemberIndex};
+use filament_exact::{Bounds, Cancel, StorageBudget, StorageClass, ValueLimits};
+use filament_semantic_value::enumeration::{EnumDeclaration, EnumMemberIndex, EnumValue};
 use ix_trace_rs::trace;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -67,12 +68,39 @@ impl Retention {
     }
 }
 
+fn member(declaration: &EnumDeclaration, case: &str, key: filament_exact::NodeKey) -> EnumValue {
+    let bounds = Bounds::new(
+        ValueLimits {
+            integer_bits: 1 << 20,
+            decimal_digits: 1 << 20,
+            scale_expansion: 1 << 20,
+            text_input_bytes: 1 << 20,
+            text_scalars: 1 << 20,
+            normalized_scalars: 1 << 20,
+            unit_edges: 1 << 20,
+            value_occurrences: 1 << 20,
+        },
+        Cancel::new(),
+    );
+    let storage = StorageBudget::new(StorageClass::Workspace, 1 << 30);
+    declaration
+        .member(case, key, &bounds, &storage)
+        .expect("generous bounds")
+        .unwrap()
+}
+
+fn record(index: &mut EnumMemberIndex, member: EnumValue) {
+    index
+        .record(member, &common::bounds(), &common::storage())
+        .expect("generous bounds");
+}
+
 fn index() -> EnumMemberIndex {
     let declaration =
         EnumDeclaration::model_owned(common::node(1), vec!["A".into(), "é".into()]).unwrap();
     let mut index = EnumMemberIndex::default();
-    index.record(declaration.member("A", common::node(2)).unwrap());
-    index.record(declaration.member("é", common::node(3)).unwrap());
+    record(&mut index, member(&declaration, "A", common::node(2)));
+    record(&mut index, member(&declaration, "é", common::node(3)));
     index
 }
 
@@ -84,7 +112,7 @@ fn caller_ledger_retains_each_native_payload_once_and_each_outgoing_reference_se
     let independent = index();
     let mut changed = original.clone();
     let extra = EnumDeclaration::model_owned(common::node(4), vec!["new case".into()]).unwrap();
-    changed.record(extra.member("new case", common::node(5)).unwrap());
+    record(&mut changed, member(&extra, "new case", common::node(5)));
     let mut ledger = Retention {
         consumed: Cell::new(17),
         ceiling: 100,

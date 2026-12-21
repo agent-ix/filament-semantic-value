@@ -175,8 +175,8 @@ FR-119-AC-1 through FR-119-AC-26. This is a planned FSV counterpart of
    manifest fields, no `resolve` on `PartialPopulationRows`, and no conversion
    of partial rows into a closed manifest. Check read-only accessors for state,
    rows in `P` order, `source_rows` and stop. Use read instrumentation and
-   structural clones to check equal repeated results, zero allocations and
-   charges, and no mutation across `complete`, `targets`, `sources` and
+   structural clones to check equal repeated results, zero allocations
+   and no mutation across `complete`, `targets`, `sources` and
    `resolve`. Inspect read signatures and bodies for no object-field, population
    member-list, path, clock or global access, and allocation-free reads. Inspect
    that only the transient manifest types borrow the environment. Inspect
@@ -200,7 +200,7 @@ FR-119-AC-1 through FR-119-AC-26. This is a planned FSV counterpart of
    checked-unit/source pairing; a common `TypeEnvironment` alone cannot
    establish that the caller paired the same source.
 7. Inject denial at actual table and extent reservation boundaries; assert
-   `Allocation` carries the observed `StorageRequest` amount and unit.
+   `Stopped` carries the kernel `Stop`; an allocator denial reports its size in bytes.
    Exercise checked size overflow for `Capacity`. Compare state with its
    pre-attempt clone and retry after removing denial.
 8. Build one closed reusable population catalog from static population
@@ -221,7 +221,7 @@ FR-119-AC-1 through FR-119-AC-26. This is a planned FSV counterpart of
    existing state view. Also run the existing row-limit, enumeration-error and
    partial-outcome cases to confirm the original `from_enumerator` behavior
    remains unchanged. Consume another normally exhausted outcome with
-   `into_owned_catalog`, then drop the source environment and outcome. Resolve
+   `into_catalog`, then drop the source environment and outcome. Resolve
    through a state view using the catalog's exposed environment: results must
    match a fresh manifest built with that environment, while a distinct
    environment reference remains `Undecidable`. Confirm a partial outcome

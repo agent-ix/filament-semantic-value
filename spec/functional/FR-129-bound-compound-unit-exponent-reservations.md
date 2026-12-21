@@ -52,9 +52,9 @@ governs the upstream encoder's allocation classification.
    with the additional bytes requested by that failed reservation. It SHALL
    return no id and SHALL NOT classify the failure as `InputBytes` or
    `NonCanonical`.
-4. FSV SHALL use `Integer::try_clone` and
-   `Integer::try_to_decimal_string` at this boundary. It SHALL NOT use
-   `Integer::clone` or `Integer::to_string` for these two operations, or add a
+4. FSV SHALL use `Integer::to_decimal_text` under the caller's `Bounds` and
+   `StorageBudget` at this boundary, and borrow each exponent rather than copy
+   it. It SHALL NOT use `Integer::to_string` for this operation, or add a
    second integer implementation.
 5. For controlled verification, FSV SHALL put exponent copying, decimal
    emission, their error projections, and structural-id construction in one
@@ -72,16 +72,15 @@ governs the upstream encoder's allocation classification.
 | --- | --- | --- |
 | FR-129-AC-1 | For ordered roots with one inline positive exponent and one large negative exponent, `compound_unit_id` returns the same structural `UnitId::Compound` terms, roots, signs and mathematical exponents supplied; its bounded RFC 8785 term encoding contains the full canonical decimal exponent strings in the same term order and no digest or encoded byte array is the returned id. | Test |
 | FR-129-AC-2 | For the same term preimage, a limit equal to its complete canonical byte length succeeds and a limit one byte shorter returns `InputBytes { bound: length - 1, required: length }`, with no id. With an earlier limit crossed while writing an exponent, `required` equals the canonical encoder's reached output count including preceding structural bytes, and exceeds `bound`; it is not just that exponent's decimal length or necessarily the complete final preimage length. | Test |
-| FR-129-AC-3 | In the private core serving public `compound_unit_id`, injected `IntegerCopyError::Allocation { requested }` and `IntegerDecimalError::Allocation { requested }` from the two fallible call sites each return `IdentityRefusal::Allocation` with the unchanged requested value, no id, and no `InputBytes` or `NonCanonical`. Inspection confirms the public function delegates to that core with the real exact APIs, so the public production path has the same behavior; exact's independently controlled reservation tests establish that each upstream requested value is the actual additional reservation bytes. | Test and Inspection |
-| FR-129-AC-4 | Inspection of the compound identity construction and encoding path finds `Integer::try_clone` and `Integer::try_to_decimal_string`, maps their allocation errors to `IdentityRefusal::Allocation { requested }`, retains the structural `UnitId` output, and finds no infallible exponent `clone`/`to_string`, digest conversion or duplicate integer implementation on that path. | Inspection |
+| FR-129-AC-3 | `compound_unit_id` and the private `compound_identity` serving it reserve every copy, exponent spelling and the result vector from the caller's storage budget. A budget below the exact fit stops with the kernel `Stop` (`WorkspaceLimit` at the caller's bound, or `Allocation` for a refused allocator request), and a cancelled handle with its recorded cause; neither returns an id, `InputBytes` or `NonCanonical`. | Test |
+| FR-129-AC-4 | Inspection of the compound identity construction and encoding path finds `Integer::to_decimal_text` called with the caller's `Bounds` and `StorageBudget`, reports its stop as the kernel `Stop`, retains the structural `UnitId` output, and finds no infallible exponent `clone`/`to_string`, digest conversion or duplicate integer implementation on that path. | Inspection |
 
 ## Dependencies
 
 - [FR-128](./FR-128-consume-structural-identities.md) owns FSV's structural
   unit identity; [FR-124](./FR-124-identified-quantity-from-an-exact-conversion.md)
   propagates its refusal through the exact quantity handoff.
-- `filament-exact` supplies fallible `Integer::try_clone` and bounded
-  `Integer::try_to_decimal_string`. Its
+- `filament-exact` supplies the bounded `Integer::to_decimal_text`. Its
   [FR-390](ix://agent-ix/filament-exact/FR-390) AC-1/4 injected-denial test
   establishes the requested-byte provenance for both APIs.
   `filament-canonical` owns RFC 8785 encoding and the caller's byte limit.

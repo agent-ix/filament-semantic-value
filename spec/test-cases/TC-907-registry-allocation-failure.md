@@ -32,7 +32,7 @@ out-of-memory result from a malformed declaration or an exhausted budget.
    Assert no environment or partial descriptor/index/key join escapes. Retry
    without denial and compare the complete registry and member links with a
    fresh successful admission.
-4. Run existing `work_units` and `ancestor_steps` N-1/N controls, an invalid
+4. Run the existing `ancestor_steps` N-1/N controls, an invalid
    declaration, cancellation, canonical identity-preimage allocation
    failure, and the released checked-invariant cause controls. Assert each
    original classification and its original bound/counter or cause. Inspect
@@ -52,4 +52,4 @@ that can reach the new failure uses the carrier.
 
 Planned for the IR-713 implementation. FSL's consumer test and criterion are
 owned in `agent-ix/filament-spec-language` under FR-082; this FSV test case does
-not claim to verify FSL evaluation or charge behavior.
+not claim to verify FSL evaluation behavior.

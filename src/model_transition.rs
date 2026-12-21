@@ -1090,69 +1090,13 @@ mod funding_tests {
 
     #[trace("FR-120-AC-20", "FR-120-AC-23")]
     #[test]
-    fn construction_retains_original_shared_scope_ceiling_and_native_cancel() {
-        use filament_exact::{
-            Cancel, CancelCause, Charge, ChargePoint, Incomplete, Integer, LimitKind, ScalarLimits,
-            WorkScope,
-        };
+    fn construction_retains_original_native_cancel() {
+        use filament_exact::{Cancel, CancelCause};
         #[derive(Debug, Eq, PartialEq, thiserror::Error)]
         enum Stop {
-            #[error("original shared scope: {0:?}")]
-            Scope(Incomplete),
             #[error("original cancellation: {0:?}")]
             Cancelled(CancelCause),
         }
-        let limits = ScalarLimits {
-            integer_bits: 64,
-            decimal_digits: 20,
-            scale_expansion: 0,
-            text_input_bytes: 128,
-            text_scalars: 128,
-            normalized_scalars: 128,
-            unit_edges: 0,
-            value_occurrences: 16,
-            work_units: 4,
-            result_units: 16,
-            projection_bytes: 0,
-        };
-        let scope = WorkScope::new(limits);
-        scope
-            .meter()
-            .charge(Charge::new(ChargePoint::CollectionVisit).work(Integer::from(2_u64)))
-            .unwrap();
-        let mut caller = scope
-            .narrow(ScalarLimits {
-                work_units: 3,
-                ..limits
-            })
-            .meter();
-        let mut visits = 0;
-        let actual = ModelTransition::new_with_admission(
-            "true".to_owned(),
-            None,
-            Vec::new(),
-            Limits::new(128),
-            &mut |request| {
-                visits += 1;
-                if let ReservationRequest::Work { units, .. } = request {
-                    caller
-                        .charge(
-                            Charge::new(ChargePoint::CollectionVisit).work(Integer::from(units)),
-                        )
-                        .map_err(Stop::Scope)?;
-                }
-                Ok(())
-            },
-        );
-        let Err(TransitionFundingRefusal::Caller(Stop::Scope(cause))) = actual else {
-            panic!("the original stricter shared scope must stop native input inspection")
-        };
-        assert_eq!(cause.limit_kind, LimitKind::WorkUnits);
-        assert_eq!((cause.limit, cause.consumed), (3, 3));
-        assert_eq!(cause.next_charge, Integer::one());
-        assert_eq!(scope.consumed_work(), 3);
-        assert_eq!(visits, 2);
-
         for before_start in [true, false] {
             let cancel = Cancel::new();
             if before_start {

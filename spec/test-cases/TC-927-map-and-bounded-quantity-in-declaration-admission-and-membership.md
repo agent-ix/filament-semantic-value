@@ -22,16 +22,12 @@ new variant as it handled the old ones.
 1. Build `Map<Text, Float64>`, `Option<Map<Text, Float32>>`,
    `Map<Text, Option<Sequence<Float64>>>`, `Map<Text, Integer>`,
    `Map<Text, BoundedQuantity>` and a float-free record map; call
-   `contains_ieee` and the metered form on each, and compare the metered charge
-   of a `Map` link with the charge of the corresponding `Collection` link
-   (AC-1).
+   `contains_ieee` on each (AC-1).
 2. Declare record fields of `Map<Text, Float64>`, `Option<Map<Text, Float32>>`,
-   `Sequence<Map<Text, Float64>>` and `Set<Map<Text, Float64>>` through plain
-   and metered admission (AC-2).
+   `Sequence<Map<Text, Float64>>` and `Set<Map<Text, Float64>>` through admission (AC-2).
 3. Declare fields whose map value is `Population`, `Option<Population>`,
    `Sequence<Population>`, an unregistered `Composite` and a `Reference` to a
-   non-object type; repeat each inside `Option` and `Collection`; compare plain
-   and metered causes (AC-3).
+   non-object type; repeat each inside `Option` and `Collection`; compare the causes (AC-3).
 4. Declare union members whose positions are `Map<Text, Integer>`,
    `Option<Map<Text, Composite>>` and `Map<Text, Map<Text, Boolean>>`; run with
    exactly the needed work and with one unit fewer (AC-4).
@@ -98,16 +94,13 @@ new variant as it handled the old ones.
 
 ## Expected Results
 
-- Step 1: true for the first three types, false for the last three; the `Map`
-  charge equals the `Collection` charge.
+- Step 1: true for the first three types, false for the last three.
 - Step 2: the first three declarations are accepted; the `Set` declaration is
   refused `OperatorIneligible`.
 - Step 3: `OperatorIneligible` for the three population shapes,
   `UnknownDeclaration` naming the key, `Type(TypeMismatch)` for the reference;
-  identical in the plain and metered walks and inside `Option` and
-  `Collection`.
-- Step 4: all three walk to the leaf at the independently counted charge; one
-  fewer unit stops with the established work limit.
+  identical inside `Option` and `Collection`.
+- Step 4: all three walk to the leaf; a pre-cancelled handle stops at the first link with the recorded cause.
 - Step 5: accepted for the unbounded map, `[0, 4]` map and the `Option` form;
   refused as a non-escaping cycle for `Map [1, 4]` and for `Sequence [1, 4]`;
   the named edge keeps its name.

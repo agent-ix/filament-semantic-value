@@ -3,7 +3,7 @@
     {
       "id": "hero",
       "width": 980, "height": 330,
-      "label": "A quantity is an exact magnitude plus a unit id. A unit table resolves the id to a dimension and a conversion path. An operation first type-checks the units; mismatched dimensions are ill-typed and consume nothing. Otherwise it is evaluated under a meter and ends as completed (a value plus any loss record), undefined, refused or incomplete.",
+      "label": "A quantity is an exact magnitude plus a unit id. A unit table resolves the id to a dimension and a conversion path. An operation first type-checks the units; mismatched dimensions are ill-typed and consume nothing. Otherwise it is evaluated within the caller's bounds and ends as completed (a value plus any loss record), undefined, refused or stopped by a limit or cancellation.",
       "items": [
         {"k":"box","at":[0,10,200,56],"role":"ink","title":"quantity a","subs":["exact magnitude · unit id"]},
         {"k":"box","at":[0,90,200,56],"role":"ink","title":"quantity b","subs":["exact magnitude · unit id"]},
@@ -12,9 +12,9 @@
         {"k":"line","points":[[200,38],[235,38],[235,108],[267,108]]},
         {"k":"line","points":[[200,118],[267,118]]},
         {"k":"line","points":[[200,228],[235,228],[235,128],[267,128]],"role":"model"},
-        {"k":"box","at":[270,220,170,56],"role":"evidence","title":"ill-typed","subs":["nothing charged"]},
+        {"k":"box","at":[270,220,170,56],"role":"evidence","title":"ill-typed","subs":["nothing consumed"]},
         {"k":"line","points":[[355,146],[355,217]],"role":"evidence"},
-        {"k":"box","at":[510,90,170,56],"role":"logic","title":"evaluate","subs":["exact · under a meter"]},
+        {"k":"box","at":[510,90,170,56],"role":"logic","title":"evaluate","subs":["exact · within bounds"]},
         {"k":"line","points":[[440,118],[507,118]],"role":"logic"},
         {"k":"line","points":[[680,118],[705,118]],"role":"logic","arrow":false},
         {"k":"line","points":[[705,38],[705,296]],"role":"logic","arrow":false},
@@ -25,7 +25,7 @@
         {"k":"line","points":[[705,210],[737,210]],"role":"evidence"},
         {"k":"box","at":[740,182,240,56],"role":"evidence","title":"refused","subs":["input rejected"]},
         {"k":"line","points":[[705,296],[737,296]],"role":"evidence"},
-        {"k":"box","at":[740,268,240,56],"role":"evidence","title":"incomplete","subs":["meter ran out"]},
+        {"k":"box","at":[740,268,240,56],"role":"evidence","title":"stopped","subs":["limit · cancel"]},
         {"k":"legend","at":[0,326],"entries":[["ink","input","box"],["logic","compiler stage","box"],["model","checked package / IR","box"],["evidence","outcome","box"]]}
       ]
     },

@@ -10,6 +10,7 @@ thread_local! {
     static REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
     static FAILED_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    static ONLY_SIZE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// System allocator with a thread-local, one-shot denial.
@@ -21,6 +22,9 @@ fn deny(size: usize) -> bool {
             count.set(Some(current + 1));
         }
     });
+    if ONLY_SIZE.with(|only| only.get().is_some_and(|only| only != size)) {
+        return false;
+    }
     REMAINING.with(|remaining| match remaining.get() {
         Some(0) => {
             remaining.set(None);
@@ -80,9 +84,17 @@ pub fn arm(successful: usize) {
     REMAINING.with(|remaining| remaining.set(Some(successful)));
 }
 
+/// Deny the allocation after `successful` successful requests of exactly
+/// `size` bytes on this thread; requests of other sizes are never denied.
+pub fn arm_size(size: usize, successful: usize) {
+    ONLY_SIZE.with(|only| only.set(Some(size)));
+    arm(successful);
+}
+
 /// Restore allocation and return the real denied layout size, if reached.
 pub fn disarm() -> Option<usize> {
     REMAINING.with(|remaining| remaining.set(None));
+    ONLY_SIZE.with(|only| only.set(None));
     FAILED_BYTES.with(Cell::take)
 }
 

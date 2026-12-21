@@ -15,7 +15,7 @@ values, including the result of an operation that produces no value.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
-  <img alt="A quantity is an exact magnitude plus a unit id. A unit table resolves the id to a dimension and a conversion path. An operation first type-checks the units; mismatched dimensions are ill-typed and consume nothing. Otherwise it is evaluated under a meter and ends as completed (a value plus any loss record), undefined, refused or incomplete." src="docs/images/hero-light.svg">
+  <img alt="A quantity is an exact magnitude plus a unit id. A unit table resolves the id to a dimension and a conversion path. An operation first type-checks the units; mismatched dimensions are ill-typed and consume nothing. Otherwise it is evaluated within the caller's bounds and ends as completed (a value plus any loss record), undefined, refused or stopped by a limit or cancellation." src="docs/images/hero-light.svg">
 </picture>
 
 > **Status: public prerelease.** The API is still changing and the crate is not
@@ -25,8 +25,8 @@ values, including the result of an operation that produces no value.
 
 | A raw number lacks | This crate adds | Module |
 | --- | --- | --- |
-| a unit | an exact magnitude plus a unit id, resolved through a unit table to a dimension and an exact conversion path to a canonical root; mismatched dimensions are refused before anything is charged | `quantity`, `unit` |
-| a stated way to end | every computation stops as completed, undefined, refused or incomplete (the kernel's outcome) | `stop` |
+| a unit | an exact magnitude plus a unit id, resolved through a unit table to a dimension and an exact conversion path to a canonical root; mismatched dimensions are refused before anything is computed | `quantity`, `unit` |
+| a stated way to end | every computation stops as completed, undefined, refused or stopped by a limit or cancellation (the kernel's `Outcome` and `Stop`) | `filament-exact` |
 | a record of what was dropped | a loss record for each rounding or IEEE conversion step, tied to the expression that produced it | `loss`, `location` |
 | a place | an origin (which declaration) and a child-index path inside it | `location` |
 | a declared shape | records, tuples, unions and model object types checked against a registry, with checked equality | `declaration`, `enumeration` |
@@ -48,7 +48,8 @@ let (position, rect) = env.union_member_named(key(1), "Rect").unwrap();
 assert_eq!(position, 0);
 assert_eq!(rect.positions(), &[ValueType::Integer, ValueType::Integer]);
 assert_eq!(rect.member().unwrap().variant(), variant(12));
-assert_eq!(env.union_member(key(1), variant(10)).unwrap().0, 1);
+let member = env.union_member(&key(1), &variant(10), &bounds).unwrap();
+assert_eq!(member.unwrap().0, 1);
 assert!(env.union_member_named(key(1), "rect").is_none());
 let empty = env.union(key(1), variant(10), vec![]).unwrap();
 assert_eq!(empty.occ(), Integer::one());
@@ -61,18 +62,13 @@ assert!(env.admits(&ValueType::Composite(key(1)), &value).unwrap());
 `shape()`, `key` and `variant` are small helpers defined in that file. A
 payload with the wrong number or type of positions is refused.
 
-## Reservation-control test seam
+## Bounds and storage
 
-External tests can use `TypeEnvironment::new_with_reservation` or
-`bounded_with_reservation` to observe the exact `StorageRequest` made by a real
-admission reservation. The callback can permit the allocator, classify that
-request as `AllocationDenied`, or classify it as `CapacityExceeded` and check
-the resulting `EnvironmentFailure`. `TypeEnvironment::admits_with_reservation`
-provides the same control at membership worklist and retained-path growth
-boundaries. The callback is called only when the corresponding structure needs
-more storage; it cannot provide a declaration result or inject an
-`EnvironmentFailure` directly. Ordinary callers use `new`, `bounded`, and
-`admits`, which retain their normal allocator behavior.
+Every fallible operation takes the caller's `Bounds` and `StorageBudget`.
+`TypeEnvironment::bounded(.., bounds, storage)` and `admits(.., bounds, storage)` report
+cancellation, a value limit, a storage bound or an allocator denial as the kernel `Stop`
+inside `EnvironmentError::Stopped`, unchanged; an allocation denial names its size in
+bytes. A refusal of the declarations is `EnvironmentError::Failure`.
 
 ## Modules
 
@@ -83,7 +79,7 @@ more storage; it cannot provide a declaration result or inject an
 | `containment`, `object_closure` | value graphs and object references |
 | `relationship_extent`, `supplied_membership` | model-supplied navigation extents and the accounting for membership checks |
 | `fairness`, `model_transition` | checked property and fairness values, and the applied operation a transition system steps by, in canonical RFC 8785 form |
-| `stop`, `loss`, `location` | how a computation ends, what it dropped, and where |
+| `loss`, `location` | what a computation dropped, and where |
 | `call`, `checking`, `definition`, `semantic_node` | refusal vocabularies and admission limits that callers and backends share |
 | `node_table` | shared `Debug` text that writes each structural node once; the `std` feature, on by default, turns sharing on |
 
@@ -95,8 +91,8 @@ more storage; it cannot provide a declaration result or inject an
 </picture>
 
 This crate depends on
-[filament-exact](https://github.com/agent-ix/filament-exact) for the exact values and
-meter, and on [filament-canonical](https://github.com/agent-ix/filament-canonical)
+[filament-exact](https://github.com/agent-ix/filament-exact) for the exact values, bounds and
+storage budgets, and on [filament-canonical](https://github.com/agent-ix/filament-canonical)
 for the one RFC 8785 encoder (without `std`). It is used by
 [filament-spec-language](https://github.com/agent-ix/filament-spec-language), whose
 evaluator and checker share these values.
