@@ -1389,7 +1389,8 @@ mod tests {
         let owner = reference(4, "native");
         let json = |source| {
             Value::JsonObject(
-                filament_exact::JsonObject::from_json_text(source).expect("valid JSON object"),
+                filament_exact::JsonObject::from_json_text(source, &bounds(), &storage(1 << 30))
+                    .expect("valid JSON object"),
             )
         };
         let closure = |json| {

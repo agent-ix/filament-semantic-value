@@ -9,9 +9,9 @@ mod common;
 mod support;
 
 use filament_exact::{
-    from_admitted, from_admitted_map, ClockPlaceReference, CollectionKind, CollectionType,
-    FieldValue, IllTypedCause, Integer, MapType, ObjectId, ObjectReference, OptionValue, Outcome,
-    Presence, UnionMember, UniverseId, Value, ValueType,
+    from_admitted_map, ClockPlaceReference, CollectionKind, CollectionType, FieldValue,
+    IllTypedCause, Integer, MapType, ObjectReference, OptionValue, Outcome, Presence, UnionMember,
+    UniverseId, Value, ValueType,
 };
 use filament_semantic_value::declaration::{
     CompositeDeclaration, CompositeShape, DeclarationCause, EnvironmentError, EnvironmentFailure,
@@ -62,8 +62,13 @@ fn clock_type() -> ValueType {
     ValueType::ClockReference
 }
 
+fn admits(ty: &ValueType, value: &Value) -> bool {
+    ty.admits(value, &support::bounds(), &support::storage())
+        .expect("fixture admission completes")
+}
+
 fn sequence_of_clock() -> ValueType {
-    ValueType::collection(CollectionType::new(
+    common::collection(CollectionType::new(
         CollectionKind::Sequence,
         clock_type(),
         None,
@@ -71,25 +76,25 @@ fn sequence_of_clock() -> ValueType {
 }
 
 fn set_of_clock() -> ValueType {
-    ValueType::collection(CollectionType::new(CollectionKind::Set, clock_type(), None))
+    common::collection(CollectionType::new(CollectionKind::Set, clock_type(), None))
 }
 
 fn clock_keyed_map() -> ValueType {
-    ValueType::map(
+    common::map(
         MapType::new(clock_type(), ValueType::Integer, None)
             .expect("a clock reference is a leaf key"),
     )
 }
 
 fn map_of_clock() -> ValueType {
-    ValueType::map(MapType::new(ValueType::String, clock_type(), None).expect("leaf key admits"))
+    common::map(MapType::new(ValueType::String, clock_type(), None).expect("leaf key admits"))
 }
 
 fn object_reference(key: &str) -> ObjectReference {
-    ObjectReference::new(
+    common::object_reference(
         common::universe(1),
         common::effective(1),
-        ObjectId::new(key).expect("non-empty key"),
+        common::object_id(key),
     )
 }
 
@@ -113,7 +118,13 @@ fn new_environment(
 fn declaring_environment() -> Result<TypeEnvironment, EnvironmentFailure> {
     let union = common::node(3);
     let member = UnionMemberDeclaration::from_verified(
-        UnionMember::from_admitted(union.clone(), "Armed").unwrap(),
+        UnionMember::construct(
+            union.clone(),
+            "Armed".into(),
+            &support::bounds(),
+            &support::storage(),
+        )
+        .expect("fixture union member admits"),
         vec![clock_type()],
     );
     new_environment(
@@ -123,7 +134,7 @@ fn declaring_environment() -> Result<TypeEnvironment, EnvironmentFailure> {
                 "Call",
                 CompositeShape::Record(vec![
                     FieldDeclaration::new("r", clock_type(), Presence::Required),
-                    FieldDeclaration::new("o", ValueType::option(clock_type()), Presence::Required),
+                    FieldDeclaration::new("o", common::option(clock_type()), Presence::Required),
                     FieldDeclaration::new("s", sequence_of_clock(), Presence::Required),
                     FieldDeclaration::new("m", map_of_clock(), Presence::Required),
                     FieldDeclaration::new("e", set_of_clock(), Presence::Required),
@@ -151,9 +162,21 @@ fn declaring_environment() -> Result<TypeEnvironment, EnvironmentFailure> {
 #[test]
 fn clock_reference_is_an_admitted_leaf_in_every_declaration_position() {
     let environment = declaring_environment().expect("clock-reference members admit");
-    assert_eq!(environment.runtime_type(&clock_type()), Some(clock_type()));
-    let optional = ValueType::option(clock_type());
-    assert_eq!(environment.runtime_type(&optional), Some(optional.clone()));
+    assert_eq!(
+        environment
+            .runtime_type(&clock_type(), &support::bounds(), &support::storage())
+            .expect("clock-reference runtime type check completes"),
+        Some(clock_type())
+    );
+    let optional = common::option(clock_type());
+    let runtime = environment
+        .runtime_type(&optional, &support::bounds(), &support::storage())
+        .expect("option runtime type check completes");
+    assert!(
+        runtime
+            .as_ref()
+            .is_some_and(|resolved| resolved == &optional)
+    );
     for ty in [
         clock_type(),
         optional,
@@ -228,11 +251,17 @@ fn membership_admits_clock_references_only_at_the_clock_reference_type() {
     let object = Value::Reference(object_reference("a"));
     let object_type = ValueType::Reference(common::effective(1));
 
-    assert!(clock_type().admits(&reference));
-    assert!(!clock_type().admits(&object));
-    assert!(!clock_type().admits(&common::string(place_text("c/d").as_str())));
-    assert!(!clock_type().admits(&Value::Integer(Integer::from(1_i64))));
-    assert!(!object_type.admits(&reference));
+    assert!(admits(&clock_type(), &reference));
+    assert!(!admits(&clock_type(), &object));
+    assert!(!admits(
+        &clock_type(),
+        &common::string(place_text("c/d").as_str())
+    ));
+    assert!(!admits(
+        &clock_type(),
+        &Value::Integer(Integer::from(1_i64))
+    ));
+    assert!(!admits(&object_type, &reference));
 
     assert_eq!(admit(&environment, &clock_type(), &reference).0, Ok(()));
     for refused in [
@@ -258,34 +287,62 @@ fn membership_admits_clock_references_only_at_the_clock_reference_type() {
         })
     );
 
-    let sequence = from_admitted(
-        CollectionType::new(CollectionKind::Sequence, clock_type(), None),
-        vec![reference.clone(), clock(common::universe(1), "c/e")],
-    );
+    let sequence_type = CollectionType::new(CollectionKind::Sequence, clock_type(), None);
+    let sequence_values = vec![
+        clock(common::universe(1), "c/d"),
+        clock(common::universe(1), "c/e"),
+    ];
+    let (bounds, storage) = (support::bounds(), support::storage());
+    let sequence = match filament_exact::construct_collection(
+        &sequence_type,
+        sequence_values
+            .into_iter()
+            .map(|value| {
+                Box::new(move |_: &filament_exact::Bounds| Outcome::Completed(value))
+                    as filament_exact::Deferred<'_>
+            })
+            .collect(),
+        &bounds,
+        &storage,
+    ) {
+        Outcome::Completed(value) => value,
+        other => panic!("sequence fixture admits: {other:?}"),
+    };
     assert_eq!(
         admit(&environment, &sequence_of_clock(), &sequence).0,
         Ok(())
     );
-    let optional = OptionValue::from_admitted(clock_type(), Some(reference));
+    let optional = match OptionValue::construct_admitted(
+        clock_type(),
+        Some(reference),
+        &support::bounds(),
+        &support::storage(),
+    ) {
+        Outcome::Completed(value) => value,
+        other => panic!("option fixture admits: {other:?}"),
+    };
     assert_eq!(
-        admit(&environment, &ValueType::option(clock_type()), &optional).0,
+        admit(&environment, &common::option(clock_type()), &optional).0,
         Ok(())
     );
 }
 
 fn equality(
     environment: &TypeEnvironment,
-    left: &ValueType,
-    right: &ValueType,
-) -> Result<filament_semantic_value::declaration::CheckedEquality, filament_exact::IllTypedCause> {
-    environment
-        .check_equality(
-            EqualityOperator::Equal,
-            EqualityOperand::typed(left.clone()),
-            EqualityOperand::typed(right.clone()),
-            &EnumMemberIndex::default(),
-        )
-        .map_err(|refusal| refusal.cause)
+    left: ValueType,
+    right: ValueType,
+) -> Result<
+    filament_semantic_value::declaration::CheckedEquality,
+    filament_semantic_value::declaration::EqualityCheckError,
+> {
+    environment.check_equality(
+        EqualityOperator::Equal,
+        EqualityOperand::typed(left),
+        EqualityOperand::typed(right),
+        &EnumMemberIndex::default(),
+        &support::bounds(),
+        &support::storage(),
+    )
 }
 
 /// The semantic equality path leaves the decision to the kernel: unequal
@@ -295,7 +352,7 @@ fn equality(
 #[test]
 fn equality_follows_the_kernel_decision_for_clock_references() {
     let environment = declaring_environment().unwrap();
-    let checked = equality(&environment, &clock_type(), &clock_type()).expect("same type");
+    let checked = equality(&environment, clock_type(), clock_type()).expect("same type");
     let evaluate = |left: &Value, right: &Value| {
         checked.evaluate(
             &environment,
@@ -325,10 +382,14 @@ fn equality_follows_the_kernel_decision_for_clock_references() {
     );
     let mismatch = equality(
         &environment,
-        &clock_type(),
-        &ValueType::Reference(common::effective(1)),
+        clock_type(),
+        ValueType::Reference(common::effective(1)),
     );
-    assert!(matches!(mismatch, Err(IllTypedCause::TypeMismatch)));
+    assert!(matches!(
+        mismatch,
+        Err(filament_semantic_value::declaration::EqualityCheckError::IllTyped(invalid))
+            if invalid.cause == IllTypedCause::TypeMismatch
+    ));
 }
 
 fn holder_types(attribute: ValueType) -> TypeEnvironment {
@@ -351,6 +412,8 @@ fn holder_closure(types: &TypeEnvironment, value: Value) -> ObjectClosure {
             vec![("r", FieldValue::Present(value))],
         )],
         &[],
+        &support::bounds(),
+        &support::storage(),
     )
     .expect("a clock-place reference names no object, so nothing dangles")
 }
@@ -361,11 +424,8 @@ fn holder_closure(types: &TypeEnvironment, value: Value) -> ObjectClosure {
 #[test]
 fn clock_references_add_no_object_closure_edge() {
     let one = common::universe(1);
-    let reference = clock(one.clone(), "c/d");
-    let other_place = clock(one.clone(), "c/e");
-
     let bare = holder_types(clock_type());
-    let admitted = holder_closure(&bare, reference.clone());
+    let admitted = holder_closure(&bare, clock(one.clone(), "c/d"));
     assert_eq!(admitted.iter().count(), 1);
     let held = admitted
         .object(&object_reference("holder"))
@@ -373,19 +433,48 @@ fn clock_references_add_no_object_closure_edge() {
     assert!(matches!(
         held,
         Some(FieldValue::Present(Value::ClockReference(actual)))
-            if actual.text() == place_text("c/d") && actual.universe() == &common::universe(1)
+            if actual.text() == place_text("c/d").as_str() && actual.universe() == &common::universe(1)
     ));
-    assert_eq!(admitted, holder_closure(&bare, clock(one.clone(), "c/d")));
-    assert_ne!(admitted, holder_closure(&bare, other_place.clone()));
+    assert!(
+        admitted
+            .same(
+                &holder_closure(&bare, clock(one.clone(), "c/d")),
+                &support::bounds(),
+                &support::storage(),
+            )
+            .unwrap()
+    );
+    assert!(
+        !admitted
+            .same(
+                &holder_closure(&bare, clock(one.clone(), "c/e")),
+                &support::bounds(),
+                &support::storage(),
+            )
+            .unwrap()
+    );
     // Identity uses place-id text; universe remains readable payload.
-    assert_eq!(
-        admitted,
-        holder_closure(&bare, clock(common::universe(2), "c/d"))
+    assert!(
+        admitted
+            .same(
+                &holder_closure(&bare, clock(common::universe(2), "c/d")),
+                &support::bounds(),
+                &support::storage(),
+            )
+            .unwrap()
     );
 
-    let optional = holder_types(ValueType::option(clock_type()));
-    let present = |value: &Value| OptionValue::from_admitted(clock_type(), Some(value.clone()));
-    let admitted = holder_closure(&optional, present(&reference));
+    let optional = holder_types(common::option(clock_type()));
+    let present = |value: Value| match OptionValue::construct_admitted(
+        clock_type(),
+        Some(value),
+        &support::bounds(),
+        &support::storage(),
+    ) {
+        Outcome::Completed(value) => value,
+        other => panic!("option fixture admits: {other:?}"),
+    };
+    let admitted = holder_closure(&optional, present(clock(one.clone(), "c/d")));
     let held = admitted
         .object(&object_reference("holder"))
         .and_then(|attributes| attributes.get("r"));
@@ -395,26 +484,49 @@ fn clock_references_add_no_object_closure_edge() {
             if matches!(
                 option.payload(),
                 Some(Value::ClockReference(actual))
-                    if actual.text() == place_text("c/d") && actual.universe() == &one
+                    if actual.text() == place_text("c/d").as_str() && actual.universe() == &one
             )
     ));
     assert_eq!(admitted.iter().count(), 1);
-    assert_eq!(admitted, holder_closure(&optional, present(&reference)));
-    assert_ne!(admitted, holder_closure(&optional, present(&other_place)));
-    assert_eq!(
-        admitted,
-        holder_closure(&optional, present(&clock(common::universe(2), "c/d")))
+    assert!(
+        admitted
+            .same(
+                &holder_closure(&optional, present(clock(one.clone(), "c/d"))),
+                &support::bounds(),
+                &support::storage(),
+            )
+            .unwrap()
+    );
+    assert!(
+        !admitted
+            .same(
+                &holder_closure(&optional, present(clock(one.clone(), "c/e"))),
+                &support::bounds(),
+                &support::storage(),
+            )
+            .unwrap()
+    );
+    assert!(
+        admitted
+            .same(
+                &holder_closure(&optional, present(clock(common::universe(2), "c/d"))),
+                &support::bounds(),
+                &support::storage(),
+            )
+            .unwrap()
     );
 
     let mapped = holder_types(map_of_clock());
-    let map = |value: &Value| {
+    let map = |value: Value| {
         from_admitted_map(
             MapType::new(ValueType::String, clock_type(), None).expect("leaf key admits"),
-            vec![(common::string("k"), value.clone())],
+            vec![(common::string("k"), value)],
+            &support::bounds(),
+            &support::storage(),
         )
         .expect("map entries admit")
     };
-    let admitted = holder_closure(&mapped, map(&reference));
+    let admitted = holder_closure(&mapped, map(clock(one.clone(), "c/d")));
     let held = admitted
         .object(&object_reference("holder"))
         .and_then(|attributes| attributes.get("r"));
@@ -424,14 +536,35 @@ fn clock_references_add_no_object_closure_edge() {
             if matches!(
                 map_value.entries(),
                 [(_, Value::ClockReference(actual))]
-                    if actual.text() == place_text("c/d") && actual.universe() == &one
+                    if actual.text() == place_text("c/d").as_str() && actual.universe() == &one
             )
     ));
     assert_eq!(admitted.iter().count(), 1);
-    assert_eq!(admitted, holder_closure(&mapped, map(&reference)));
-    assert_ne!(admitted, holder_closure(&mapped, map(&other_place)));
-    assert_eq!(
-        admitted,
-        holder_closure(&mapped, map(&clock(common::universe(2), "c/d")))
+    assert!(
+        admitted
+            .same(
+                &holder_closure(&mapped, map(clock(one.clone(), "c/d"))),
+                &support::bounds(),
+                &support::storage(),
+            )
+            .unwrap()
+    );
+    assert!(
+        !admitted
+            .same(
+                &holder_closure(&mapped, map(clock(one.clone(), "c/e"))),
+                &support::bounds(),
+                &support::storage(),
+            )
+            .unwrap()
+    );
+    assert!(
+        admitted
+            .same(
+                &holder_closure(&mapped, map(clock(common::universe(2), "c/d"))),
+                &support::bounds(),
+                &support::storage(),
+            )
+            .unwrap()
     );
 }
