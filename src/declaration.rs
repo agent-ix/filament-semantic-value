@@ -1618,16 +1618,16 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         })
     }
 
-    #[implements("FR-106-AC-17")]
+    #[implements("FR-106-AC-17", "FR-106-AC-18")]
     pub(crate) fn get_with_comparison<E>(
         &self,
         key: &K,
         before_comparison: &mut impl FnMut() -> Result<(), E>,
         compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
     ) -> Result<Option<&V>, E> {
-        let at = ordered_position(self.entries.len(), |index| {
+        let at = ordered_position(&self.entries, |(item, _)| {
             before_comparison()?;
-            compare(&self.entries[index].0, key)
+            compare(item, key)
         })?;
         Ok(at
             .ok()
@@ -1671,9 +1671,9 @@ impl<K: Ord, V> OrderedIndex<K, V> {
         before_work: &mut impl FnMut(usize) -> Result<(), E>,
         compare: &mut impl FnMut(&K, &K) -> Result<core::cmp::Ordering, E>,
     ) -> Result<Option<V>, E> {
-        let at = ordered_position(self.entries.len(), |index| {
+        let at = ordered_position(&self.entries, |(item, _)| {
             before_work(1)?;
-            compare(&self.entries[index].0, key)
+            compare(item, key)
         })?;
         match at {
             Ok(at) => {
@@ -1885,9 +1885,9 @@ impl<K: Ord, V> OrderedIndex<K, V> {
             self.entries.push(entry);
             return Ok(None);
         }
-        let position = ordered_position(self.entries.len(), |index| {
+        let position = ordered_position(&self.entries, |(item, _)| {
             before_work(1)?;
-            compare(&self.entries[index].0, &candidate)
+            compare(item, &candidate)
         })?;
         let start = match position {
             Ok(at) => {
@@ -1915,14 +1915,14 @@ impl<K: Ord, V> OrderedIndex<K, V> {
 /// Search the same ascending, unique keys used by `OrderedIndex`, requesting
 /// caller work immediately before each comparison.
 #[implements("FR-106-AC-17", "FR-113-AC-16", "FR-113-AC-17")]
-fn binary_search_with_work<Error>(
-    len: usize,
-    mut compare: impl FnMut(usize) -> core::cmp::Ordering,
+fn binary_search_with_work<T, Error>(
+    items: &[T],
+    mut compare: impl FnMut(&T) -> core::cmp::Ordering,
     before_comparison: &mut impl FnMut() -> Result<(), Error>,
 ) -> Result<Option<usize>, Error> {
-    ordered_position(len, |index| {
+    ordered_position(items, |item| {
         before_comparison()?;
-        Ok(compare(index))
+        Ok(compare(item))
     })
     .map(Result::ok)
 }
@@ -1932,15 +1932,19 @@ fn binary_search_with_work<Error>(
 // its ordering, without a second lookup or an owned key wrapper.
 #[implements("FR-106-AC-17")]
 #[implements("FR-138-AC-6")]
-pub(crate) fn ordered_position<E>(
-    len: usize,
-    mut compare: impl FnMut(usize) -> Result<core::cmp::Ordering, E>,
+#[implements("FR-106-AC-18")]
+pub(crate) fn ordered_position<T, E>(
+    items: &[T],
+    mut compare: impl FnMut(&T) -> Result<core::cmp::Ordering, E>,
 ) -> Result<Result<usize, usize>, E> {
     let mut start = 0;
-    let mut end = len;
+    let mut end = items.len();
     while start < end {
         let middle = start + (end - start) / 2;
-        match compare(middle)? {
+        let Some(item) = items.get(middle) else {
+            break;
+        };
+        match compare(item)? {
             core::cmp::Ordering::Less => start = middle + 1,
             core::cmp::Ordering::Greater => end = middle,
             core::cmp::Ordering::Equal => return Ok(Ok(middle)),
@@ -2805,9 +2809,9 @@ impl TypeEnvironment {
         else {
             return Ok(false);
         };
-        Ok(ordered_position(ancestors.len(), |index| {
+        Ok(ordered_position(ancestors, |ancestor| {
             before()?;
-            compare(&ancestors[index], sup)
+            compare(ancestor, sup)
         })?
         .is_ok())
     }
@@ -3257,7 +3261,7 @@ impl TypeEnvironment {
         )
     }
 
-    #[implements("FR-106-AC-17", "FR-137-AC-1", "FR-137-AC-5")]
+    #[implements("FR-106-AC-17", "FR-106-AC-18", "FR-137-AC-1", "FR-137-AC-5")]
     fn union_member_ref_with_comparison<E>(
         &self,
         declaration: &NodeKey,
@@ -3277,9 +3281,8 @@ impl TypeEnvironment {
         {
             return Ok(None);
         }
-        let position = ordered_position(self.union_members.entries.len(), |index| {
+        let position = ordered_position(&self.union_members.entries, |((key, member), _)| {
             before()?;
-            let ((key, member), _) = &self.union_members.entries[index];
             let order = compare_node(key, handle)?;
             if order.is_eq() {
                 compare_variant(member, variant)
@@ -3290,7 +3293,9 @@ impl TypeEnvironment {
         let Ok(position) = position else {
             return Ok(None);
         };
-        let position = self.union_members.entries[position].1;
+        let Some(&(_, position)) = self.union_members.entries.get(position) else {
+            return Ok(None);
+        };
         let Some(declaration) =
             self.composites
                 .get_with_comparison(handle, before, compare_node)?
@@ -5060,12 +5065,12 @@ impl Ancestry {
             .positions
             .get_with_comparison(ancestor, before, compare)?;
         match (ancestors, position) {
-            (Some(ancestors), Some(position)) => Ok(binary_search_with_work(
-                ancestors.len(),
-                |index| ancestors[index].cmp(position),
-                before,
-            )?
-            .is_some()),
+            (Some(ancestors), Some(position)) => {
+                Ok(
+                    binary_search_with_work(ancestors, |ancestor| ancestor.cmp(position), before)?
+                        .is_some(),
+                )
+            }
             _ => Ok(false),
         }
     }

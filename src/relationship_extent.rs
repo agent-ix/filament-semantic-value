@@ -968,9 +968,9 @@ impl<'t, P: Ord + Clone> ClosedPopulationManifest<'t, P> {
                             }),
                         });
                     }
-                    let position = crate::declaration::ordered_position(rows.len(), |index| {
+                    let position = crate::declaration::ordered_position(&rows, |existing| {
                         scratch.poll()?;
-                        Ok::<_, Stop>(rows[index].population.cmp(&row.population))
+                        Ok::<_, Stop>(existing.population.cmp(&row.population))
                     })?;
                     let position = match position {
                         Ok(_) => return Err(ManifestFailure::DuplicatePopulation(row.population)),
@@ -1157,9 +1157,9 @@ impl<'t, P: Ord + Clone> PopulationCatalog<'t, P> {
                     ));
                 }
             }
-            if crate::declaration::ordered_position(self.rows.len(), |index| {
+            if crate::declaration::ordered_position(&self.rows, |row| {
                 scratch.poll()?;
-                Ok::<_, Stop>(self.rows[index].population.cmp(&population))
+                Ok::<_, Stop>(row.population.cmp(&population))
             })?
             .is_err()
             {
