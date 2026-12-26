@@ -20,7 +20,7 @@ use filament_semantic_value::quantity::{UnitScope, UnitTable};
 use filament_semantic_value::supplied_membership::InvalidMembershipCause;
 use filament_semantic_value::supplied_stop::{
     AttemptedCount, SuppliedCause, SuppliedFailure, SuppliedLimit, SuppliedLimitKind,
-    SuppliedLimits, SuppliedPhase, SuppliedRun,
+    SuppliedLimits, SuppliedNumericOperand, SuppliedPhase, SuppliedRun,
 };
 use ix_trace_rs::trace;
 
@@ -75,6 +75,20 @@ fn supplied(expected: &ValueType, value: &Value, bits: u64) -> Result<(), Suppli
     let mut run = SuppliedRun::new(
         SuppliedLimits::default(),
         bounds_at(bits),
+        common::storage(),
+    )
+    .expect("a supplied run");
+    run.admit(SuppliedPhase::Admission, 0, &environment(), expected, value)
+}
+
+fn supplied_with_magnitude_limit(
+    expected: &ValueType,
+    value: &Value,
+    bits: u64,
+) -> Result<(), SuppliedFailure> {
+    let mut run = SuppliedRun::new(
+        SuppliedLimits::default().with_numeric_magnitude_bits(bits),
+        common::bounds(),
         common::storage(),
     )
     .expect("a supplied run");
@@ -193,9 +207,54 @@ fn a_carried_quantity_charges_only_its_own_parts() {
 
     let wide = rational_carrier((-256, 256), (1, 256));
     assert_eq!(ordinary(&wide, &quantity(1, 4), 3), Ok(true));
+    assert_eq!(supplied(&wide, &quantity(1, 4), 3), Ok(()));
     assert_eq!(
         ordinary(&rational_carrier((8, 256), (1, 256)), &quantity(1, 2), 3),
         Ok(false)
+    );
+    assert!(matches!(
+        cause(supplied(
+            &rational_carrier((8, 256), (1, 256)),
+            &quantity(1, 2),
+            3,
+        )
+        .expect_err("outside rational carrier")),
+        SuppliedCause::Input {
+            refusal: filament_semantic_value::call::InputRefusal::WrongValueKind { parameter: 0 },
+            membership: Some(InvalidMembershipCause::Payload),
+        }
+    ));
+    let numerator_limited = cause(
+        supplied_with_magnitude_limit(&rational_carrier((-256, 256), (1, 2)), &quantity(1, 2), 3)
+            .expect_err("numerator endpoint exceeds supplied magnitude limit"),
+    );
+    assert_eq!(
+        numerator_limited,
+        SuppliedCause::Limit(SuppliedLimit {
+            limit_kind: SuppliedLimitKind::NumericMagnitudeBits,
+            limit: 3,
+            next_charge: 9,
+            counter: AttemptedCount::Count(9),
+            operand: Some(SuppliedNumericOperand::Value(
+                filament_exact::NumericMembershipOperand::RationalNumeratorLower,
+            )),
+        })
+    );
+    let denominator_limited = cause(
+        supplied_with_magnitude_limit(&rational_carrier((-1, 1), (1, 256)), &quantity(1, 2), 3)
+            .expect_err("denominator endpoint exceeds supplied magnitude limit"),
+    );
+    assert_eq!(
+        denominator_limited,
+        SuppliedCause::Limit(SuppliedLimit {
+            limit_kind: SuppliedLimitKind::NumericMagnitudeBits,
+            limit: 3,
+            next_charge: 9,
+            counter: AttemptedCount::Count(9),
+            operand: Some(SuppliedNumericOperand::Value(
+                filament_exact::NumericMembershipOperand::RationalDenominatorUpper,
+            )),
+        })
     );
     assert_eq!(ordinary(&wide, &quantity(1, 9), 3), Err(integer_bits(3, 4)));
 }
