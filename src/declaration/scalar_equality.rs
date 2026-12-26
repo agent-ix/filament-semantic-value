@@ -5,7 +5,7 @@
 //! reachable for typed scalar inputs. Both reads have only a source type.
 use super::*;
 use core::{cell::Cell, mem::ManuallyDrop, ptr};
-use filament_exact::{CancelCause, Undefined};
+use filament_exact::{CancelCause, SemanticStop, Undefined};
 use ix_trace_rs::trace;
 extern crate std;
 
@@ -48,9 +48,8 @@ fn read<'a>(
     operand: &EqualityOperand,
     input: &'a Value,
     _: &UnitScope<'_>,
-    _: &Bounds,
-    _: &StorageBudget,
-) -> Result<Cow<'a, Value>, Stop> {
+    _: &Scratch<'_>,
+) -> Result<OperandValue<'a>, Stop> {
     let mut calls = CALLS.get().unwrap();
     let index = calls.next;
     let current = calls.reads[index];
@@ -72,7 +71,7 @@ fn read<'a>(
             let value: &'a Value = Box::leak(Box::new(scalar(calls.integer)));
             calls.reads[index].admitted = value;
             CALLS.set(Some(calls));
-            Ok(Cow::Borrowed(value))
+            Ok(OperandValue::Borrowed(value))
         }
     }
 }
@@ -135,7 +134,8 @@ fn check(integer: bool) {
     let types = ManuallyDrop::new(TypeEnvironment::default());
     let bounds = ManuallyDrop::new(integer_conversion::bounds(u64::MAX));
     let storage = ManuallyDrop::new(integer_conversion::storage());
-    let result = ManuallyDrop::new(checked.run(&types, &left, &right, &bounds, &storage));
+    let scratch = Scratch::new(&bounds, &storage);
+    let result = ManuallyDrop::new(checked.run(&types, &left, &right, &scratch));
     let failed = if a.stop != 0 { a } else { b };
     let next = CALLS.get().unwrap().next;
     assert!(
@@ -148,23 +148,15 @@ fn check(integer: bool) {
         }
     );
     let agrees = match (&*result, failed.stop) {
-        (Ok(Outcome::Completed(value)), 0) => *value == (relation ^ negate),
+        (Ok(value), 0) => *value == (relation ^ negate),
+        (Err(Stop::Semantic(SemanticStop::Refused(Refusal::CheckedInvariant { cause }))), 1) => {
+            *cause == CheckedInvariantCause::EqualityOperandSourceNotAdmitted
+        }
+        (Err(Stop::Semantic(SemanticStop::Undefined(Undefined::DivisionByZero))), 2) => true,
         (
-            Ok(Outcome::Stopped(Stop::Semantic(SemanticStop::Refused(
-                Refusal::CheckedInvariant { cause },
-            )))),
-            1,
-        ) => *cause == CheckedInvariantCause::EqualityOperandSourceNotAdmitted,
-        (
-            Ok(Outcome::Stopped(Stop::Semantic(SemanticStop::Undefined(
-                Undefined::DivisionByZero,
-            )))),
-            2,
-        ) => true,
-        (
-            Ok(Outcome::Stopped(Stop::Cancelled {
+            Err(Stop::Cancelled {
                 cause: CancelCause::Requested,
-            })),
+            }),
             3,
         ) => true,
         _ => false,
@@ -179,7 +171,7 @@ fn check(integer: bool) {
 #[trace("FR-137-AC-1")]
 #[kani::proof]
 #[kani::stub(filament_exact::ValueArc::drop_inner, unexpected_owner)]
-#[kani::stub(crate::declaration::operand_value, read)]
+#[kani::stub(crate::declaration::operand_value_in, read)]
 #[kani::stub(filament_exact::planned_equality, planner)]
 fn integer_plan() {
     check(true)
@@ -188,7 +180,7 @@ fn integer_plan() {
 #[trace("FR-137-AC-1")]
 #[kani::proof]
 #[kani::stub(filament_exact::ValueArc::drop_inner, unexpected_owner)]
-#[kani::stub(crate::declaration::operand_value, read)]
+#[kani::stub(crate::declaration::operand_value_in, read)]
 #[kani::stub(filament_exact::planned_equality, planner)]
 fn boolean_plan() {
     check(false)

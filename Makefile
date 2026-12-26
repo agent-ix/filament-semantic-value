@@ -16,6 +16,7 @@ help:
 	@echo "  make fmt-check        - Verify formatting (CI gate)"
 	@echo "  make lint             - Clippy with -D warnings"
 	@echo "  make test             - cargo test"
+	@echo "  make kani-check       - Type-check the Kani harness library without verification"
 	@echo "  make build-no-std     - Build for $(NO_STD_TARGET)"
 	@echo "  make build            - Release build"
 	@echo "  make clean            - cargo clean"
@@ -43,6 +44,10 @@ lint:
 .PHONY: test
 test:
 	$(CARGO) test
+
+.PHONY: kani-check
+kani-check:
+	$(CARGO) kani -Z unstable-options -Z stubbing --no-codegen --lib
 
 # `filament-semantic-value` is `#![no_std]` + `alloc`, so it builds for a
 # bare-metal target.
