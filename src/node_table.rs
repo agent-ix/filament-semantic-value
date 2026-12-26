@@ -688,18 +688,18 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(512 * 1024)
             .spawn(|| {
-                let keys = chain(10_000);
+                let keys = chain(100_000);
                 let mut table = NodeTable::new();
                 for key in &keys {
                     table.intern(key);
                 }
-                assert_eq!(table.rows.len(), 10_001);
+                assert_eq!(table.rows.len(), 100_001);
                 assert_eq!(
-                    table.expanded, 10_001,
+                    table.expanded, 100_001,
                     "each distinct node is expanded once"
                 );
-                assert_eq!(table.intern(keys.last().unwrap()).0, 10_000);
-                assert_eq!(table.expanded, 10_001, "repeated root is a memo hit");
+                assert_eq!(table.intern(keys.last().unwrap()).0, 100_000);
+                assert_eq!(table.expanded, 100_001, "repeated root is a memo hit");
             })
             .expect("the thread starts")
             .join()
