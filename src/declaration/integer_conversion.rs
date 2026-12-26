@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
+#[cfg(kani)]
+use filament_exact::SemanticStop;
 use filament_exact::{Bounds, Cancel, IntegerInterval, StorageBudget, StorageClass, ValueLimits};
 use ix_trace_rs::trace;
 
@@ -104,14 +106,14 @@ fn integer_operand_declines_other_shapes() {
 }
 
 #[cfg(kani)]
-fn unexpected_general(
+fn unexpected_general<'a>(
     _: &TypeEnvironment,
     _: &EqualityOperand,
-    _: &Value,
+    _: &'a Value,
     _: &UnitScope<'_>,
     _: &Bounds,
     _: &StorageBudget,
-) -> Result<Value, Stop> {
+) -> Result<OperandValue<'a>, Stop> {
     panic!("integer conversion missed the shared dispatch")
 }
 
@@ -123,9 +125,13 @@ fn interval_decision() {
     let lo: i128 = kani::any();
     let hi: i128 = kani::any();
     kani::assume(lo <= hi);
-    let interval =
-        core::mem::ManuallyDrop::new(IntegerInterval::new(lo.into(), hi.into()).unwrap());
-    let accepted = integer_admitted(&interval, &n.into());
+    let bounds = bounds(u64::MAX);
+    let storage = storage();
+    let scratch = Scratch::new(&bounds, &storage);
+    let interval = core::mem::ManuallyDrop::new(
+        IntegerInterval::construct(lo.into(), hi.into(), &bounds, &storage).unwrap(),
+    );
+    let accepted = integer_admitted(&interval, &n.into(), &scratch).unwrap();
     assert!(accepted == (lo <= n && n <= hi));
     kani::cover!(accepted);
     kani::cover!(n < lo);
@@ -149,13 +155,17 @@ mod dispatch {
     }
     // Model any answers, including rejection at both intervals. Assert
     // identity of the interval and the value at each actual admission.
-    fn admission(interval: &IntegerInterval, value: &Integer) -> bool {
+    fn admission(
+        interval: &IntegerInterval,
+        value: &Integer,
+        _: &Scratch<'_>,
+    ) -> Result<bool, Stop> {
         let [first, second] = NEXT.get();
         let expected = first.unwrap();
         assert!(core::ptr::eq(expected.interval, interval));
         assert!(core::ptr::eq(expected.value, value));
         NEXT.set([second, None]);
-        expected.accepts
+        Ok(expected.accepts)
     }
 
     fn domain() -> ValueType {
@@ -165,7 +175,10 @@ mod dispatch {
         let lo: i128 = kani::any();
         let hi: i128 = kani::any();
         kani::assume(lo <= hi);
-        ValueType::Int(IntegerInterval::new(lo.into(), hi.into()).unwrap())
+        ValueType::Int(
+            IntegerInterval::construct(lo.into(), hi.into(), &bounds(u64::MAX), &storage())
+                .unwrap(),
+        )
     }
 
     #[trace("FR-137-AC-1", "FR-137-AC-6")]
@@ -209,13 +222,15 @@ mod dispatch {
         ));
         assert!(matches!(NEXT.get(), [None, None]));
         let agrees = match &*actual {
-            Ok(Value::Integer(v)) => source_ok && target_ok && v == &Integer::from(n),
-            Err(Stop::Refused(Refusal::CheckedInvariant {
+            Ok(OperandValue::Borrowed(Value::Integer(v))) => {
+                source_ok && target_ok && v == &Integer::from(n)
+            }
+            Err(Stop::Semantic(SemanticStop::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::EqualityOperandSourceNotAdmitted,
-            })) => !source_ok,
-            Err(Stop::Refused(Refusal::CheckedInvariant {
+            }))) => !source_ok,
+            Err(Stop::Semantic(SemanticStop::Refused(Refusal::CheckedInvariant {
                 cause: CheckedInvariantCause::EqualityOperandTargetNotAdmitted,
-            })) => source_ok && !target_ok,
+            }))) => source_ok && !target_ok,
             _ => false,
         };
         assert!(agrees && storage.live() == 0);
@@ -226,12 +241,23 @@ mod dispatch {
 }
 
 #[cfg(kani)]
-fn unexpected_general_conversion(_: &ValueType, _: &ValueType, _: &UnitScope<'_>) -> bool {
+fn unexpected_general_conversion(
+    _: &ValueType,
+    _: &ValueType,
+    _: &UnitScope<'_>,
+    _: &Scratch<'_>,
+) -> Result<bool, Stop> {
     panic!("integer pair reached the general identity guard")
 }
 
 #[cfg(kani)]
-fn unexpected_decimal(_: &Integer, _: u64, _: &Integer) -> core::cmp::Ordering {
+fn unexpected_decimal(
+    _: &Integer,
+    _: u64,
+    _: &Integer,
+    _: &Bounds,
+    _: &StorageBudget,
+) -> Result<core::cmp::Ordering, Stop> {
     panic!("integer conversion entered decimal comparison")
 }
 
@@ -255,21 +281,26 @@ fn integer_conversion_table() {
     // lower and upper endpoints before the ordinary inclusion test.
     let (a, b, c, d): (i128, i128, i128, i128) = kani::any();
     kani::assume(a <= b && c <= d);
+    let bounds = bounds(u64::MAX);
+    let storage = storage();
     let unbounded = ManuallyDrop::new(ValueType::Integer);
     let source = ManuallyDrop::new(ValueType::Int(
-        IntegerInterval::new(a.into(), b.into()).unwrap(),
+        IntegerInterval::construct(a.into(), b.into(), &bounds, &storage).unwrap(),
     ));
     let target = ManuallyDrop::new(ValueType::Int(
-        IntegerInterval::new(c.into(), d.into()).unwrap(),
+        IntegerInterval::construct(c.into(), d.into(), &bounds, &storage).unwrap(),
     ));
     let table = ManuallyDrop::new(UnitTable::default());
     let units = ManuallyDrop::new(UnitScope::new(&table));
-    assert!(admits_equality_conversion(&unbounded, &unbounded, &units));
-    assert!(!admits_equality_conversion(&unbounded, &target, &units));
-    assert!(admits_equality_conversion(&source, &unbounded, &units));
+    let admits = |source, target| {
+        admits_equality_conversion(source, target, &units, &bounds, &storage).unwrap()
+    };
+    assert!(admits(&unbounded, &unbounded));
+    assert!(!admits(&unbounded, &target));
+    assert!(admits(&source, &unbounded));
     let identity = a == c && b == d;
     let old = identity || (c <= a && b <= d);
-    assert!(admits_equality_conversion(&source, &target, &units) == old);
+    assert!(admits(&source, &target) == old);
     kani::cover!(identity);
     kani::cover!(old && !identity);
     kani::cover!(a < c);
