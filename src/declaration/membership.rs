@@ -684,6 +684,29 @@ impl TypeEnvironment {
                                 });
                             }
                         }
+                        if let QuantityCarrier::Rational(domain) = carried.carrier() {
+                            return domain
+                                .try_contains_bounded(quantity.magnitude(), magnitude_bits, cancel)
+                                .map(Some)
+                                .map_err(|failure| match failure {
+                                    NumericMembershipFailure::UnsupportedSize {
+                                        operand,
+                                        measured_bits,
+                                        limit_bits,
+                                    } => BoundedSuppliedAdmissionError::NumericSize {
+                                        operand,
+                                        measured_bits,
+                                        limit_bits,
+                                        locus,
+                                    },
+                                    NumericMembershipFailure::Cancelled(cause) => {
+                                        stopped::<Cause, Failure<Cause>>(
+                                            Stop::Cancelled { cause },
+                                            locus,
+                                        )
+                                    }
+                                });
+                        }
                         let QuantityCarrier::Decimal(domain) = carried.carrier() else {
                             return Ok(Some(false));
                         };
