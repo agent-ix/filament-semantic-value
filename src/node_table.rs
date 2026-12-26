@@ -358,6 +358,7 @@ struct Row {
 
 /// A node being read: its view, the segments still to visit and those read.
 struct Frame<'a> {
+    view: NodeKeyView<'a>,
     package: &'a str,
     ordinal: u64,
     rest: NodePathIter<'a>,
@@ -367,6 +368,7 @@ struct Frame<'a> {
 impl<'a> Frame<'a> {
     fn new(view: NodeKeyView<'a>) -> Self {
         Self {
+            view,
             package: view.package(),
             ordinal: view.ordinal(),
             rest: view.path(),
@@ -382,6 +384,10 @@ pub struct NodeTable {
     rows: Vec<Row>,
     /// Node positions by the node's own package, segments and ordinal.
     by_row: BTreeMap<Row, usize>,
+    /// Shallow retained identities let repeated nested views stop before descent.
+    by_key: BTreeMap<NodeKey, usize>,
+    #[cfg(test)]
+    expanded: usize,
 }
 
 impl NodeTable {
@@ -395,7 +401,14 @@ impl NodeTable {
     /// the call stack.
     #[implements("FR-140-AC-4", "FR-140-AC-6")]
     pub fn intern(&mut self, key: &NodeKey) -> NodeRef {
+        if let Some(at) = self.by_key.get(key) {
+            return NodeRef(*at);
+        }
         let mut stack = alloc::vec![Frame::new(key.view())];
+        #[cfg(test)]
+        {
+            self.expanded += 1;
+        }
         loop {
             let Some(frame) = stack.last_mut() else {
                 unreachable!("the root frame is popped last");
@@ -404,7 +417,18 @@ impl NodeTable {
                 Some(PathSegmentView::Text(text)) => {
                     frame.segments.push(Segment::Text(text.into()))
                 }
-                Some(PathSegmentView::Node(child)) => stack.push(Frame::new(child)),
+                Some(PathSegmentView::Node(child)) => {
+                    let retained = child.to_owned();
+                    if let Some(at) = self.by_key.get(&retained) {
+                        frame.segments.push(Segment::Node(NodeRef(*at)));
+                    } else {
+                        stack.push(Frame::new(child));
+                        #[cfg(test)]
+                        {
+                            self.expanded += 1;
+                        }
+                    }
+                }
                 None => {
                     let Some(done) = stack.pop() else {
                         unreachable!("a frame was just read");
@@ -414,6 +438,7 @@ impl NodeTable {
                         segments: done.segments,
                         ordinal: done.ordinal,
                     });
+                    self.by_key.insert(done.view.to_owned(), at);
                     match stack.last_mut() {
                         Some(parent) => parent.segments.push(Segment::Node(NodeRef(at))),
                         None => return NodeRef(at),
@@ -665,8 +690,16 @@ mod tests {
             .spawn(|| {
                 let keys = chain(10_000);
                 let mut table = NodeTable::new();
-                table.intern(keys.last().unwrap());
+                for key in &keys {
+                    table.intern(key);
+                }
                 assert_eq!(table.rows.len(), 10_001);
+                assert_eq!(
+                    table.expanded, 10_001,
+                    "each distinct node is expanded once"
+                );
+                assert_eq!(table.intern(keys.last().unwrap()).0, 10_000);
+                assert_eq!(table.expanded, 10_001, "repeated root is a memo hit");
             })
             .expect("the thread starts")
             .join()
