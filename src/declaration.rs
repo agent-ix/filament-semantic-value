@@ -19,10 +19,11 @@
 //!
 //! The equality layer lives here because it is parameterized over a
 //! `TypeEnvironment` and a checked `ValueType`. The occurrence-pair walk it
-//! schedules is [`filament_exact::planned_equality_with_plan`], called directly by
-//! `CheckedEquality::run`, which takes the verdict from its evaluation: the kernel's own `plan_pairs` is
-//! `pub(crate)` there, and this layer never needs the lower-level pair count that
-//! an evaluator gets straight from `filament_exact::member_equal`.
+//! schedules is [`filament_exact::planned_equality`], called directly by
+//! `CheckedEquality::run`, which takes the verdict from its evaluation. The
+//! kernel's own `plan_pairs` is `pub(crate)` there, and this layer never needs
+//! the lower-level pair count that an evaluator gets straight from
+//! `filament_exact::member_equal`.
 //!
 //! [`FieldDeclaration`], [`Component`], [`ConstructionCause`] and
 //! [`ConstructionRefusal`] are not kernel types: a field is identified here by
@@ -701,10 +702,10 @@ impl ObjectTypeDeclaration {
         }
     }
 
-    /// Declares this object type's own direct supertypes: every key
-    /// [`TypeEnvironment::new`] admits here must itself name a declared
-    /// object type, and the whole supertypes graph must be acyclic. Consumes
-    /// and returns `self` so every existing [`Self::new`] call site is
+    /// Declares this object type's own direct supertypes: every key supplied
+    /// here must itself name a declared object type, and the whole supertypes
+    /// graph must be acyclic when [`TypeEnvironment::bounded`] admits them.
+    /// Consumes and returns `self` so every existing [`Self::new`] call site is
     /// unaffected.
     #[must_use]
     pub fn with_supertypes(mut self, supertypes: Vec<EffectiveId>) -> Self {
@@ -1208,7 +1209,8 @@ impl<'a> IntoIterator for AttributeSet<'a> {
 }
 
 /// The FSL NFR-012 default `ancestor_steps` ceiling, in `supertypes` edges,
-/// which [`TypeEnvironment::new`] admits under. It equals the model's own
+/// supplied by [`TypeEnvironmentLimits::default`] to
+/// [`TypeEnvironment::bounded`]. It equals the model's own
 /// `ModelNormalizationLimits` and `PopulationAdmissionLimits` defaults.
 pub const DEFAULT_ANCESTOR_STEPS: u64 = 16_777_216;
 /// The ceilings [`TypeEnvironment::bounded`] admits object types and
