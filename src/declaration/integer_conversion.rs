@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
-use filament_exact::{Bounds, Cancel, IntegerInterval, StorageBudget, StorageClass, ValueLimits};
 #[cfg(kani)]
 use filament_exact::SemanticStop;
+use filament_exact::{Bounds, Cancel, IntegerInterval, StorageBudget, StorageClass, ValueLimits};
 use ix_trace_rs::trace;
 
 pub(super) fn bounds(limit: u64) -> Bounds {
