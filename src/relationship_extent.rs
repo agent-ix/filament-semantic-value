@@ -239,6 +239,44 @@ pub struct RelationshipPositions {
     pub target: Option<u64>,
 }
 
+/// One borrowed link in an admitted relationship observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObservedRelationshipLink<'a> {
+    /// The original whole source reference.
+    pub source: &'a ObjectReference,
+    /// The original whole target reference.
+    pub target: &'a ObjectReference,
+    /// Original coordinates at both ordered ends.
+    pub positions: RelationshipPositions,
+}
+
+/// The immutable contents of one listed relationship extent.
+#[derive(Clone, Copy, Debug)]
+pub struct ObservedRelationshipExtent<'a> {
+    extent: &'a StoredExtent,
+}
+
+impl<'a> ObservedRelationshipExtent<'a> {
+    /// Whether this extent was listed as complete.
+    pub const fn complete(self) -> bool {
+        self.extent.complete
+    }
+
+    /// Every link in retained source-then-target key order.
+    ///
+    /// The caller polls its execution owner between rows.
+    pub fn links(self) -> impl ExactSizeIterator<Item = ObservedRelationshipLink<'a>> + Clone {
+        self.extent
+            .links
+            .iter()
+            .map(|link| ObservedRelationshipLink {
+                source: &link.source,
+                target: &link.target,
+                positions: link.positions,
+            })
+    }
+}
+
 /// Whether a relationship was listed, and whether its listed extent is complete.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExtentState {
@@ -584,6 +622,22 @@ impl<K: Ord + Clone> RelationshipExtentStore<K> {
     /// Whether this relationship has a listed complete extent.
     pub fn complete(&self, relationship: &K) -> bool {
         self.state(relationship) == ExtentState::Complete
+    }
+
+    /// Borrow a listed extent and its original endpoint coordinates.
+    ///
+    /// `None` means that the relationship was unlisted. A listed empty
+    /// extent has an empty link iterator and retains its completeness.
+    #[implements("FR-138-AC-7")]
+    pub fn observed_extent(
+        &self,
+        relationship: &K,
+        bounds: &Bounds,
+        storage: &StorageBudget,
+    ) -> Result<Option<ObservedRelationshipExtent<'_>>, Stop> {
+        Ok(Scratch::new(bounds, storage)
+            .get(&self.extents, relationship)?
+            .map(|extent| ObservedRelationshipExtent { extent }))
     }
 
     /// Targets for the whole source reference, ordered by position or whole target key.
@@ -1500,6 +1554,109 @@ mod tests {
             }) => (*bound, *needed),
             other => panic!("expected a workspace limit, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[trace("FR-138-AC-7")]
+    fn borrowed_extent_preserves_original_positions_and_completeness() {
+        let bounds = bounds();
+        let storage = storage(u64::MAX);
+        let types = types();
+        let mut relationship = declaration();
+        relationship.source.ordered = true;
+        relationship.target.ordered = true;
+        let mut empty = relationship.clone();
+        empty.key = "empty";
+        let table =
+            NavigationRelationshipTable::new(&types, [relationship, empty], &bounds, &storage)
+                .unwrap();
+        let source = reference(1);
+        let target_a = ObjectReference::construct(
+            reference(2).universe().clone(),
+            ty(2),
+            ObjectId::construct("a".into(), &bounds, &storage).unwrap(),
+            &bounds,
+            &storage,
+        )
+        .unwrap();
+        let target_b = reference(2);
+        let a = RelationshipPositions {
+            source: Some(7),
+            target: Some(29),
+        };
+        let b = RelationshipPositions {
+            source: Some(23),
+            target: Some(11),
+        };
+        let store = RelationshipExtentStore::new(
+            &types,
+            &table,
+            [
+                RelationshipExtent {
+                    relationship: "r",
+                    complete: false,
+                    instances: vec![
+                        RelationshipInstance {
+                            source: source.clone(),
+                            target: target_b.clone(),
+                            positions: b,
+                        },
+                        RelationshipInstance {
+                            source: source.clone(),
+                            target: target_a.clone(),
+                            positions: a,
+                        },
+                    ],
+                },
+                RelationshipExtent {
+                    relationship: "empty",
+                    complete: true,
+                    instances: vec![],
+                },
+            ],
+            &bounds,
+            &storage,
+        )
+        .unwrap();
+        let zero = StorageBudget::new(StorageClass::Workspace, 0);
+        let view = store
+            .observed_extent(&"r", &bounds, &zero)
+            .unwrap()
+            .unwrap();
+        assert!(!view.complete());
+        assert!(view.links().eq([
+            ObservedRelationshipLink {
+                source: &source,
+                target: &target_a,
+                positions: a,
+            },
+            ObservedRelationshipLink {
+                source: &source,
+                target: &target_b,
+                positions: b,
+            },
+        ]));
+        let targets: Vec<_> = store.targets(&"r", &source).collect();
+        assert_eq!(targets, [&target_b, &target_a]);
+        assert!(ptr::eq(view.links().next().unwrap().target, targets[1]));
+        let empty = store
+            .observed_extent(&"empty", &bounds, &zero)
+            .unwrap()
+            .unwrap();
+        assert!(empty.complete());
+        assert_eq!(empty.links().len(), 0);
+        assert!(store
+            .observed_extent(&"missing", &bounds, &zero)
+            .unwrap()
+            .is_none());
+        bounds.cancel().cancel(CancelCause::Deadline);
+        assert!(matches!(
+            store.observed_extent(&"r", &bounds, &zero),
+            Err(Stop::Cancelled {
+                cause: CancelCause::Deadline
+            })
+        ));
+        assert_eq!(zero.live(), 0);
     }
 
     #[trace("TC-919", "FR-119-AC-11")]
