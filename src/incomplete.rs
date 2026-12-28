@@ -226,10 +226,10 @@ impl IncompletePathFailure {
 mod tests {
     use alloc::string::String;
     use alloc::vec;
-    use filament_exact::ieee::{FloatType, IeeeValue, IeeeWidth};
     use filament_exact::{
-        form, Bounds, Cancel, CancelCause, CollectionKind, CollectionType, Needed, Outcome,
-        PhysicalStop, Stop, StorageBudget, StorageClass, Value, ValueLimits, ValueType,
+        form, Bounds, Cancel, CancelCause, CollectionKind, CollectionType, FloatType, IeeeValue,
+        IeeeWidth, Needed, Outcome, PhysicalStop, Stop, StorageBudget, StorageClass, Value,
+        ValueLimits, ValueType,
     };
     use ix_trace_rs::trace;
 
