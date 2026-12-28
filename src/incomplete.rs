@@ -4,7 +4,10 @@
 //! Evaluation families preserve semantic incompleteness with its original
 //! cause, source path, and owner-funded catalog projection.
 
-use filament_exact::{Bounds, Needed, PhysicalStop, Stop, StorageBudget};
+use filament_exact::{
+    member_equal, Bounds, CollectionKind, CollectionValue, Needed, Outcome, PhysicalStop, Stop,
+    StorageBudget, Value,
+};
 use ix_trace_rs::implements;
 
 use crate::catalog::projection::{FieldFormatter, ProjectionFailure, ProjectionUnavailable};
@@ -151,6 +154,57 @@ impl IncompleteCoded for UnavailableObservation {
     }
 }
 
+/// The result of scanning an admitted collection in occurrence order.
+#[derive(Debug)]
+pub enum OrderedMemberScan {
+    /// The first match's original index, or `None` on exhaustion.
+    Complete(Option<usize>),
+    /// A reached unavailable occurrence before any match.
+    Incomplete(UnavailableObservation),
+}
+
+/// Find the first member equal to a probe already admitted to the original
+/// element type. A bag visits only the first occurrence of each key for
+/// membership comparison. The returned index is in the unfiltered source.
+///
+/// # Errors
+/// The caller's cancellation or the original Exact comparison stop.
+#[implements("FR-138-AC-8", "FSpec-FR-145-AC-15")]
+pub fn first_admitted_member(
+    source: &CollectionValue,
+    probe: &Value,
+    bounds: &Bounds,
+    storage: &StorageBudget,
+) -> Result<OrderedMemberScan, Stop> {
+    let bag = source.collection_type().kind() == CollectionKind::Bag;
+    let matches = |left, right| match member_equal(left, right, bounds, storage) {
+        Outcome::Completed(equal) => Ok(equal),
+        Outcome::Stopped(stop) => Err(stop),
+    };
+    let mut previous = None;
+    for (index, member) in source.elements().iter().enumerate() {
+        bounds.poll()?;
+        if matches!(member, Value::UnavailableSequenceOccurrence) {
+            return Ok(OrderedMemberScan::Incomplete(UnavailableObservation::new(
+                index,
+            )));
+        }
+        let repeated = match previous {
+            // The collection uses membership keys, including bit keys for float leaves.
+            Some(previous) if bag => matches(previous, member)?,
+            _ => false,
+        };
+        previous = Some(member);
+        if repeated {
+            continue;
+        }
+        if matches(probe, member)? {
+            return Ok(OrderedMemberScan::Complete(Some(index)));
+        }
+    }
+    Ok(OrderedMemberScan::Complete(None))
+}
+
 /// A denied attempt to attach the source path to an unavailable occurrence.
 /// It owns the original cause and unchanged path prefix.
 #[derive(Debug)]
@@ -173,12 +227,15 @@ mod tests {
     use alloc::string::String;
     use alloc::vec;
     use filament_exact::{
-        Bounds, Cancel, CancelCause, Needed, PhysicalStop, Stop, StorageBudget, StorageClass,
-        ValueLimits,
+        form, Bounds, Cancel, CancelCause, CollectionKind, CollectionType, FloatType, IeeeValue,
+        IeeeWidth, Needed, Outcome, PhysicalStop, Stop, StorageBudget, StorageClass, Value,
+        ValueLimits, ValueType,
     };
     use ix_trace_rs::trace;
 
-    use super::{IncompleteCoded, UnavailableObservation};
+    use super::{
+        first_admitted_member, IncompleteCoded, OrderedMemberScan, UnavailableObservation,
+    };
     use crate::catalog::projection::{incomplete_fields, ProjectionError, ProjectionFailure};
     use crate::catalog::{CatalogCode, Category};
     use crate::value_path::{
@@ -203,6 +260,167 @@ mod tests {
 
     fn storage(bound: u64) -> StorageBudget {
         StorageBudget::new(StorageClass::Workspace, bound)
+    }
+
+    #[test]
+    #[trace("FR-138-AC-8")]
+    fn ordered_member_scan_settles_the_first_match_or_unavailable_occurrence() {
+        let bounds = bounds();
+        let storage = storage(1 << 20);
+        let sequence = CollectionType::new(CollectionKind::Sequence, ValueType::Boolean, None);
+        let Outcome::Completed(Value::Collection(unavailable_first)) = form(
+            &sequence,
+            vec![
+                Value::Boolean(false),
+                Value::UnavailableSequenceOccurrence,
+                Value::Boolean(true),
+            ],
+            &bounds,
+            &storage,
+        ) else {
+            panic!("the sequence admits the unavailable occurrence");
+        };
+        let Outcome::Completed(Value::Collection(match_first)) = form(
+            &sequence,
+            vec![
+                Value::Boolean(false),
+                Value::Boolean(true),
+                Value::UnavailableSequenceOccurrence,
+                Value::Boolean(true),
+            ],
+            &bounds,
+            &storage,
+        ) else {
+            panic!("the sequence admits the unavailable occurrence");
+        };
+        let probe = Value::Boolean(true);
+        let OrderedMemberScan::Incomplete(cause) =
+            first_admitted_member(&unavailable_first, &probe, &bounds, &storage).unwrap()
+        else {
+            panic!("the first unavailable occurrence must stop the scan");
+        };
+        assert_eq!(cause.index(), 1);
+        assert_eq!(cause.category(), Category::Incomplete);
+        assert_eq!(
+            cause.catalog_code(),
+            CatalogCode::new("unavailable_observation", "missing-required-valuation")
+        );
+        assert!(matches!(
+            first_admitted_member(&match_first, &probe, &bounds, &storage).unwrap(),
+            OrderedMemberScan::Complete(Some(1))
+        ));
+    }
+
+    #[test]
+    #[trace("FR-138-AC-8")]
+    fn ordered_member_scan_keeps_bag_positions_and_has_a_completed_miss() {
+        let bounds = bounds();
+        let storage = storage(1 << 20);
+        let bag = CollectionType::new(CollectionKind::Bag, ValueType::Integer, None);
+        let int = |value: i64| Value::Integer(filament_exact::Integer::from(value));
+        let Outcome::Completed(Value::Collection(source)) = form(
+            &bag,
+            vec![int(2), int(1), int(1), int(2)],
+            &bounds,
+            &storage,
+        ) else {
+            panic!("the bag admits repeated occurrences");
+        };
+        assert!(matches!(
+            first_admitted_member(&source, &int(2), &bounds, &storage).unwrap(),
+            OrderedMemberScan::Complete(Some(2))
+        ));
+        assert!(matches!(
+            first_admitted_member(&source, &int(0), &bounds, &storage).unwrap(),
+            OrderedMemberScan::Complete(None)
+        ));
+    }
+
+    #[test]
+    #[trace("FR-138-AC-8")]
+    fn ordered_member_scan_uses_float_membership_keys_at_original_bag_positions() {
+        let bounds = bounds();
+        let storage = storage(1 << 20);
+        let bag = CollectionType::new(
+            CollectionKind::Bag,
+            ValueType::Float(FloatType::exact(IeeeWidth::Binary64)),
+            None,
+        );
+        let float = |bits| Value::Float(IeeeValue::binary64(bits));
+        let one = 1.0_f64.to_bits();
+        let Outcome::Completed(Value::Collection(source)) = form(
+            &bag,
+            vec![float(one), float(0), float(0)],
+            &bounds,
+            &storage,
+        ) else {
+            panic!("the bag admits exact float memberships");
+        };
+        assert!(matches!(
+            first_admitted_member(&source, &float(one), &bounds, &storage).unwrap(),
+            OrderedMemberScan::Complete(Some(2))
+        ));
+        assert!(matches!(
+            first_admitted_member(&source, &float((-0.0_f64).to_bits()), &bounds, &storage)
+                .unwrap(),
+            OrderedMemberScan::Complete(None)
+        ));
+    }
+
+    #[test]
+    #[trace("FR-138-AC-8")]
+    fn ordered_member_scan_propagates_the_exact_comparison_stop_before_a_marker() {
+        let generous = bounds();
+        let storage = storage(1 << 20);
+        let sequence = CollectionType::new(CollectionKind::Sequence, ValueType::Boolean, None);
+        let Outcome::Completed(Value::Collection(source)) = form(
+            &sequence,
+            vec![Value::Boolean(false), Value::UnavailableSequenceOccurrence],
+            &generous,
+            &storage,
+        ) else {
+            panic!("the sequence admits the unavailable occurrence");
+        };
+        let strict = Bounds::new(
+            ValueLimits {
+                value_occurrences: 0,
+                ..*generous.limits()
+            },
+            Cancel::new(),
+        );
+        let probe = Value::Boolean(true);
+        let Outcome::Stopped(expected) =
+            filament_exact::member_equal(&probe, &source.elements()[0], &strict, &storage)
+        else {
+            panic!("the comparison must exhaust the original occurrence limit");
+        };
+        assert_eq!(
+            first_admitted_member(&source, &probe, &strict, &storage).unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    #[trace("FR-138-AC-8")]
+    fn ordered_member_scan_polls_before_inspecting_an_unavailable_occurrence() {
+        let bounds = bounds();
+        let storage = storage(1 << 20);
+        let sequence = CollectionType::new(CollectionKind::Sequence, ValueType::Boolean, None);
+        let Outcome::Completed(Value::Collection(source)) = form(
+            &sequence,
+            vec![Value::UnavailableSequenceOccurrence],
+            &bounds,
+            &storage,
+        ) else {
+            panic!("the sequence admits the unavailable occurrence");
+        };
+        bounds.cancel().cancel(CancelCause::Requested);
+        assert!(matches!(
+            first_admitted_member(&source, &Value::Boolean(true), &bounds, &storage),
+            Err(Stop::Cancelled {
+                cause: CancelCause::Requested
+            })
+        ));
     }
 
     fn path() -> RuntimeValuePath {
