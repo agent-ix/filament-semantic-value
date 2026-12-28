@@ -145,7 +145,7 @@ fn scale_and_scale_div_refuse_an_affine_unit_before_consuming_storage() {
     }
 }
 
-#[trace("FR-142-AC-42")]
+#[trace("FR-142-AC-42", "FR-137-AC-7")]
 #[test]
 fn a_zero_scale_div_divisor_is_division_by_zero_before_admission() {
     let table = support::table_of(&graph());
@@ -157,7 +157,7 @@ fn a_zero_scale_div_divisor_is_division_by_zero_before_admission() {
         QuantityFactor::Integer(&zero_integer),
         QuantityFactor::Rational(&zero_rational),
     ] {
-        let storage = StorageBudget::new(StorageClass::Workspace, 1 << 30);
+        let storage = StorageBudget::new(StorageClass::Workspace, 0);
         let operation = QuantityOperation::ScaleDiv(table.resolve(&start).unwrap(), factor);
         assert_eq!(
             stopped(quantity::evaluate_quantity(operation, &bounds, &storage)),
@@ -171,14 +171,14 @@ fn a_zero_scale_div_divisor_is_division_by_zero_before_admission() {
 #[test]
 fn a_scale_product_over_the_integer_bit_limit_stops_with_integer_bits() {
     let table = support::table_of(&graph());
-    let start = quantity(&table, 1, 1, 12);
-    let big = Integer::from(1_i64 << 40);
+    let start = quantity(&table, 16, 1, 11);
+    let factor = Integer::from(16_i64);
     let mut limits = support::limits();
     limits.integer_bits = 8;
     let stop = stopped(quantity::evaluate_quantity(
         QuantityOperation::Scale(
             table.resolve(&start).unwrap(),
-            QuantityFactor::Integer(&big),
+            QuantityFactor::Integer(&factor),
         ),
         &support::bounds_with(limits),
         &support::storage(),
