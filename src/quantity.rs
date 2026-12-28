@@ -1009,8 +1009,8 @@ fn to_root(
 
 /// The type-time refusals of an operation, in cause order: incompatible
 /// dimensions, affine-unit arithmetic, distinct units; otherwise its result
-/// unit.
-#[implements("FR-137-AC-2", "FR-137-AC-5")]
+/// unit. Scale division checks the factor before copying that unit.
+#[implements("FR-137-AC-2", "FR-137-AC-5", "FR-137-AC-7")]
 fn type_check(
     operation: QuantityOperation<'_>,
     scratch: &Scratch<'_>,
@@ -1023,6 +1023,7 @@ fn type_check(
             if operand.unit.is_affine() {
                 return Ok(Err(ill_typed(IllTypedCause::AffineUnitArithmetic)));
             }
+            check_undefined(operation)?;
             return operand.unit.copy(scratch).map(Ok);
         }
         QuantityOperation::Add(a, b) => (UnitOperation::Add, a, b),

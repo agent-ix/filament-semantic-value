@@ -119,17 +119,18 @@ fn scale_and_scale_div_multiply_and_divide_exactly_and_keep_the_unit() {
     }
 }
 
-#[trace("FR-142-AC-42")]
+#[trace("FR-142-AC-42", "FR-137-AC-7")]
 #[test]
 fn scale_and_scale_div_refuse_an_affine_unit_before_consuming_storage() {
     let table = support::table_of(&graph());
     let start = quantity(&table, 3, 1, 13);
     let bounds = support::bounds();
     let two = Integer::from(2_i64);
-    for multiply in [true, false] {
-        let storage = StorageBudget::new(StorageClass::Workspace, 1 << 30);
+    let zero = Integer::zero();
+    for (multiply, factor) in [(true, &two), (false, &two), (false, &zero)] {
+        let storage = StorageBudget::new(StorageClass::Workspace, 0);
         let operand = table.resolve(&start).unwrap();
-        let factor = QuantityFactor::Integer(&two);
+        let factor = QuantityFactor::Integer(factor);
         let operation = if multiply {
             QuantityOperation::Scale(operand, factor)
         } else {
