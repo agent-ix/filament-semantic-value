@@ -119,17 +119,18 @@ fn scale_and_scale_div_multiply_and_divide_exactly_and_keep_the_unit() {
     }
 }
 
-#[trace("FR-142-AC-42")]
+#[trace("FR-142-AC-42", "FR-137-AC-7")]
 #[test]
 fn scale_and_scale_div_refuse_an_affine_unit_before_consuming_storage() {
     let table = support::table_of(&graph());
     let start = quantity(&table, 3, 1, 13);
     let bounds = support::bounds();
     let two = Integer::from(2_i64);
-    for multiply in [true, false] {
-        let storage = StorageBudget::new(StorageClass::Workspace, 1 << 30);
+    let zero = Integer::zero();
+    for (multiply, factor) in [(true, &two), (false, &two), (false, &zero)] {
+        let storage = StorageBudget::new(StorageClass::Workspace, 0);
         let operand = table.resolve(&start).unwrap();
-        let factor = QuantityFactor::Integer(&two);
+        let factor = QuantityFactor::Integer(factor);
         let operation = if multiply {
             QuantityOperation::Scale(operand, factor)
         } else {
@@ -145,7 +146,7 @@ fn scale_and_scale_div_refuse_an_affine_unit_before_consuming_storage() {
     }
 }
 
-#[trace("FR-142-AC-42")]
+#[trace("FR-142-AC-42", "FR-137-AC-7")]
 #[test]
 fn a_zero_scale_div_divisor_is_division_by_zero_before_admission() {
     let table = support::table_of(&graph());
@@ -157,7 +158,7 @@ fn a_zero_scale_div_divisor_is_division_by_zero_before_admission() {
         QuantityFactor::Integer(&zero_integer),
         QuantityFactor::Rational(&zero_rational),
     ] {
-        let storage = StorageBudget::new(StorageClass::Workspace, 1 << 30);
+        let storage = StorageBudget::new(StorageClass::Workspace, 0);
         let operation = QuantityOperation::ScaleDiv(table.resolve(&start).unwrap(), factor);
         assert_eq!(
             stopped(quantity::evaluate_quantity(operation, &bounds, &storage)),
@@ -171,14 +172,14 @@ fn a_zero_scale_div_divisor_is_division_by_zero_before_admission() {
 #[test]
 fn a_scale_product_over_the_integer_bit_limit_stops_with_integer_bits() {
     let table = support::table_of(&graph());
-    let start = quantity(&table, 1, 1, 12);
-    let big = Integer::from(1_i64 << 40);
+    let start = quantity(&table, 16, 1, 11);
+    let factor = Integer::from(16_i64);
     let mut limits = support::limits();
     limits.integer_bits = 8;
     let stop = stopped(quantity::evaluate_quantity(
         QuantityOperation::Scale(
             table.resolve(&start).unwrap(),
-            QuantityFactor::Integer(&big),
+            QuantityFactor::Integer(&factor),
         ),
         &support::bounds_with(limits),
         &support::storage(),
