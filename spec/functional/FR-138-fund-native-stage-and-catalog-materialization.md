@@ -45,11 +45,13 @@ reservation before it is made and its original error is returned unchanged.
    semantics, duplicate and end-type precedence, positions, extents,
    completeness and overlap policy.
 7. An admitted relationship store SHALL expose a borrowed view for a named
-   extent, using the supplied Bounds and storage owner for the lookup. It
-   SHALL distinguish an unlisted extent from a listed empty extent and expose
-   completeness, whole endpoint references and both original positions in
-   retained source-then-target key order. The view allocates no replacement
-   row or endpoint value. Consumers own cancellation polling between rows.
+   extent, using the supplied Bounds and storage owner for the lookup.
+   An admitted relationship store SHALL distinguish an unlisted extent from
+   a listed empty extent and expose completeness, whole endpoint references,
+   and both original positions in retained source-then-target key order.
+   Repeated endpoint pairs follow their existing retained store order. The
+   view allocates no replacement row or endpoint value. Consumers own
+   cancellation polling between rows.
 
 ## Acceptance Criteria
 
@@ -61,7 +63,7 @@ reservation before it is made and its original error is returned unchanged.
 | FR-138-AC-4 | A callback refusal and an allocator refusal during projection keep their original error, perform no later formatting, copy or allocation and return no partial record. | Test |
 | FR-138-AC-5 | Manifest, table, store, catalog conversion and state-view materialization match ordinary identity, order, precedence, completeness and extent positions. Original enumerator failure and one-past-row-limit outcomes keep their meanings. | Test |
 | FR-138-AC-6 | Cancellation tripped from inside an enumerator or the projection callback stops materialization with the recorded cause before later actions and publishes nothing. | Test |
-| FR-138-AC-7 | Borrowed extent access preserves the whole endpoint references and gapped positions at both ends of every retained link. Canonical link order and existing navigation order each retain their meanings. Missing, incomplete and complete-empty extents remain distinct. The lookup succeeds with zero workspace and returns the recorded stop on cancellation. | Test |
+| FR-138-AC-7 | Borrowed extent access preserves the whole endpoint references and gapped positions at both ends of every retained link. Crossed endpoint keys exercise source-then-target key order, each navigation direction keeps its own ordering, and repeated endpoint pairs retain the store's order. Missing, incomplete and complete-empty extents remain distinct. The lookup succeeds with zero workspace and returns the recorded stop on cancellation. | Test |
 
 ## Dependencies
 

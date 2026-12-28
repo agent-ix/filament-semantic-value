@@ -264,6 +264,7 @@ impl<'a> ObservedRelationshipExtent<'a> {
 
     /// Every link in retained source-then-target key order.
     ///
+    /// Repeated endpoint pairs follow their existing retained store order.
     /// The caller polls its execution owner between rows.
     pub fn links(self) -> impl ExactSizeIterator<Item = ObservedRelationshipLink<'a>> + Clone {
         self.extent
@@ -1580,6 +1581,14 @@ mod tests {
         )
         .unwrap();
         let target_b = reference(2);
+        let later_source = ObjectReference::construct(
+            source.universe().clone(),
+            ty(1),
+            ObjectId::construct("z".into(), &bounds, &storage).unwrap(),
+            &bounds,
+            &storage,
+        )
+        .unwrap();
         let a = RelationshipPositions {
             source: Some(7),
             target: Some(29),
@@ -1587,6 +1596,10 @@ mod tests {
         let b = RelationshipPositions {
             source: Some(23),
             target: Some(11),
+        };
+        let crossed = RelationshipPositions {
+            source: Some(2),
+            target: Some(17),
         };
         let store = RelationshipExtentStore::new(
             &types,
@@ -1596,6 +1609,11 @@ mod tests {
                     relationship: "r",
                     complete: false,
                     instances: vec![
+                        RelationshipInstance {
+                            source: later_source.clone(),
+                            target: target_a.clone(),
+                            positions: crossed,
+                        },
                         RelationshipInstance {
                             source: source.clone(),
                             target: target_b.clone(),
@@ -1635,10 +1653,19 @@ mod tests {
                 target: &target_b,
                 positions: b,
             },
+            ObservedRelationshipLink {
+                source: &later_source,
+                target: &target_a,
+                positions: crossed,
+            },
         ]));
         let targets: Vec<_> = store.targets(&"r", &source).collect();
         assert_eq!(targets, [&target_b, &target_a]);
-        assert!(ptr::eq(view.links().next().unwrap().target, targets[1]));
+        let sources: Vec<_> = store.sources(&"r", &target_a).collect();
+        assert_eq!(sources, [&later_source, &source]);
+        let first = view.links().next().unwrap();
+        assert!(ptr::eq(first.source, sources[1]));
+        assert!(ptr::eq(first.target, targets[1]));
         let empty = store
             .observed_extent(&"empty", &bounds, &zero)
             .unwrap()
@@ -1657,6 +1684,53 @@ mod tests {
             })
         ));
         assert_eq!(zero.live(), 0);
+    }
+
+    #[test]
+    #[trace("FR-138-AC-7")]
+    fn borrowed_extent_keeps_retained_order_for_repeated_endpoint_pairs() {
+        let bounds = bounds();
+        let storage = storage(u64::MAX);
+        let types = types();
+        let mut relationship = declaration();
+        relationship.source.unique = false;
+        relationship.source.ordered = true;
+        relationship.target.unique = false;
+        relationship.target.ordered = true;
+        let table =
+            NavigationRelationshipTable::new(&types, [relationship], &bounds, &storage).unwrap();
+        let stored = RelationshipExtentStore::new(
+            &types,
+            &table,
+            [RelationshipExtent {
+                relationship: "r",
+                complete: true,
+                instances: [(1, 29), (7, 11)]
+                    .map(|(source, target)| RelationshipInstance {
+                        source: reference(1),
+                        target: reference(2),
+                        positions: RelationshipPositions {
+                            source: Some(source),
+                            target: Some(target),
+                        },
+                    })
+                    .into(),
+            }],
+            &bounds,
+            &storage,
+        )
+        .unwrap();
+        let retained = &stored.extents.get(&"r").unwrap().links;
+        let observed = stored
+            .observed_extent(&"r", &bounds, &storage)
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.links().len(), 2);
+        assert!(observed.links().zip(retained).all(|(link, retained)| {
+            link.positions == retained.positions
+                && ptr::eq(link.source, &retained.source)
+                && ptr::eq(link.target, &retained.target)
+        }));
     }
 
     #[trace("TC-919", "FR-119-AC-11")]
