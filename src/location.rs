@@ -8,6 +8,7 @@
 //! node's source occurrence. These name a position
 //! inside a package's expression trees.
 
+use alloc::collections::TryReserveError;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -146,6 +147,59 @@ impl ExpressionLocation {
     pub fn at(origin: ExpressionOwner, path: &[usize]) -> Self {
         path.iter()
             .fold(Self::root(origin), |location, index| location.child(*index))
+    }
+
+    /// Copy the owner and share the existing child-index path.
+    ///
+    /// When accounting for the copy, reserve the owner name's UTF-8 byte
+    /// length before calling. Owners without text need no allocation.
+    ///
+    /// # Errors
+    /// The owner text's string reservation failed.
+    pub fn try_clone(&self) -> Result<Self, TryReserveError> {
+        fn copy_text(text: &str) -> Result<String, TryReserveError> {
+            let mut copy = String::new();
+            copy.try_reserve_exact(text.len())?;
+            copy.push_str(text);
+            Ok(copy)
+        }
+
+        use ExpressionOwner::*;
+        let origin = match &self.origin {
+            Body { function, index } => Body {
+                function: copy_text(function)?,
+                index: *index,
+            },
+            Measure { function, index } => Measure {
+                function: copy_text(function)?,
+                index: *index,
+            },
+            Expression => Expression,
+            TypeDeclaration { name } => TypeDeclaration {
+                name: copy_text(name)?,
+            },
+            StateClause { clause, index } => StateClause {
+                clause: copy_text(clause)?,
+                index: *index,
+            },
+            ProtocolAttempt { protocol, attempt } => ProtocolAttempt {
+                protocol: *protocol,
+                attempt: *attempt,
+            },
+            ModelOperationClause {
+                operation,
+                kind,
+                position,
+            } => ModelOperationClause {
+                operation: copy_text(operation)?,
+                kind: *kind,
+                position: *position,
+            },
+        };
+        Ok(Self {
+            origin,
+            tip: self.tip.clone(),
+        })
     }
 
     /// A child of this location, in constant time.
@@ -378,6 +432,42 @@ mod tests {
         assert_eq!(child.origin, parent.origin);
         assert_eq!(child.path(), vec![1, 3]);
         assert_eq!(parent.path(), vec![1]);
+    }
+
+    #[test]
+    fn fallible_clone_copies_each_exact_owner_and_shares_its_path() {
+        let owners = [
+            body(),
+            ExpressionOwner::Measure {
+                function: String::from("réduction"),
+                index: 3,
+            },
+            ExpressionOwner::Expression,
+            ExpressionOwner::TypeDeclaration {
+                name: String::from("Order.Line"),
+            },
+            ExpressionOwner::StateClause {
+                clause: String::from("valid"),
+                index: 4,
+            },
+            ExpressionOwner::ProtocolAttempt {
+                protocol: 5,
+                attempt: 6,
+            },
+            ExpressionOwner::ModelOperationClause {
+                operation: String::from("place"),
+                kind: OperationClauseKind::Ensures,
+                position: 7,
+            },
+        ];
+        for owner in owners {
+            let location = ExpressionLocation::at(owner, &[2, 5, 3]);
+            let copy = location.try_clone().expect("the owner text fits");
+            assert_eq!(copy.origin, location.origin);
+            assert!(copy.shares_chain_with(&location));
+            drop(location);
+            assert_eq!(copy.path(), [2, 5, 3]);
+        }
     }
 
     /// Paths built apart compare and hash by their indices, not by the
