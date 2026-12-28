@@ -4,11 +4,9 @@
 //! Evaluation families preserve semantic incompleteness with its original
 //! cause, source path, and owner-funded catalog projection.
 
-use core::cmp::Ordering;
-
 use filament_exact::{
-    compare_keys, member_equal, Bounds, CollectionKind, CollectionValue, Needed, Outcome,
-    PhysicalStop, Stop, StorageBudget, Value,
+    member_equal, Bounds, CollectionKind, CollectionValue, Needed, Outcome, PhysicalStop, Stop,
+    StorageBudget, Value,
 };
 use ix_trace_rs::implements;
 
@@ -179,6 +177,10 @@ pub fn first_admitted_member(
     storage: &StorageBudget,
 ) -> Result<OrderedMemberScan, Stop> {
     let bag = source.collection_type().kind() == CollectionKind::Bag;
+    let matches = |left, right| match member_equal(left, right, bounds, storage) {
+        Outcome::Completed(equal) => Ok(equal),
+        Outcome::Stopped(stop) => Err(stop),
+    };
     let mut previous = None;
     for (index, member) in source.elements().iter().enumerate() {
         bounds.poll()?;
@@ -188,19 +190,16 @@ pub fn first_admitted_member(
             )));
         }
         let repeated = match previous {
-            Some(previous) if bag => {
-                compare_keys(previous, member, bounds, storage)? == Some(Ordering::Equal)
-            }
+            // The collection uses membership keys, including bit keys for float leaves.
+            Some(previous) if bag => matches(previous, member)?,
             _ => false,
         };
         previous = Some(member);
         if repeated {
             continue;
         }
-        match member_equal(probe, member, bounds, storage) {
-            Outcome::Completed(true) => return Ok(OrderedMemberScan::Complete(Some(index))),
-            Outcome::Completed(false) => {}
-            Outcome::Stopped(stop) => return Err(stop),
+        if matches(probe, member)? {
+            return Ok(OrderedMemberScan::Complete(Some(index)));
         }
     }
     Ok(OrderedMemberScan::Complete(None))
@@ -227,6 +226,7 @@ impl IncompletePathFailure {
 mod tests {
     use alloc::string::String;
     use alloc::vec;
+    use filament_exact::ieee::{FloatType, IeeeValue, IeeeWidth};
     use filament_exact::{
         form, Bounds, Cancel, CancelCause, CollectionKind, CollectionType, Needed, Outcome,
         PhysicalStop, Stop, StorageBudget, StorageClass, Value, ValueLimits, ValueType,
@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-138-AC-8", "FSpec-FR-145-AC-15")]
+    #[trace("FR-138-AC-8")]
     fn ordered_member_scan_settles_the_first_match_or_unavailable_occurrence() {
         let bounds = bounds();
         let storage = storage(1 << 20);
@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-138-AC-8", "FSpec-FR-145-AC-15")]
+    #[trace("FR-138-AC-8")]
     fn ordered_member_scan_keeps_bag_positions_and_has_a_completed_miss() {
         let bounds = bounds();
         let storage = storage(1 << 20);
@@ -334,6 +334,70 @@ mod tests {
             first_admitted_member(&source, &int(0), &bounds, &storage).unwrap(),
             OrderedMemberScan::Complete(None)
         ));
+    }
+
+    #[test]
+    #[trace("FR-138-AC-8")]
+    fn ordered_member_scan_uses_float_membership_keys_at_original_bag_positions() {
+        let bounds = bounds();
+        let storage = storage(1 << 20);
+        let bag = CollectionType::new(
+            CollectionKind::Bag,
+            ValueType::Float(FloatType::exact(IeeeWidth::Binary64)),
+            None,
+        );
+        let float = |bits| Value::Float(IeeeValue::binary64(bits));
+        let one = 1.0_f64.to_bits();
+        let Outcome::Completed(Value::Collection(source)) = form(
+            &bag,
+            vec![float(one), float(0), float(0)],
+            &bounds,
+            &storage,
+        ) else {
+            panic!("the bag admits exact float memberships");
+        };
+        assert!(matches!(
+            first_admitted_member(&source, &float(one), &bounds, &storage).unwrap(),
+            OrderedMemberScan::Complete(Some(2))
+        ));
+        assert!(matches!(
+            first_admitted_member(&source, &float((-0.0_f64).to_bits()), &bounds, &storage)
+                .unwrap(),
+            OrderedMemberScan::Complete(None)
+        ));
+    }
+
+    #[test]
+    #[trace("FR-138-AC-8")]
+    fn ordered_member_scan_propagates_the_exact_comparison_stop_before_a_marker() {
+        let generous = bounds();
+        let storage = storage(1 << 20);
+        let sequence = CollectionType::new(CollectionKind::Sequence, ValueType::Boolean, None);
+        let Outcome::Completed(Value::Collection(source)) = form(
+            &sequence,
+            vec![Value::Boolean(false), Value::UnavailableSequenceOccurrence],
+            &generous,
+            &storage,
+        ) else {
+            panic!("the sequence admits the unavailable occurrence");
+        };
+        let strict = Bounds::new(
+            ValueLimits {
+                value_occurrences: 0,
+                ..*generous.limits()
+            },
+            Cancel::new(),
+        );
+        let probe = Value::Boolean(true);
+        let Outcome::Stopped(expected) =
+            filament_exact::member_equal(&probe, &source.elements()[0], &strict, &storage)
+        else {
+            panic!("the comparison must exhaust the original occurrence limit");
+        };
+        assert_eq!(
+            first_admitted_member(&source, &probe, &strict, &storage).unwrap_err(),
+            expected
+        );
     }
 
     #[test]
