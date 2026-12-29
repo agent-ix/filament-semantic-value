@@ -46,7 +46,6 @@ fn whole(value: i64) -> Rational {
         &Integer::from(value),
         &Integer::from(1_i64),
         &bounds(),
-        &storage(),
     )
     .unwrap()
 }

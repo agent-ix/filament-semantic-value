@@ -514,7 +514,6 @@ fn ratio(left: &Rational, right: &Rational) -> Rational {
         filament_exact::RationalArithmetic::Divide(left, right),
         None,
         &support::bounds(),
-        &support::storage(),
     ) {
         Outcome::Completed(value) => value,
         other => panic!("the ratio completes: {other:?}"),
