@@ -138,6 +138,7 @@ mod tests {
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::{
         AdmissionFields, AdmissionFieldsError, AdmissionRecord, ObservationAdmission, PathStep,
