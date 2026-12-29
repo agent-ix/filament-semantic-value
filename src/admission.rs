@@ -72,6 +72,37 @@ impl AdmissionFields {
             .map(|index| &self.entries[index].1)
     }
 
+    /// Insert or replace one producer-side diagnostic field in canonical key order.
+    ///
+    /// Result decoding uses [`Self::try_from_sorted`] so allocation failure is
+    /// reported before a record is published. This convenience method serves
+    /// existing in-process producers, whose constructors already own their
+    /// allocation policy.
+    pub fn insert(&mut self, name: &'static str, value: String) -> Option<String> {
+        match self.entries.binary_search_by(|(key, _)| (*key).cmp(name)) {
+            Ok(index) => Some(core::mem::replace(&mut self.entries[index].1, value)),
+            Err(index) => {
+                self.entries.insert(index, (name, value));
+                None
+            }
+        }
+    }
+
+    /// Whether a named field is present.
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// Iterate over canonical field names.
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &'static str> + '_ {
+        self.entries.iter().map(|(key, _)| *key)
+    }
+
+    /// Iterate over field values in canonical key order.
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &String> + '_ {
+        self.entries.iter().map(|(_, value)| value)
+    }
+
     /// Iterate over field names and values in canonical key order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&'static str, &String)> + '_ {
         self.entries.iter().map(|(key, value)| (*key, value))
@@ -85,6 +116,36 @@ impl AdmissionFields {
     /// Whether no named fields are present.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+impl<'a> IntoIterator for &'a AdmissionFields {
+    type Item = (&'static str, &'a String);
+    type IntoIter = core::iter::Map<
+        core::slice::Iter<'a, (&'static str, String)>,
+        fn(&'a (&'static str, String)) -> (&'static str, &'a String),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn pair<'a>(entry: &'a (&'static str, String)) -> (&'static str, &'a String) {
+            (entry.0, &entry.1)
+        }
+        self.entries.iter().map(pair)
+    }
+}
+
+impl IntoIterator for AdmissionFields {
+    type Item = (&'static str, String);
+    type IntoIter = alloc::vec::IntoIter<(&'static str, String)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl FromIterator<(&'static str, String)> for AdmissionFields {
+    fn from_iter<T: IntoIterator<Item = (&'static str, String)>>(iter: T) -> Self {
+        Self::from_map(iter.into_iter().collect())
     }
 }
 
@@ -200,6 +261,27 @@ mod tests {
         assert_eq!(fields.len(), 2);
         assert_eq!(fields.get("field").map(String::as_str), Some("address"));
         assert_eq!(fields.get("missing"), None);
+
+        let mut producer_fields = AdmissionFields::default();
+        assert_eq!(
+            producer_fields.insert("population", String::from("customers")),
+            None
+        );
+        assert_eq!(
+            producer_fields.insert("field", String::from("address")),
+            None
+        );
+        assert_eq!(
+            producer_fields.insert("population", String::from("accounts")),
+            Some(String::from("customers"))
+        );
+        assert_eq!(
+            producer_fields.iter().collect::<Vec<_>>(),
+            vec![
+                ("field", &String::from("address")),
+                ("population", &String::from("accounts")),
+            ]
+        );
 
         assert_eq!(
             AdmissionFields::try_from_sorted(vec![
