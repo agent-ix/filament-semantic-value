@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use crate::catalog::CatalogCode;
 use crate::catalog::InternalFault;
 use filament_exact::ConstructionCause;
+use ix_trace_rs::implements;
 
 /// A step from a checked value to a nested value, ordered outermost first.
 /// An empty sequence names the checked value itself.
@@ -46,6 +47,7 @@ impl AdmissionFields {
     /// The vector's backing allocation is retained without copying. Duplicate
     /// and out-of-order names are rejected so lookup and wire order stay
     /// canonical.
+    #[implements("FR-130-AC-1")]
     pub fn try_from_sorted(
         entries: Vec<(&'static str, String)>,
     ) -> Result<Self, AdmissionFieldsError> {
