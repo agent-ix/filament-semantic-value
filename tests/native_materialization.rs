@@ -108,7 +108,7 @@ fn physical(events: &[usize]) -> Vec<usize> {
 /// `10^39`: wider than 128 bits, so no native integer word holds it.
 const BIG: &str = "1000000000000000000000000000000000000000";
 fn big() -> Integer {
-    Integer::power_of_ten(39, &bounds(), &storage()).expect("generous bounds")
+    Integer::power_of_ten(39, &bounds()).expect("generous bounds")
 }
 
 #[derive(Debug)]
