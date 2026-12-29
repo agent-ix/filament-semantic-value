@@ -23,7 +23,6 @@ fn domain() -> DecimalType {
         0,
         RoundingMode::Exact,
         &common::bounds(),
-        &common::storage(),
     )
     .expect("bounded Decimal bounds")
     .expect("bounded Decimal declaration")
@@ -53,7 +52,6 @@ fn bounded_decimal_worklist_denial_reports_bytes_and_retry_succeeds() {
                 Integer::from(3_i64),
                 0,
                 &common::bounds(),
-                &common::storage(),
             )
             .expect("fixture decimal"),
         )],
@@ -143,7 +141,6 @@ fn wide_interval_option() -> ValueType {
             Integer::from(0_i64),
             Integer::from(1_i128 << 100),
             &common::bounds(),
-            &common::storage(),
         )
         .expect("wide interval"),
     ))
@@ -166,7 +163,6 @@ fn walk_wide_link(
                 Integer::from(0_i64),
                 Integer::from(1_i128 << 100),
                 &common::bounds(),
-                &common::storage(),
             )
             .expect("wide interval"),
         ),
@@ -242,7 +238,6 @@ fn decimal_value(coefficient: i64) -> Value {
             Integer::from(coefficient),
             0,
             &common::bounds(),
-            &common::storage(),
         )
         .expect("fixture decimal"),
     )
