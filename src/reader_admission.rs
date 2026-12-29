@@ -264,7 +264,6 @@ impl Affine<'_, '_, '_> {
             operation,
             None,
             self.control.scratch.bounds(),
-            self.control.scratch.storage(),
         ) {
             Outcome::Completed(value) => Ok(value),
             Outcome::Stopped(stop) => Err(self.control.stopped(stop)),

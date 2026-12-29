@@ -956,7 +956,7 @@ pub(crate) fn rational_event(
     operation: RationalArithmetic<'_>,
     scratch: &Scratch<'_>,
 ) -> Result<Rational, Stop> {
-    match evaluate_rational_arithmetic(operation, None, scratch.bounds(), scratch.storage()) {
+    match evaluate_rational_arithmetic(operation, None, scratch.bounds()) {
         Outcome::Completed(value) => Ok(value),
         Outcome::Stopped(stop) => Err(stop),
     }
@@ -1228,7 +1228,7 @@ fn evaluate(
             let base = events(a.value(), edges, scratch)?;
             let base = a.unit.in_compound(base, scratch)?;
             Quantity::new(
-                base.pow(exponent, scratch.bounds(), scratch.storage())?,
+                base.pow(exponent, scratch.bounds())?,
                 unit,
             )
         }
@@ -1382,7 +1382,7 @@ fn compare_rationals(
         (OrderingOperator::Less, core::cmp::Ordering::Less),
         (OrderingOperator::Greater, core::cmp::Ordering::Greater),
     ] {
-        match order_numbers(operator, operands, scratch.bounds(), scratch.storage()) {
+        match order_numbers(operator, operands, scratch.bounds()) {
             Outcome::Completed(true) => return Ok(ordering),
             Outcome::Completed(false) => {}
             Outcome::Stopped(stop) => return Err(stop),
@@ -1403,7 +1403,6 @@ fn place_rational(
         RationalArithmetic::Multiply(exact, &one),
         Some(domain),
         scratch.bounds(),
-        scratch.storage(),
     ) {
         Outcome::Completed(value) => Ok(value),
         Outcome::Stopped(stop) => Err(stop),
@@ -1423,22 +1422,19 @@ fn place_exact(
 ) -> Result<DecimalResult, Stop> {
     let (bounds, storage) = (scratch.bounds(), scratch.storage());
     let numerator = Decimal::from_coefficient(
-        exact.numerator().checked_copy(bounds, storage)?,
+        exact.numerator().checked_copy(bounds)?,
         0,
         bounds,
-        storage,
     )?;
     let denominator = Decimal::from_coefficient(
-        exact.denominator().checked_copy(bounds, storage)?,
+        exact.denominator().checked_copy(bounds)?,
         0,
         bounds,
-        storage,
     )?;
     match evaluate_decimal(
         DecimalOperation::Divide(&numerator, &denominator),
         placement,
         bounds,
-        storage,
     ) {
         Outcome::Completed(result) => Ok(result),
         Outcome::Stopped(Stop::Semantic(SemanticStop::Refused(
@@ -1489,7 +1485,7 @@ fn place_integer(
     } else {
         (zero, numerator)
     };
-    let placement = match DecimalType::from_bounds(lower, upper, 0, 0, rounding, bounds, storage)? {
+    let placement = match DecimalType::from_bounds(lower, upper, 0, 0, rounding, bounds)? {
         Ok(placement) => placement,
         Err(_) => {
             return Err(Stop::Semantic(SemanticStop::Refused(
@@ -1506,7 +1502,6 @@ fn place_integer(
         IntegerArithmetic::Add(coefficient, &zero),
         Some(domain),
         bounds,
-        storage,
     ) {
         Outcome::Completed(value) => Ok((value, placed)),
         Outcome::Stopped(stop) => Err(stop),

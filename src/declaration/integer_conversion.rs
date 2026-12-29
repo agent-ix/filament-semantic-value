@@ -29,7 +29,7 @@ pub(super) fn storage() -> StorageBudget {
 fn bounded_integer(lo: i64, hi: i64) -> ValueType {
     let (bounds, storage) = (bounds(u64::MAX), storage());
     ValueType::Int(
-        IntegerInterval::construct(lo.into(), hi.into(), &bounds, &storage)
+        IntegerInterval::construct(lo.into(), hi.into(), &bounds)
             .expect("the fixture interval is ordered"),
     )
 }

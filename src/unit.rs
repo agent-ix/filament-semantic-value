@@ -240,7 +240,7 @@ pub(crate) fn integer_event(
     operation: IntegerArithmetic<'_>,
     scratch: &Scratch<'_>,
 ) -> Result<Integer, Stop> {
-    match evaluate_integer_arithmetic(operation, None, scratch.bounds(), scratch.storage()) {
+    match evaluate_integer_arithmetic(operation, None, scratch.bounds()) {
         Outcome::Completed(value) => Ok(value),
         Outcome::Stopped(stop) => Err(stop),
     }

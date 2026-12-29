@@ -188,7 +188,6 @@ impl<'a> Scratch<'a> {
             filament_exact::IntegerArithmetic::Add(value, &Integer::from(0_i128)),
             None,
             self.bounds,
-            self.storage,
         ) {
             filament_exact::Outcome::Completed(copy) => Ok(copy),
             filament_exact::Outcome::Stopped(stop) => Err(stop),
@@ -213,7 +212,7 @@ impl<'a> Scratch<'a> {
 
     #[implements("FR-137-AC-4")]
     pub(crate) fn integer_rational(&self, value: Integer) -> Result<Rational, Stop> {
-        Rational::from_parts(&value, &Integer::from(1_i128), self.bounds, self.storage)
+        Rational::from_parts(&value, &Integer::from(1_i128), self.bounds)
     }
 
     #[implements("FR-137-AC-2")]

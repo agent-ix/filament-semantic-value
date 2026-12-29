@@ -258,7 +258,6 @@ fn ordered(
         operator,
         OrderedOperands::Rationals(left, right),
         bounds,
-        storage,
     ) {
         Outcome::Completed(verdict) => Ok(verdict),
         Outcome::Stopped(stop) => Err(stop),

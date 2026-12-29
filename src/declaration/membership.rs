@@ -354,7 +354,7 @@ fn decimal_contains(
         bounds,
     )?;
     if integer_bits == bounds.limits().integer_bits {
-        return domain.try_contains(value, bounds, storage);
+        return domain.try_contains(value, bounds);
     }
     let endpoints = filament_exact::Bounds::new(
         filament_exact::ValueLimits {
@@ -363,7 +363,7 @@ fn decimal_contains(
         },
         bounds.cancel().clone(),
     );
-    domain.try_contains(value, &endpoints, storage)
+    domain.try_contains(value, &endpoints)
 }
 
 /// A carried quantity value must already be a member of the carrier grid;
@@ -397,19 +397,16 @@ fn carried_quantity_admits(
                 scratch.integer(quantity.magnitude().numerator())?,
                 0,
                 bounds,
-                scratch.storage(),
             )?;
             let denominator = filament_exact::Decimal::from_coefficient(
                 scratch.integer(quantity.magnitude().denominator())?,
                 0,
                 bounds,
-                scratch.storage(),
             )?;
             match filament_exact::evaluate_decimal(
                 filament_exact::DecimalOperation::Divide(&numerator, &denominator),
                 domain,
                 bounds,
-                scratch.storage(),
             ) {
                 filament_exact::Outcome::Completed(placed) => Ok(placed.loss().is_none()),
                 filament_exact::Outcome::Stopped(Stop::Semantic(
