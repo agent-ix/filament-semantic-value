@@ -271,9 +271,10 @@ mod tests {
     /// Trace: FR-130-AC-1.
     #[test]
     fn admission_fields_keep_sorted_fallible_storage_and_lookup() {
-        let mut entries = Vec::with_capacity(2);
-        entries.push(("field", String::from("address")));
-        entries.push(("object", String::from("customer-7")));
+        let entries = vec![
+            ("field", String::from("address")),
+            ("object", String::from("customer-7")),
+        ];
         let mut adopted = None;
         let measured = allocation_counter::measure(|| {
             adopted = Some(
