@@ -47,7 +47,6 @@ fn graph() -> UnitGraph {
                 &Integer::from(1_i64 << 40),
                 &Integer::from(1_i64),
                 &support::bounds(),
-                &support::storage(),
             )
             .unwrap(),
             rat(0, 1),
