@@ -110,7 +110,6 @@ fn carried_quantity_admission_checks_unit_and_carrier_grid() {
                 support::interval(Integer::from(-3_i64), Integer::from(7_i64)),
                 support::interval(Integer::one(), Integer::from(12_i64)),
                 &common::bounds(),
-                &common::storage(),
             )
             .expect("valid rational bounds"),
         ),
