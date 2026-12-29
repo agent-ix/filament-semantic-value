@@ -7,6 +7,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Index;
 
 use crate::catalog::CatalogCode;
 use crate::catalog::InternalFault;
@@ -116,6 +117,23 @@ impl AdmissionFields {
     /// Whether no named fields are present.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+impl Index<&str> for AdmissionFields {
+    type Output = String;
+
+    fn index(&self, name: &str) -> &Self::Output {
+        self.get(name)
+            .unwrap_or_else(|| panic!("no entry found for key"))
+    }
+}
+
+impl Extend<(&'static str, String)> for AdmissionFields {
+    fn extend<T: IntoIterator<Item = (&'static str, String)>>(&mut self, entries: T) {
+        for (name, value) in entries {
+            self.insert(name, value);
+        }
     }
 }
 
@@ -253,14 +271,29 @@ mod tests {
     /// Trace: FR-130-AC-1.
     #[test]
     fn admission_fields_keep_sorted_fallible_storage_and_lookup() {
-        let fields = AdmissionFields::try_from_sorted(vec![
-            ("field", String::from("address")),
-            ("object", String::from("customer-7")),
-        ])
-        .expect("strictly sorted fields are admitted");
+        let mut entries = Vec::with_capacity(2);
+        entries.push(("field", String::from("address")));
+        entries.push(("object", String::from("customer-7")));
+        let mut adopted = None;
+        let measured = allocation_counter::measure(|| {
+            adopted = Some(
+                AdmissionFields::try_from_sorted(entries)
+                    .expect("strictly sorted fields are admitted"),
+            );
+        });
+        assert_eq!(measured.count_total, 0);
+        let fields = adopted.expect("the checked vector is adopted");
         assert_eq!(fields.len(), 2);
         assert_eq!(fields.get("field").map(String::as_str), Some("address"));
+        assert_eq!(fields["object"], "customer-7");
         assert_eq!(fields.get("missing"), None);
+
+        let mut extended = AdmissionFields::default();
+        extended.extend([
+            ("original", String::from("retained")),
+            ("reason", String::from("invalid")),
+        ]);
+        assert_eq!(extended["original"], "retained");
 
         let mut producer_fields = AdmissionFields::default();
         assert_eq!(

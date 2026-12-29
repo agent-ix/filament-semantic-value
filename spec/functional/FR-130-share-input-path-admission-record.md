@@ -23,8 +23,9 @@ incomplete.
 ## Outputs
 
 - A public, `no_std`-compatible `AdmissionRecord` containing a `CatalogCode`
-  whose `code()` and `cause()` return the exact catalog pair; a
-  `BTreeMap<&'static str, String>` of named input fields; an ordered
+  whose `code()` and `cause()` return the exact catalog pair; an
+  `AdmissionFields` collection of named input fields in strictly increasing
+  key order; an ordered
   `Vec<PathStep>`; and an `Option<filament_exact::ConstructionCause>` named
   `kernel`.
 - A public `PathStep` with exactly `Field(String)`, `OptionValue`, and
@@ -42,8 +43,10 @@ incomplete.
 
 1. FSV SHALL preserve the exact catalog code and cause, each named field and
    value, each typed path step in order, and the kernel construction cause when
-   building or returning an `AdmissionRecord`. It SHALL NOT render the typed
-   path into a string or discard the kernel cause.
+   building or returning an `AdmissionRecord`. `AdmissionFields::try_from_sorted`
+   SHALL reject duplicate or out-of-order keys and adopt its already allocated
+   vector without allocating or copying. It SHALL NOT render the typed path
+   into a string or discard the kernel cause.
 2. `filament-eval` SHALL carry this FSV record in its call-admission failure.
    `filament-eval` SHALL NOT declare a second copy of its code, cause, fields, path, or kernel
    fields. Its `CallAdmissionLocus` SHALL distinguish population nodes from
