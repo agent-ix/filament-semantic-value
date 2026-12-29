@@ -34,7 +34,6 @@ fn rational(bits: u32) -> ValueType {
             support::interval(Integer::from(0_i64), power(bits)),
             support::interval(Integer::one(), Integer::from(2_i64)),
             &common::bounds(),
-            &common::storage(),
         )
         .expect("rational domain"),
     )
@@ -255,7 +254,6 @@ fn a_numeric_type_link_endpoint_over_the_integer_bit_limit_stops_with_integer_bi
                     support::interval(Integer::zero(), Integer::zero()),
                     support::interval(Integer::one(), Integer::one()),
                     &common::bounds(),
-                    &common::storage(),
                 )
                 .expect("rational domain"),
             ),

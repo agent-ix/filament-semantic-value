@@ -1617,7 +1617,6 @@ mod tests {
                 Integer::from(lower),
                 Integer::from(upper),
                 &bounds_for_build(),
-                &storage(1 << 20),
             )
             .expect("interval forms")
         };
@@ -1661,7 +1660,6 @@ mod tests {
             Integer::from(0_i64),
             Integer::from(100_i64),
             &bounds,
-            &storage,
         )
         .expect("interval forms");
         let expected = ValueType::Int(interval);

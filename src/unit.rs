@@ -1801,7 +1801,6 @@ mod tests {
             &Integer::from(numerator),
             &Integer::one(),
             &bounds(),
-            &storage(),
         )
         .unwrap()
     }

@@ -1541,7 +1541,6 @@ mod checked_invariant_tests {
             &Integer::from(numerator),
             &Integer::from(denominator),
             &bounds(),
-            &storage(),
         )
         .unwrap()
     }
@@ -1795,12 +1794,10 @@ mod checked_invariant_tests {
                 Integer::from(lower),
                 Integer::from(upper),
                 &bounds,
-                &storage,
             )
             .unwrap()
         };
-        let domain =
-            RationalDomain::construct(interval(-3, 7), interval(1, 12), &bounds, &storage).unwrap();
+        let domain = RationalDomain::construct(interval(-3, 7), interval(1, 12), &bounds).unwrap();
         let value = Quantity::new(rat(1, 4), unit_id);
         let converted = convert(
             table.resolve(&value).unwrap(),

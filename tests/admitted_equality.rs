@@ -41,7 +41,6 @@ fn ratio(numerator: i64, denominator: i64) -> Rational {
         &Integer::from(numerator),
         &Integer::from(denominator),
         &bounds(),
-        &storage(),
     )
     .expect("the fixture fits generous bounds")
 }

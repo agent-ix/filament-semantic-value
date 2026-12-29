@@ -39,7 +39,6 @@ pub fn int_rational(value: i64) -> Rational {
         &Integer::from(value),
         &Integer::one(),
         &bounds(),
-        &storage(),
     )
     .expect("the fixture fits generous bounds")
 }
@@ -198,7 +197,7 @@ pub fn identifier(name: &str) -> filament_exact::Identifier {
 }
 
 pub fn interval(lower: Integer, upper: Integer) -> filament_exact::IntegerInterval {
-    filament_exact::IntegerInterval::construct(lower, upper, &bounds(), &storage())
+    filament_exact::IntegerInterval::construct(lower, upper, &bounds())
         .expect("the fixture interval is ordered")
 }
 
@@ -206,7 +205,7 @@ pub fn rational_domain(
     numerator: filament_exact::IntegerInterval,
     denominator: filament_exact::IntegerInterval,
 ) -> filament_exact::RationalDomain {
-    filament_exact::RationalDomain::construct(numerator, denominator, &bounds(), &storage())
+    filament_exact::RationalDomain::construct(numerator, denominator, &bounds())
         .expect("the fixture domain fits its bounds")
 }
 
@@ -224,7 +223,6 @@ pub fn decimal_type(
         max_scale,
         rounding,
         &bounds(),
-        &storage(),
     )
     .expect("the fixture fits its bounds")
     .expect("the fixture declaration is well formed")
@@ -236,7 +234,6 @@ pub fn decimal_value(coefficient: i64, scale: u32) -> Value {
             Integer::from(coefficient),
             scale,
             &bounds(),
-            &storage(),
         )
         .expect("the fixture fits its bounds"),
     )
