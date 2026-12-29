@@ -53,7 +53,6 @@ fn decimal_value(coefficient: i64) -> Value {
             Integer::from(coefficient),
             0,
             &common::bounds(),
-            &common::storage(),
         )
         .expect("fixture decimal"),
     )
@@ -172,7 +171,6 @@ fn rational_carrier(numerator: (i64, i64), denominator: (i64, i64)) -> ValueType
             support::interval(Integer::from(numerator.0), Integer::from(numerator.1)),
             support::interval(Integer::from(denominator.0), Integer::from(denominator.1)),
             &common::bounds(),
-            &common::storage(),
         )
         .expect("valid rational bounds"),
     ))
