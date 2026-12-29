@@ -1383,7 +1383,6 @@ fn equality_compares_identically_carried_quantity_values_exactly() {
                     support::interval(integer(-100), integer(100)),
                     support::interval(integer(1), integer(100)),
                     &common::bounds(),
-                    &common::storage(),
                 )
                 .unwrap(),
             ),
