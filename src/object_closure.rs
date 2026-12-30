@@ -683,10 +683,10 @@ fn same_slots(
 }
 
 /// Compare two values with the kernel's bounded equality relation, which
-/// polls the caller's cancellation and admits its workspace.
+/// observes the caller's bounds and cancellation.
 #[implements("FR-106-AC-14")]
 fn kernel_equal(left: &Value, right: &Value, scratch: &Scratch<'_>) -> Result<bool, Stop> {
-    match planned_equality(left, right, scratch.bounds(), scratch.storage()) {
+    match planned_equality(left, right, scratch.bounds()) {
         Outcome::Completed(same) => Ok(same),
         Outcome::Stopped(stop) => Err(stop),
     }
@@ -1008,10 +1008,7 @@ mod tests {
             crate::test_identity::universe(9),
             object_type(type_byte),
             id,
-            &bounds,
-            &budget,
         )
-        .expect("fixture reference")
     }
 
     fn object(reference: &ObjectReference) -> (ObjectReference, Vec<(&'static str, FieldValue)>) {
@@ -1033,10 +1030,7 @@ mod tests {
             &bounds(),
             &storage(1 << 30),
         ));
-        assert_eq!(
-            collection_type(ty).admits(&value, &bounds(), &storage(1 << 30)),
-            Ok(true)
-        );
+        assert_eq!(collection_type(ty).admits(&value, &bounds()), Ok(true));
         value
     }
 
@@ -1229,8 +1223,8 @@ mod tests {
         let owner = reference(4, "native");
         let expected_uuid = Uuid::from_canonical_text("00112233-4455-6677-8899-aabbccddeeff")
             .expect("canonical UUID");
-        let expected_timestamp = Timestamp::from_canonical_text("-1", &bounds(), &storage(1 << 30))
-            .expect("canonical timestamp");
+        let expected_timestamp =
+            Timestamp::from_canonical_text("-1", &bounds()).expect("canonical timestamp");
         let uuid = || Value::Uuid(expected_uuid);
         let timestamp = || Value::Timestamp(expected_timestamp);
         let attributes = |u, t| vec![("u", FieldValue::Present(u)), ("t", FieldValue::Present(t))];

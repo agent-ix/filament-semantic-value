@@ -25,8 +25,7 @@ fn uuid() -> Value {
 
 fn timestamp() -> Value {
     Value::Timestamp(
-        Timestamp::from_canonical_text("-1", &common::bounds(), &common::storage())
-            .expect("canonical timestamp"),
+        Timestamp::from_canonical_text("-1", &common::bounds()).expect("canonical timestamp"),
     )
 }
 

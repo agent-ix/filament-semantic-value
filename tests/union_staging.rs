@@ -7,7 +7,7 @@ mod common;
 mod environment;
 
 use filament_exact::{
-    compare_keys, Bounds, Cancel, CancelCause, CollectionKind, CollectionType, FieldValue,
+    compare_keys_bounded, Bounds, Cancel, CancelCause, CollectionKind, CollectionType, FieldValue,
     FloatType, IeeeWidth, IllTypedCause, Integer, NodeKey, Outcome, PhysicalStop, Presence, Stop,
     StorageBudget, StorageClass, UnionMember, Value, ValueType, VariantId,
 };
@@ -778,7 +778,7 @@ fn thousand_supplied_links_follow_sealed_keys_with_internal_position_types() {
                 Outcome::Completed(true)
             );
             assert_eq!(
-                compare_keys(&left, &right, &bounds, &storage),
+                compare_keys_bounded(&left, &right, &bounds),
                 Ok(Some(std::cmp::Ordering::Equal))
             );
         })

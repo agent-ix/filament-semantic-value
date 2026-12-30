@@ -207,9 +207,7 @@ fn occurrence_keys_distinguish_node_role_and_ordinal() {
     let node = common::node(9);
     let (bounds, storage) = (bounds(), storage());
     let role = |name: &str| Role::construct(name.to_owned(), &bounds, &storage).unwrap();
-    let origin_of = |name: &str, ordinal: u64| {
-        Origin::construct(role(name), ordinal, &bounds, &storage).unwrap()
-    };
+    let origin_of = |name: &str, ordinal: u64| Origin::construct(role(name), ordinal);
     let origin = origin_of("expression", 2);
     let occurrence = OccurrenceKey::new(node.clone(), origin.clone());
     assert_eq!(occurrence.node(), &node);

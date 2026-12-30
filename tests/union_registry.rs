@@ -7,7 +7,7 @@ mod common;
 mod environment;
 
 use filament_exact::{
-    compare_keys, planned_equality, Bounds, Cancel, CancelCause, CheckedInvariantCause,
+    compare_keys_bounded, planned_equality, Bounds, Cancel, CancelCause, CheckedInvariantCause,
     CollectionKind, CollectionType, Deferred, FieldValue, FloatType, IeeeWidth, IllTypedCause,
     Integer, NodeKey, Outcome, PhysicalStop, Presence, Refusal, SemanticStop, Stop, StorageBudget,
     StorageClass, Undefined, Value, ValueType, VariantId,
@@ -113,9 +113,7 @@ fn native_union_positions_preserve_released_leaf_kinds_and_equality() {
                 filament_exact::Uuid::from_canonical_text("00112233-4455-6677-8899-aabbccddeeff")
                     .unwrap(),
             ),
-            Value::Timestamp(
-                filament_exact::Timestamp::from_canonical_text("1", &bounds, &storage).unwrap(),
-            ),
+            Value::Timestamp(filament_exact::Timestamp::from_canonical_text("1", &bounds).unwrap()),
         ]
     };
     let left = union(&environment, key(1), "Both", payload());
@@ -532,13 +530,13 @@ fn thousand_supplied_union_links_are_admitted_on_small_stack() {
             for _ in 0..1_000 {
                 independent = wrap(independent);
             }
-            let (bounds, storage) = (environment::bounds(), environment::storage());
+            let bounds = environment::bounds();
             assert_eq!(
-                planned_equality(&value, &independent, &bounds, &storage),
+                planned_equality(&value, &independent, &bounds),
                 Outcome::Completed(true)
             );
             assert_eq!(
-                compare_keys(&value, &independent, &bounds, &storage),
+                compare_keys_bounded(&value, &independent, &bounds),
                 Ok(Some(std::cmp::Ordering::Equal))
             );
             assert_eq!(environment::occurrences(&value), Integer::from(2_001_u64));
@@ -672,11 +670,11 @@ fn registry_binding_drives_identifier_key_order_and_checked_equality() {
     // Declaration position is Rect, Empty, Circle; structural variant key order
     // follows case text: Circle, Empty, Rect.
     assert_eq!(
-        compare_keys(&circle, &empty, &bounds, &storage),
+        compare_keys_bounded(&circle, &empty, &bounds),
         Ok(Some(std::cmp::Ordering::Less))
     );
     assert_eq!(
-        compare_keys(&empty, &rect, &bounds, &storage),
+        compare_keys_bounded(&empty, &rect, &bounds),
         Ok(Some(std::cmp::Ordering::Less))
     );
     let equality = env

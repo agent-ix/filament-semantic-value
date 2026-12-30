@@ -255,7 +255,7 @@ impl<'a> Scratch<'a> {
         left: &Value,
         right: &Value,
     ) -> Result<Option<core::cmp::Ordering>, Stop> {
-        filament_exact::compare_keys(left, right, self.bounds, self.storage)
+        filament_exact::compare_keys_bounded(left, right, self.bounds)
     }
 
     #[implements("FR-137-AC-2")]

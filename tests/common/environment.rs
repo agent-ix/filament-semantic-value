@@ -176,15 +176,12 @@ pub fn admits(types: &TypeEnvironment, value_type: &ValueType, value: &Value) ->
 }
 
 pub fn occurrences(value: &Value) -> Integer {
-    value.occ(&bounds(), &storage()).expect("generous bounds")
+    value.occ(&bounds()).expect("generous bounds")
 }
 
 /// An enumeration value carrying `variant` and its claimed `rank`.
 pub fn enum_value(variant: VariantId, rank: u32) -> Value {
-    Value::Enum(
-        filament_exact::EnumMember::construct(variant, rank, &bounds(), &storage())
-            .expect("generous bounds"),
-    )
+    Value::Enum(filament_exact::EnumMember::construct(variant, rank))
 }
 
 pub fn identifier(name: &str) -> filament_exact::Identifier {

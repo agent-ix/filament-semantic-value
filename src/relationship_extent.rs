@@ -1498,10 +1498,7 @@ mod tests {
             crate::test_identity::universe(9),
             ty(object_type),
             ObjectId::construct("x".into(), &bounds(), &storage(u64::MAX)).expect("fixture id"),
-            &bounds(),
-            &storage(u64::MAX),
         )
-        .expect("fixture reference")
     }
 
     fn relationship_instance(
@@ -1576,19 +1573,13 @@ mod tests {
             reference(2).universe().clone(),
             ty(2),
             ObjectId::construct("a".into(), &bounds, &storage).unwrap(),
-            &bounds,
-            &storage,
-        )
-        .unwrap();
+        );
         let target_b = reference(2);
         let later_source = ObjectReference::construct(
             source.universe().clone(),
             ty(1),
             ObjectId::construct("z".into(), &bounds, &storage).unwrap(),
-            &bounds,
-            &storage,
-        )
-        .unwrap();
+        );
         let a = RelationshipPositions {
             source: Some(7),
             target: Some(29),

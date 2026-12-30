@@ -5945,7 +5945,6 @@ impl CheckedEquality {
                     left.as_value(),
                     right.as_value(),
                     bounds,
-                    storage,
                 ))?;
                 return Ok(self.operator.apply_to_equality(equal));
             }
@@ -6452,7 +6451,7 @@ fn operand_value_in<'a>(
     let admitted = if matches!(target, ValueType::CarriedQuantity(_)) {
         types.admits_checked(target, converted.as_value(), scratch)?
     } else {
-        target.admits(converted.as_value(), bounds, storage)?
+        target.admits(converted.as_value(), bounds)?
     };
     if admitted {
         Ok(converted)

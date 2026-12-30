@@ -145,10 +145,7 @@ fn clock_union_data_shape_round_trips_without_a_payload_placeholder() {
         assert_eq!(carrier.member(), binding);
         assert_eq!(carrier.member().identifier(), name);
         assert!(carrier.payload().is_empty());
-        assert_eq!(
-            value.occ(&common::bounds(), &common::storage()).unwrap(),
-            Integer::one()
-        );
+        assert_eq!(value.occ(&common::bounds()).unwrap(), Integer::one());
         let rebuilt = environment
             .union(
                 carrier.declaration().clone(),
