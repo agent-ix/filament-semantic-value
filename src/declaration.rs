@@ -2731,6 +2731,22 @@ impl TypeEnvironment {
         sup: &EffectiveId,
         bounds: &Bounds,
     ) -> Result<bool, Stop> {
+        let mut before = || bounds.poll();
+        let mut compare = |left: &EffectiveId, right: &EffectiveId| {
+            bounds.poll()?;
+            Ok(left.cmp(right))
+        };
+        if self
+            .object_types
+            .get_with_comparison(sub, &mut before, &mut compare)?
+            .is_none()
+            || self
+                .object_types
+                .get_with_comparison(sup, &mut before, &mut compare)?
+                .is_none()
+        {
+            return Ok(false);
+        }
         self.conforms_ref_with_comparison(sub, sup, &mut || bounds.poll(), &mut |left, right| {
             bounds.poll()?;
             Ok(left.cmp(right))
