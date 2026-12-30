@@ -193,6 +193,8 @@ impl<'a> Scratch<'a> {
         let footprint = value.copy_footprint();
         let bytes = if footprint.limbs == 0 {
             0
+        } else if value.is_negative() {
+            footprint.bytes
         } else {
             footprint
                 .bytes
@@ -444,6 +446,20 @@ mod tests {
         let scratch = Scratch::new(&bounds, &storage);
         assert_eq!(scratch.integer(&value).expect("the exact fit fits"), value);
         assert_eq!(storage.live(), requested as u64);
+
+        let negative =
+            Integer::parse_canonical("-340282366920938463463374607431768211456", &bounds)
+                .expect("wide negative integer fixture");
+        let exact_copy_bytes = negative.copy_footprint().bytes;
+        let storage = StorageBudget::new(StorageClass::Workspace, exact_copy_bytes as u64);
+        let scratch = Scratch::new(&bounds, &storage);
+        assert_eq!(
+            scratch
+                .integer(&negative)
+                .expect("negative add-zero retains limbs"),
+            negative
+        );
+        assert_eq!(storage.live(), exact_copy_bytes as u64);
     }
 
     /// Semantic input limits retain precedence over a simultaneous workspace
