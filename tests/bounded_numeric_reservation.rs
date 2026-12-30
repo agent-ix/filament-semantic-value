@@ -115,6 +115,9 @@ fn bounded_decimal_worklist_denial_reports_bytes_and_retry_succeeds() {
             4,
         ) {
             Ok(()) => {
+                assert_eq!(fits.live(), retry_arena.retained_bytes());
+                assert!(fits.live() > 0, "the retained reader path owns its backing");
+                drop(retry_arena);
                 assert_eq!(fits.live(), 0);
                 break;
             }
