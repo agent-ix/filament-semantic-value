@@ -346,7 +346,7 @@ fn decimal_contains(
     domain: &filament_exact::DecimalType,
     value: &filament_exact::Decimal,
     bounds: &filament_exact::Bounds,
-    storage: &filament_exact::StorageBudget,
+    _storage: &filament_exact::StorageBudget,
 ) -> Result<bool, Stop> {
     let integer_bits = value_only_ceiling(
         [value.representation().coefficient()],
@@ -354,7 +354,7 @@ fn decimal_contains(
         bounds,
     )?;
     if integer_bits == bounds.limits().integer_bits {
-        return domain.try_contains(value, bounds, storage);
+        return domain.try_contains(value, bounds);
     }
     let endpoints = filament_exact::Bounds::new(
         filament_exact::ValueLimits {
@@ -363,7 +363,7 @@ fn decimal_contains(
         },
         bounds.cancel().clone(),
     );
-    domain.try_contains(value, &endpoints, storage)
+    domain.try_contains(value, &endpoints)
 }
 
 /// A carried quantity value must already be a member of the carrier grid;
@@ -397,19 +397,16 @@ fn carried_quantity_admits(
                 scratch.integer(quantity.magnitude().numerator())?,
                 0,
                 bounds,
-                scratch.storage(),
             )?;
             let denominator = filament_exact::Decimal::from_coefficient(
                 scratch.integer(quantity.magnitude().denominator())?,
                 0,
                 bounds,
-                scratch.storage(),
             )?;
             match filament_exact::evaluate_decimal(
                 filament_exact::DecimalOperation::Divide(&numerator, &denominator),
                 domain,
                 bounds,
-                scratch.storage(),
             ) {
                 filament_exact::Outcome::Completed(placed) => Ok(placed.loss().is_none()),
                 filament_exact::Outcome::Stopped(Stop::Semantic(
@@ -1620,7 +1617,6 @@ mod tests {
                 Integer::from(lower),
                 Integer::from(upper),
                 &bounds_for_build(),
-                &storage(1 << 20),
             )
             .expect("interval forms")
         };
@@ -1660,13 +1656,9 @@ mod tests {
     fn bounded_numeric_membership_checks_the_magnitude_ceiling() {
         let (cancel, storage) = (Cancel::new(), storage(1 << 20));
         let bounds = bounds(&cancel);
-        let interval = IntegerInterval::construct(
-            Integer::from(0_i64),
-            Integer::from(100_i64),
-            &bounds,
-            &storage,
-        )
-        .expect("interval forms");
+        let interval =
+            IntegerInterval::construct(Integer::from(0_i64), Integer::from(100_i64), &bounds)
+                .expect("interval forms");
         let expected = ValueType::Int(interval);
         let value = integer(5);
         let types = environment(&bounds, &storage);

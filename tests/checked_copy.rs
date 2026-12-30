@@ -24,7 +24,6 @@ fn rat(numerator: i64, denominator: i64) -> Rational {
         &Integer::from(numerator),
         &Integer::from(denominator),
         &common::bounds(),
-        &common::storage(),
     )
     .expect("fixture rational")
 }

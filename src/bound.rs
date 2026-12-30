@@ -252,14 +252,9 @@ fn ordered(
     left: &Rational,
     right: &Rational,
     bounds: &Bounds,
-    storage: &StorageBudget,
+    _storage: &StorageBudget,
 ) -> Result<bool, Stop> {
-    match order_numbers(
-        operator,
-        OrderedOperands::Rationals(left, right),
-        bounds,
-        storage,
-    ) {
+    match order_numbers(operator, OrderedOperands::Rationals(left, right), bounds) {
         Outcome::Completed(verdict) => Ok(verdict),
         Outcome::Stopped(stop) => Err(stop),
     }

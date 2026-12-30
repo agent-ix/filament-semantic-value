@@ -184,11 +184,28 @@ impl<'a> Scratch<'a> {
     #[implements("FR-137-AC-4")]
     pub(crate) fn integer(&self, value: &Integer) -> Result<Integer, Stop> {
         self.poll()?;
+        self.bounds.check(
+            filament_exact::LimitKind::IntegerBits,
+            value.magnitude_bits(),
+        )?;
+        self.bounds
+            .check(filament_exact::LimitKind::ValueOccurrences, 1)?;
+        let footprint = value.copy_footprint();
+        let bytes = if footprint.limbs == 0 {
+            0
+        } else if value.is_negative() {
+            footprint.bytes
+        } else {
+            footprint
+                .bytes
+                .checked_add(core::mem::size_of::<u32>())
+                .unwrap_or(usize::MAX)
+        };
+        self.allocation(bytes)?;
         match filament_exact::evaluate_integer_arithmetic(
             filament_exact::IntegerArithmetic::Add(value, &Integer::from(0_i128)),
             None,
             self.bounds,
-            self.storage,
         ) {
             filament_exact::Outcome::Completed(copy) => Ok(copy),
             filament_exact::Outcome::Stopped(stop) => Err(stop),
@@ -213,7 +230,7 @@ impl<'a> Scratch<'a> {
 
     #[implements("FR-137-AC-4")]
     pub(crate) fn integer_rational(&self, value: Integer) -> Result<Rational, Stop> {
-        Rational::from_parts(&value, &Integer::from(1_i128), self.bounds, self.storage)
+        Rational::from_parts(&value, &Integer::from(1_i128), self.bounds)
     }
 
     #[implements("FR-137-AC-2")]
@@ -402,6 +419,72 @@ mod tests {
         scratch.push(&mut second, 1).expect("room");
         let live = (first.capacity() + second.capacity()) * core::mem::size_of::<u64>();
         assert_eq!(storage.live(), live as u64);
+    }
+
+    /// Wide addition reserves its full result capacity before Exact materializes
+    /// the copy, after the semantic integer and occurrence limits are admitted.
+    #[trace("FR-137-AC-4")]
+    #[test]
+    fn integer_copy_honors_workspace_budget() {
+        let bounds = bounds();
+        let value = Integer::parse_canonical("340282366920938463463374607431768211456", &bounds)
+            .expect("wide integer fixture");
+        let requested = value.copy_footprint().bytes + core::mem::size_of::<u32>();
+        let storage = StorageBudget::new(StorageClass::Workspace, (requested - 1) as u64);
+        let scratch = Scratch::new(&bounds, &storage);
+
+        let stop = scratch
+            .integer(&value)
+            .expect_err("the workspace cannot hold the copied limbs");
+        assert_eq!(
+            workspace_limit(&stop),
+            ((requested - 1) as u64, Needed::Exact(requested as u64))
+        );
+        assert_eq!(storage.live(), 0, "denied growth reserves nothing");
+
+        let storage = StorageBudget::new(StorageClass::Workspace, requested as u64);
+        let scratch = Scratch::new(&bounds, &storage);
+        assert_eq!(scratch.integer(&value).expect("the exact fit fits"), value);
+        assert_eq!(storage.live(), requested as u64);
+
+        let negative =
+            Integer::parse_canonical("-340282366920938463463374607431768211456", &bounds)
+                .expect("wide negative integer fixture");
+        let exact_copy_bytes = negative.copy_footprint().bytes;
+        let storage = StorageBudget::new(StorageClass::Workspace, exact_copy_bytes as u64);
+        let scratch = Scratch::new(&bounds, &storage);
+        assert_eq!(
+            scratch
+                .integer(&negative)
+                .expect("negative add-zero retains limbs"),
+            negative
+        );
+        assert_eq!(storage.live(), exact_copy_bytes as u64);
+    }
+
+    /// Semantic input limits retain precedence over a simultaneous workspace
+    /// refusal, matching Exact's operation admission order.
+    #[trace("FR-137-AC-4")]
+    #[test]
+    fn integer_copy_checks_value_limit_before_workspace() {
+        let value_bounds = bounds();
+        let value =
+            Integer::parse_canonical("340282366920938463463374607431768211456", &value_bounds)
+                .expect("wide integer fixture");
+        let mut limits = *value_bounds.limits();
+        limits.integer_bits = value.magnitude_bits() - 1;
+        let bounds = Bounds::new(limits, Cancel::new());
+        let storage = StorageBudget::new(StorageClass::Workspace, 0);
+        let scratch = Scratch::new(&bounds, &storage);
+
+        assert!(matches!(
+            scratch.integer(&value),
+            Err(Stop::ValueLimit {
+                limit: filament_exact::LimitKind::IntegerBits,
+                ..
+            })
+        ));
+        assert_eq!(storage.live(), 0);
     }
 
     /// A growth the allocator refuses reports `additional * size_of::<T>()`

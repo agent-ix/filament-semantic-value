@@ -113,7 +113,7 @@ fn power(
     exponent: &Integer,
     scratch: &Scratch<'_>,
 ) -> Result<Option<Rational>, Stop> {
-    match base.pow(exponent, scratch.bounds(), scratch.storage()) {
+    match base.pow(exponent, scratch.bounds()) {
         Ok(value) => Ok(Some(value)),
         Err(Stop::Semantic(SemanticStop::Undefined(Undefined::DivisionByZero))) => Ok(None),
         Err(stop) => Err(stop),

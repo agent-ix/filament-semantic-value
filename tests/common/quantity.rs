@@ -44,7 +44,7 @@ pub fn storage() -> StorageBudget {
 
 /// `numerator / denominator`, reduced.
 pub fn rational_of(numerator: Integer, denominator: Integer) -> Result<Rational, ()> {
-    Rational::from_parts(&numerator, &denominator, &bounds(), &storage()).map_err(|_| ())
+    Rational::from_parts(&numerator, &denominator, &bounds()).map_err(|_| ())
 }
 
 pub fn graph_from(
@@ -183,7 +183,7 @@ pub fn form(scope: &mut quantity::UnitScope<'_>, unit: IdentifiedUnit) -> UnitId
 
 /// The inclusive integer interval `[lower, upper]`.
 pub fn interval(lower: Integer, upper: Integer) -> filament_exact::IntegerInterval {
-    filament_exact::IntegerInterval::construct(lower, upper, &bounds(), &storage())
+    filament_exact::IntegerInterval::construct(lower, upper, &bounds())
         .expect("the fixture interval is ordered and fits its bounds")
 }
 
@@ -202,7 +202,6 @@ pub fn decimal(
         max_scale,
         rounding,
         &bounds(),
-        &storage(),
     )
     .expect("the fixture type fits its bounds")
     .expect("the fixture decimal type is well formed")

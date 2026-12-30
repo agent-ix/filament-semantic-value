@@ -108,7 +108,7 @@ fn physical(events: &[usize]) -> Vec<usize> {
 /// `10^39`: wider than 128 bits, so no native integer word holds it.
 const BIG: &str = "1000000000000000000000000000000000000000";
 fn big() -> Integer {
-    Integer::power_of_ten(39, &bounds(), &storage()).expect("generous bounds")
+    Integer::power_of_ten(39, &bounds()).expect("generous bounds")
 }
 
 #[derive(Debug)]
@@ -506,9 +506,8 @@ fn graph_with_scale(scale: u64) -> UnitGraph {
     let dimension = common::node(1);
     let root = common::node(2);
     let derived = common::node(3);
-    let rational = |n: u64| {
-        Rational::from_parts(&Integer::from(n), &Integer::one(), &bounds(), &storage()).unwrap()
-    };
+    let rational =
+        |n: u64| Rational::from_parts(&Integer::from(n), &Integer::one(), &bounds()).unwrap();
     UnitGraph::from_checked_nodes(
         &BTreeMap::from([(
             dimension.clone(),

@@ -956,7 +956,7 @@ pub(crate) fn rational_event(
     operation: RationalArithmetic<'_>,
     scratch: &Scratch<'_>,
 ) -> Result<Rational, Stop> {
-    match evaluate_rational_arithmetic(operation, None, scratch.bounds(), scratch.storage()) {
+    match evaluate_rational_arithmetic(operation, None, scratch.bounds()) {
         Outcome::Completed(value) => Ok(value),
         Outcome::Stopped(stop) => Err(stop),
     }
@@ -1227,10 +1227,7 @@ fn evaluate(
             check_edges(edges.len(), scratch)?;
             let base = events(a.value(), edges, scratch)?;
             let base = a.unit.in_compound(base, scratch)?;
-            Quantity::new(
-                base.pow(exponent, scratch.bounds(), scratch.storage())?,
-                unit,
-            )
+            Quantity::new(base.pow(exponent, scratch.bounds())?, unit)
         }
     };
     Ok(result)
@@ -1382,7 +1379,7 @@ fn compare_rationals(
         (OrderingOperator::Less, core::cmp::Ordering::Less),
         (OrderingOperator::Greater, core::cmp::Ordering::Greater),
     ] {
-        match order_numbers(operator, operands, scratch.bounds(), scratch.storage()) {
+        match order_numbers(operator, operands, scratch.bounds()) {
             Outcome::Completed(true) => return Ok(ordering),
             Outcome::Completed(false) => {}
             Outcome::Stopped(stop) => return Err(stop),
@@ -1403,7 +1400,6 @@ fn place_rational(
         RationalArithmetic::Multiply(exact, &one),
         Some(domain),
         scratch.bounds(),
-        scratch.storage(),
     ) {
         Outcome::Completed(value) => Ok(value),
         Outcome::Stopped(stop) => Err(stop),
@@ -1414,6 +1410,7 @@ fn place_rational(
 /// the kernel's placement, rounding, membership and loss record. A strict
 /// `exact` placement that would discard a digit is the kernel's
 /// `InexactDecimal`, reported as `InexactConversion` for a carried target.
+#[implements("FR-137-AC-2", "FR-137-AC-4")]
 fn place_exact(
     exact: &Rational,
     placement: &DecimalType,
@@ -1422,23 +1419,13 @@ fn place_exact(
     scratch: &Scratch<'_>,
 ) -> Result<DecimalResult, Stop> {
     let (bounds, storage) = (scratch.bounds(), scratch.storage());
-    let numerator = Decimal::from_coefficient(
-        exact.numerator().checked_copy(bounds, storage)?,
-        0,
-        bounds,
-        storage,
-    )?;
-    let denominator = Decimal::from_coefficient(
-        exact.denominator().checked_copy(bounds, storage)?,
-        0,
-        bounds,
-        storage,
-    )?;
+    let numerator = Decimal::from_coefficient(exact.numerator().checked_copy(bounds)?, 0, bounds)?;
+    let denominator =
+        Decimal::from_coefficient(exact.denominator().checked_copy(bounds)?, 0, bounds)?;
     match evaluate_decimal(
         DecimalOperation::Divide(&numerator, &denominator),
         placement,
         bounds,
-        storage,
     ) {
         Outcome::Completed(result) => Ok(result),
         Outcome::Stopped(Stop::Semantic(SemanticStop::Refused(
@@ -1474,6 +1461,7 @@ fn place_decimal(
 /// The placement type spans zero to the numerator, which bounds every rounded
 /// quotient, so the domain refusal is the kernel's integer-domain refusal and
 /// never a placement-range one.
+#[implements("FR-137-AC-2", "FR-137-AC-4")]
 fn place_integer(
     exact: &Rational,
     domain: &IntegerInterval,
@@ -1481,7 +1469,7 @@ fn place_integer(
     inexact_conversion: bool,
     scratch: &Scratch<'_>,
 ) -> Result<(Integer, DecimalResult), Stop> {
-    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    let bounds = scratch.bounds();
     let zero = scratch.constant_integer(0)?;
     let numerator = scratch.integer(exact.numerator())?;
     let (lower, upper) = if numerator.is_negative() {
@@ -1489,7 +1477,7 @@ fn place_integer(
     } else {
         (zero, numerator)
     };
-    let placement = match DecimalType::from_bounds(lower, upper, 0, 0, rounding, bounds, storage)? {
+    let placement = match DecimalType::from_bounds(lower, upper, 0, 0, rounding, bounds)? {
         Ok(placement) => placement,
         Err(_) => {
             return Err(Stop::Semantic(SemanticStop::Refused(
@@ -1506,7 +1494,6 @@ fn place_integer(
         IntegerArithmetic::Add(coefficient, &zero),
         Some(domain),
         bounds,
-        storage,
     ) {
         Outcome::Completed(value) => Ok((value, placed)),
         Outcome::Stopped(stop) => Err(stop),
@@ -1546,7 +1533,6 @@ mod checked_invariant_tests {
             &Integer::from(numerator),
             &Integer::from(denominator),
             &bounds(),
-            &storage(),
         )
         .unwrap()
     }
@@ -1796,16 +1782,9 @@ mod checked_invariant_tests {
             .unwrap()
             .unwrap();
         let interval = |lower: i64, upper: i64| {
-            IntegerInterval::construct(
-                Integer::from(lower),
-                Integer::from(upper),
-                &bounds,
-                &storage,
-            )
-            .unwrap()
+            IntegerInterval::construct(Integer::from(lower), Integer::from(upper), &bounds).unwrap()
         };
-        let domain =
-            RationalDomain::construct(interval(-3, 7), interval(1, 12), &bounds, &storage).unwrap();
+        let domain = RationalDomain::construct(interval(-3, 7), interval(1, 12), &bounds).unwrap();
         let value = Quantity::new(rat(1, 4), unit_id);
         let converted = convert(
             table.resolve(&value).unwrap(),

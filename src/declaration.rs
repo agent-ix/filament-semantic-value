@@ -5912,7 +5912,6 @@ impl CheckedEquality {
                     *left,
                     *right,
                     bounds,
-                    storage,
                 )
                 .map_err(|error| {
                     invariant(CheckedInvariantCause::ScheduledComparisonRefused {
@@ -6122,7 +6121,6 @@ fn general_equality_conversion(
                     u64::from(from.max_scale()),
                     to.denominator().upper(),
                     bounds,
-                    storage,
                 )?
                 .is_le()
         }
@@ -6158,7 +6156,7 @@ fn integer_source_admits(
     target: &ValueType,
     scratch: &Scratch<'_>,
 ) -> Result<bool, Stop> {
-    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    let bounds = scratch.bounds();
     Ok(match target {
         ValueType::Integer => true,
         ValueType::Int(to) => to.lower() <= lower && upper <= to.upper(),
@@ -6171,8 +6169,8 @@ fn integer_source_admits(
         }
         ValueType::Decimal(to) => {
             let shift = u64::from(to.min_scale());
-            compare_shifted(lower, shift, to.lower(), bounds, storage)?.is_ge()
-                && compare_shifted(upper, shift, to.upper(), bounds, storage)?.is_le()
+            compare_shifted(lower, shift, to.lower(), bounds)?.is_ge()
+                && compare_shifted(upper, shift, to.upper(), bounds)?.is_le()
         }
         ValueType::Boolean
         | ValueType::Float(_)
@@ -6393,7 +6391,7 @@ fn operand_value_in<'a>(
             (ValueType::Rational(_), Value::Decimal(decimal)) => {
                 scratch.poll()?;
                 OperandValue::Owned(Value::Rational(
-                    decimal.representation().to_rational(bounds, storage)?,
+                    decimal.representation().to_rational(bounds)?,
                 ))
             }
             (ValueType::Decimal(target), Value::Decimal(decimal)) => {
@@ -6401,7 +6399,6 @@ fn operand_value_in<'a>(
                     DecimalOperation::Round(decimal),
                     target,
                     bounds,
-                    storage,
                 ))?;
                 OperandValue::Owned(Value::Decimal(
                     result.value().checked_copy(bounds, storage)?,
@@ -6409,7 +6406,7 @@ fn operand_value_in<'a>(
             }
             (ValueType::Integer | ValueType::Int(_), Value::Decimal(decimal)) => {
                 scratch.poll()?;
-                let rational = decimal.representation().to_rational(bounds, storage)?;
+                let rational = decimal.representation().to_rational(bounds)?;
                 if rational.denominator().to_u64() != Some(1) {
                     return Err(invariant(
                         CheckedInvariantCause::EqualityOperandNonIntegralDecimal,
@@ -6475,16 +6472,15 @@ fn integer_to_decimal(
     target: &DecimalType,
     scratch: &Scratch<'_>,
 ) -> Result<Value, Stop> {
-    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    let bounds = scratch.bounds();
     let scale = target.min_scale();
-    let power = Integer::power_of_ten(u64::from(scale), bounds, storage)?;
+    let power = Integer::power_of_ten(u64::from(scale), bounds)?;
     let coefficient = outcome_result(filament_exact::evaluate_integer_arithmetic(
         filament_exact::IntegerArithmetic::Multiply(value, &power),
         None,
         bounds,
-        storage,
     ))?;
-    Decimal::from_coefficient(coefficient, scale, bounds, storage).map(Value::Decimal)
+    Decimal::from_coefficient(coefficient, scale, bounds).map(Value::Decimal)
 }
 
 #[cfg(test)]

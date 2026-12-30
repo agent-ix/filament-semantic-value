@@ -260,12 +260,7 @@ impl Affine<'_, '_, '_> {
             edge: self.edge,
             step,
         });
-        match evaluate_rational_arithmetic(
-            operation,
-            None,
-            self.control.scratch.bounds(),
-            self.control.scratch.storage(),
-        ) {
+        match evaluate_rational_arithmetic(operation, None, self.control.scratch.bounds()) {
             Outcome::Completed(value) => Ok(value),
             Outcome::Stopped(stop) => Err(self.control.stopped(stop)),
         }
