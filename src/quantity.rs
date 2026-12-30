@@ -1410,7 +1410,7 @@ fn place_rational(
 /// the kernel's placement, rounding, membership and loss record. A strict
 /// `exact` placement that would discard a digit is the kernel's
 /// `InexactDecimal`, reported as `InexactConversion` for a carried target.
-#[implements("FR-137-AC-4")]
+#[implements("FR-137-AC-2", "FR-137-AC-4")]
 fn place_exact(
     exact: &Rational,
     placement: &DecimalType,
@@ -1461,7 +1461,7 @@ fn place_decimal(
 /// The placement type spans zero to the numerator, which bounds every rounded
 /// quotient, so the domain refusal is the kernel's integer-domain refusal and
 /// never a placement-range one.
-#[implements("FR-137-AC-4")]
+#[implements("FR-137-AC-2", "FR-137-AC-4")]
 fn place_integer(
     exact: &Rational,
     domain: &IntegerInterval,

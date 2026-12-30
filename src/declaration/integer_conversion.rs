@@ -253,7 +253,6 @@ fn unexpected_decimal(
     _: u64,
     _: &Integer,
     _: &Bounds,
-    _: &StorageBudget,
 ) -> Result<core::cmp::Ordering, Stop> {
     panic!("integer conversion entered decimal comparison")
 }
