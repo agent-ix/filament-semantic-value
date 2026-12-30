@@ -683,7 +683,7 @@ fn same_slots(
 }
 
 /// Compare two values with the kernel's bounded equality relation, which
-/// polls the caller's cancellation and admits its workspace.
+/// observes the caller's bounds and cancellation.
 #[implements("FR-106-AC-14")]
 fn kernel_equal(left: &Value, right: &Value, scratch: &Scratch<'_>) -> Result<bool, Stop> {
     match planned_equality(left, right, scratch.bounds()) {

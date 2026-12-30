@@ -25,6 +25,7 @@ use filament_exact::{
 /// Whether `members` is a schema member list: nonempty, distinct
 /// identifiers. The one statement of the rule, shared by
 /// [`EnumDeclaration::new`] and a caller's preimage readers.
+#[implements("FR-116-AC-6")]
 pub fn is_member_list(
     members: &[String],
     bounds: &Bounds,
