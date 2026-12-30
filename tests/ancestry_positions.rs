@@ -117,6 +117,43 @@ fn assert_public_results(name: &str, parents: &[&[usize]], environment: &TypeEnv
     }
 }
 
+#[trace("FR-113-AC-10", "FR-113-AC-14", "FR-113-AC-17")]
+#[test]
+fn bounded_conformance_reuses_admitted_ancestry_without_storage() {
+    let parents: &[&[usize]] = &[&[], &[0], &[0]];
+    let storage = common::storage();
+    let environment = TypeEnvironment::bounded(
+        [],
+        declarations(parents),
+        TypeEnvironmentLimits::default(),
+        &common::bounds(),
+        &storage,
+    )
+    .expect("ancestry fixture admits");
+    let bounds = common::bounds();
+
+    assert!(environment
+        .conforms_bounded(&key(2), &key(0), &bounds)
+        .expect("ancestor query"));
+    assert!(environment
+        .conforms_bounded(&key(1), &key(1), &bounds)
+        .expect("reflexive query"));
+    assert!(!environment
+        .conforms_bounded(&key(1), &key(2), &bounds)
+        .expect("unrelated query"));
+    assert!(!environment
+        .conforms_bounded(&key(99), &key(0), &bounds)
+        .expect("unknown key query"));
+    let cancel = filament_exact::Cancel::new();
+    cancel.cancel(filament_exact::CancelCause::Requested);
+    assert_eq!(
+        environment.conforms_bounded(&key(2), &key(0), &common::bounds_with(&cancel)),
+        Err(Stop::Cancelled {
+            cause: filament_exact::CancelCause::Requested
+        })
+    );
+}
+
 #[trace("FR-110-AC-3", "FR-113-AC-12", "FR-113-AC-14")]
 #[test]
 fn strict_and_completed_staged_ancestry_match_the_graph_oracle() {

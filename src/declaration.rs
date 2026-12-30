@@ -2718,6 +2718,25 @@ impl TypeEnvironment {
         self.conforms_in(sub, sup, &Scratch::new(bounds, storage))
     }
 
+    /// Whether `sub` conforms to `sup` using bounded, storage-free key checks.
+    /// Reflexive keys conform; otherwise `sup` must be a proper admitted
+    /// ancestor of `sub`. Keys outside this environment do not conform.
+    ///
+    /// # Errors
+    /// Returns the stop produced by the caller's bounds, including cancellation.
+    #[implements("FR-113-AC-10", "FR-113-AC-14", "FR-113-AC-17")]
+    pub fn conforms_bounded(
+        &self,
+        sub: &EffectiveId,
+        sup: &EffectiveId,
+        bounds: &Bounds,
+    ) -> Result<bool, Stop> {
+        self.conforms_ref_with_comparison(sub, sup, &mut || bounds.poll(), &mut |left, right| {
+            bounds.poll()?;
+            Ok(left.cmp(right))
+        })
+    }
+
     #[implements("FR-113-AC-10")]
     pub(crate) fn conforms_in(
         &self,
