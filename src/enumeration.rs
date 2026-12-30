@@ -28,14 +28,14 @@ use filament_exact::{
 pub fn is_member_list(
     members: &[String],
     bounds: &Bounds,
-    storage: &StorageBudget,
+    _storage: &StorageBudget,
 ) -> Result<bool, Stop> {
     let distinct: BTreeSet<_> = members.iter().collect();
     if members.is_empty() || distinct.len() != members.len() {
         return Ok(false);
     }
     for case in members {
-        if !is_identifier(case, bounds, storage)? {
+        if !is_identifier(case, bounds)? {
             return Ok(false);
         }
     }

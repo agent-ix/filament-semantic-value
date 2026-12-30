@@ -56,8 +56,8 @@ fn compound(terms: Vec<(filament_exact::NodeKey, Integer)>) -> UnitId {
 fn location(node: u64, ordinal: u64) -> Location {
     let (bounds, storage) = (bounds(), storage());
     let role = Role::construct("claim".into(), &bounds, &storage).unwrap();
-    let origin = Origin::construct(role, ordinal, &bounds, &storage).unwrap();
-    Location::construct(common::node(node), origin, &bounds, &storage).unwrap()
+    let origin = Origin::construct(role, ordinal);
+    Location::construct(common::node(node), origin)
 }
 
 fn mint(
@@ -130,16 +130,8 @@ fn plan_adoption_keeps_provenance_operator_and_source_order() {
     );
     let mut other_descriptor = descriptor();
     other_descriptor.operator = EqualityOperator::NotEqual;
-    other_descriptor.location = {
-        let (bounds, storage) = (bounds(), storage());
-        Location::construct(
-            common::node(100),
-            decision.occurrence().clone(),
-            &bounds,
-            &storage,
-        )
-        .unwrap()
-    };
+    other_descriptor.location =
+        { Location::construct(common::node(100), decision.occurrence().clone()) };
     let other = minted(other_descriptor);
     assert_ne!(
         decision, other,

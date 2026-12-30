@@ -1096,7 +1096,7 @@ impl TypeEnvironment {
                 let admitted = match (numeric.value)(expected, value, here)? {
                     Some(admitted) => admitted,
                     None => expected
-                        .admits(value, scratch.bounds(), scratch.storage())
+                        .admits(value, scratch.bounds())
                         .map_err(|stop| stopped::<Cause, Error>(stop, query))?,
                 };
                 on_boundary(MembershipBoundary::AfterHelper(
@@ -1316,7 +1316,7 @@ impl TypeEnvironment {
                         (ValueType::CarriedQuantity(carried), Value::Quantity(quantity)) => {
                             carried_quantity_admits(carried, quantity, scratch)
                         }
-                        _ => expected.admits(value, scratch.bounds(), scratch.storage()),
+                        _ => expected.admits(value, scratch.bounds()),
                     }
                     .map_err(|stop| stopped::<Cause, Error>(stop, here))?,
                 };

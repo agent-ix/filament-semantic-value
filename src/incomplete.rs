@@ -174,10 +174,10 @@ pub fn first_admitted_member(
     source: &CollectionValue,
     probe: &Value,
     bounds: &Bounds,
-    storage: &StorageBudget,
+    _storage: &StorageBudget,
 ) -> Result<OrderedMemberScan, Stop> {
     let bag = source.collection_type().kind() == CollectionKind::Bag;
-    let matches = |left, right| match member_equal(left, right, bounds, storage) {
+    let matches = |left, right| match member_equal(left, right, bounds) {
         Outcome::Completed(equal) => Ok(equal),
         Outcome::Stopped(stop) => Err(stop),
     };
@@ -390,7 +390,7 @@ mod tests {
         );
         let probe = Value::Boolean(true);
         let Outcome::Stopped(expected) =
-            filament_exact::member_equal(&probe, &source.elements()[0], &strict, &storage)
+            filament_exact::member_equal(&probe, &source.elements()[0], &strict)
         else {
             panic!("the comparison must exhaust the original occurrence limit");
         };

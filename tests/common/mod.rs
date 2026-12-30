@@ -156,6 +156,5 @@ pub fn object_reference(
     object_type: filament_exact::EffectiveId,
     object: filament_exact::ObjectId,
 ) -> filament_exact::ObjectReference {
-    filament_exact::ObjectReference::construct(universe, object_type, object, &bounds(), &storage())
-        .expect("fixture object reference")
+    filament_exact::ObjectReference::construct(universe, object_type, object)
 }

@@ -44,10 +44,7 @@ impl OccurrenceKey {
         storage: &StorageBudget,
     ) -> Result<Self, Stop> {
         let role = Role::construct(String::from(role), bounds, storage)?;
-        Ok(Self::new(
-            node,
-            Origin::construct(role, 0, bounds, storage)?,
-        ))
+        Ok(Self::new(node, Origin::construct(role, 0)))
     }
     /// The occurrence spelled `(node, role, ordinal)`.
     pub fn render(&self, bounds: &Bounds, storage: &StorageBudget) -> Result<String, Stop> {
