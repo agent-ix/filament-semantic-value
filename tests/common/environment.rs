@@ -35,12 +35,8 @@ pub fn storage() -> StorageBudget {
 
 /// The exact integer `value/1`.
 pub fn int_rational(value: i64) -> Rational {
-    Rational::from_parts(
-        &Integer::from(value),
-        &Integer::one(),
-        &bounds(),
-    )
-    .expect("the fixture fits generous bounds")
+    Rational::from_parts(&Integer::from(value), &Integer::one(), &bounds())
+        .expect("the fixture fits generous bounds")
 }
 
 /// Admit under the default ceilings and generous bounds.
@@ -230,12 +226,8 @@ pub fn decimal_type(
 
 pub fn decimal_value(coefficient: i64, scale: u32) -> Value {
     Value::Decimal(
-        filament_exact::Decimal::from_coefficient(
-            Integer::from(coefficient),
-            scale,
-            &bounds(),
-        )
-        .expect("the fixture fits its bounds"),
+        filament_exact::Decimal::from_coefficient(Integer::from(coefficient), scale, &bounds())
+            .expect("the fixture fits its bounds"),
     )
 }
 

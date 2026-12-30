@@ -49,12 +49,8 @@ fn environment() -> TypeEnvironment {
 
 fn decimal_value(coefficient: i64) -> Value {
     Value::Decimal(
-        Decimal::from_coefficient(
-            Integer::from(coefficient),
-            0,
-            &common::bounds(),
-        )
-        .expect("fixture decimal"),
+        Decimal::from_coefficient(Integer::from(coefficient), 0, &common::bounds())
+            .expect("fixture decimal"),
     )
 }
 
@@ -211,12 +207,10 @@ fn a_carried_quantity_charges_only_its_own_parts() {
         Ok(false)
     );
     assert!(matches!(
-        cause(supplied(
-            &rational_carrier((8, 256), (1, 256)),
-            &quantity(1, 2),
-            3,
-        )
-        .expect_err("outside rational carrier")),
+        cause(
+            supplied(&rational_carrier((8, 256), (1, 256)), &quantity(1, 2), 3,)
+                .expect_err("outside rational carrier")
+        ),
         SuppliedCause::Input {
             refusal: filament_semantic_value::call::InputRefusal::WrongValueKind { parameter: 0 },
             membership: Some(InvalidMembershipCause::Payload),

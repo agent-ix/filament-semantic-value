@@ -1227,10 +1227,7 @@ fn evaluate(
             check_edges(edges.len(), scratch)?;
             let base = events(a.value(), edges, scratch)?;
             let base = a.unit.in_compound(base, scratch)?;
-            Quantity::new(
-                base.pow(exponent, scratch.bounds())?,
-                unit,
-            )
+            Quantity::new(base.pow(exponent, scratch.bounds())?, unit)
         }
     };
     Ok(result)
@@ -1413,6 +1410,7 @@ fn place_rational(
 /// the kernel's placement, rounding, membership and loss record. A strict
 /// `exact` placement that would discard a digit is the kernel's
 /// `InexactDecimal`, reported as `InexactConversion` for a carried target.
+#[implements("FR-137-AC-4")]
 fn place_exact(
     exact: &Rational,
     placement: &DecimalType,
@@ -1421,16 +1419,9 @@ fn place_exact(
     scratch: &Scratch<'_>,
 ) -> Result<DecimalResult, Stop> {
     let (bounds, storage) = (scratch.bounds(), scratch.storage());
-    let numerator = Decimal::from_coefficient(
-        exact.numerator().checked_copy(bounds)?,
-        0,
-        bounds,
-    )?;
-    let denominator = Decimal::from_coefficient(
-        exact.denominator().checked_copy(bounds)?,
-        0,
-        bounds,
-    )?;
+    let numerator = Decimal::from_coefficient(exact.numerator().checked_copy(bounds)?, 0, bounds)?;
+    let denominator =
+        Decimal::from_coefficient(exact.denominator().checked_copy(bounds)?, 0, bounds)?;
     match evaluate_decimal(
         DecimalOperation::Divide(&numerator, &denominator),
         placement,
@@ -1470,6 +1461,7 @@ fn place_decimal(
 /// The placement type spans zero to the numerator, which bounds every rounded
 /// quotient, so the domain refusal is the kernel's integer-domain refusal and
 /// never a placement-range one.
+#[implements("FR-137-AC-4")]
 fn place_integer(
     exact: &Rational,
     domain: &IntegerInterval,
@@ -1477,7 +1469,7 @@ fn place_integer(
     inexact_conversion: bool,
     scratch: &Scratch<'_>,
 ) -> Result<(Integer, DecimalResult), Stop> {
-    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    let bounds = scratch.bounds();
     let zero = scratch.constant_integer(0)?;
     let numerator = scratch.integer(exact.numerator())?;
     let (lower, upper) = if numerator.is_negative() {
@@ -1790,12 +1782,7 @@ mod checked_invariant_tests {
             .unwrap()
             .unwrap();
         let interval = |lower: i64, upper: i64| {
-            IntegerInterval::construct(
-                Integer::from(lower),
-                Integer::from(upper),
-                &bounds,
-            )
-            .unwrap()
+            IntegerInterval::construct(Integer::from(lower), Integer::from(upper), &bounds).unwrap()
         };
         let domain = RationalDomain::construct(interval(-3, 7), interval(1, 12), &bounds).unwrap();
         let value = Quantity::new(rat(1, 4), unit_id);

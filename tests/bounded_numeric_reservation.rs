@@ -48,12 +48,8 @@ fn bounded_decimal_worklist_denial_reports_bytes_and_retry_succeeds() {
     let Outcome::Completed(value) = form(
         &sequence_type(),
         vec![Value::Decimal(
-            Decimal::from_coefficient(
-                Integer::from(3_i64),
-                0,
-                &common::bounds(),
-            )
-            .expect("fixture decimal"),
+            Decimal::from_coefficient(Integer::from(3_i64), 0, &common::bounds())
+                .expect("fixture decimal"),
         )],
         &common::bounds(),
         &common::storage(),
@@ -234,12 +230,8 @@ fn retained_numeric_type_link_comparison_reports_cancellation_through_stop() {
 
 fn decimal_value(coefficient: i64) -> Value {
     Value::Decimal(
-        Decimal::from_coefficient(
-            Integer::from(coefficient),
-            0,
-            &common::bounds(),
-        )
-        .expect("fixture decimal"),
+        Decimal::from_coefficient(Integer::from(coefficient), 0, &common::bounds())
+            .expect("fixture decimal"),
     )
 }
 

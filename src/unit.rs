@@ -1797,12 +1797,7 @@ mod tests {
     }
 
     fn rational(numerator: i64) -> Rational {
-        Rational::from_parts(
-            &Integer::from(numerator),
-            &Integer::one(),
-            &bounds(),
-        )
-        .unwrap()
+        Rational::from_parts(&Integer::from(numerator), &Integer::one(), &bounds()).unwrap()
     }
 
     /// A dimension node cannot hold terms `check_terms` refuses, so

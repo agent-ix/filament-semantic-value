@@ -184,6 +184,7 @@ impl<'a> Scratch<'a> {
     #[implements("FR-137-AC-4")]
     pub(crate) fn integer(&self, value: &Integer) -> Result<Integer, Stop> {
         self.poll()?;
+        self.allocation(value.copy_footprint().bytes)?;
         match filament_exact::evaluate_integer_arithmetic(
             filament_exact::IntegerArithmetic::Add(value, &Integer::from(0_i128)),
             None,
@@ -401,6 +402,25 @@ mod tests {
         scratch.push(&mut second, 1).expect("room");
         let live = (first.capacity() + second.capacity()) * core::mem::size_of::<u64>();
         assert_eq!(storage.live(), live as u64);
+    }
+
+    /// A copied wide integer pays its Exact-reported limb footprint before
+    /// Exact materializes the result, so a denied workspace limit stays local.
+    #[trace("FR-137-AC-4")]
+    #[test]
+    fn integer_copy_honors_workspace_budget() {
+        let (bounds, storage) = (bounds(), StorageBudget::new(StorageClass::Workspace, 4));
+        let value = Integer::parse_canonical("340282366920938463463374607431768211456", &bounds)
+            .expect("wide integer fixture");
+        let requested = value.copy_footprint().bytes;
+        assert!(requested > 4);
+        let scratch = Scratch::new(&bounds, &storage);
+
+        let stop = scratch
+            .integer(&value)
+            .expect_err("the workspace cannot hold the copied limbs");
+        assert_eq!(workspace_limit(&stop), (4, Needed::Exact(requested as u64)));
+        assert_eq!(storage.live(), 0, "denied growth reserves nothing");
     }
 
     /// A growth the allocator refuses reports `additional * size_of::<T>()`

@@ -6156,7 +6156,7 @@ fn integer_source_admits(
     target: &ValueType,
     scratch: &Scratch<'_>,
 ) -> Result<bool, Stop> {
-    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    let bounds = scratch.bounds();
     Ok(match target {
         ValueType::Integer => true,
         ValueType::Int(to) => to.lower() <= lower && upper <= to.upper(),
@@ -6472,7 +6472,7 @@ fn integer_to_decimal(
     target: &DecimalType,
     scratch: &Scratch<'_>,
 ) -> Result<Value, Stop> {
-    let (bounds, storage) = (scratch.bounds(), scratch.storage());
+    let bounds = scratch.bounds();
     let scale = target.min_scale();
     let power = Integer::power_of_ten(u64::from(scale), bounds)?;
     let coefficient = outcome_result(filament_exact::evaluate_integer_arithmetic(

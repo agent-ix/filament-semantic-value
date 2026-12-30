@@ -346,7 +346,7 @@ fn decimal_contains(
     domain: &filament_exact::DecimalType,
     value: &filament_exact::Decimal,
     bounds: &filament_exact::Bounds,
-    storage: &filament_exact::StorageBudget,
+    _storage: &filament_exact::StorageBudget,
 ) -> Result<bool, Stop> {
     let integer_bits = value_only_ceiling(
         [value.representation().coefficient()],
@@ -1656,12 +1656,9 @@ mod tests {
     fn bounded_numeric_membership_checks_the_magnitude_ceiling() {
         let (cancel, storage) = (Cancel::new(), storage(1 << 20));
         let bounds = bounds(&cancel);
-        let interval = IntegerInterval::construct(
-            Integer::from(0_i64),
-            Integer::from(100_i64),
-            &bounds,
-        )
-        .expect("interval forms");
+        let interval =
+            IntegerInterval::construct(Integer::from(0_i64), Integer::from(100_i64), &bounds)
+                .expect("interval forms");
         let expected = ValueType::Int(interval);
         let value = integer(5);
         let types = environment(&bounds, &storage);

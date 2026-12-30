@@ -27,7 +27,7 @@ pub(super) fn storage() -> StorageBudget {
 
 #[cfg(test)]
 fn bounded_integer(lo: i64, hi: i64) -> ValueType {
-    let (bounds, storage) = (bounds(u64::MAX), storage());
+    let bounds = bounds(u64::MAX);
     ValueType::Int(
         IntegerInterval::construct(lo.into(), hi.into(), &bounds)
             .expect("the fixture interval is ordered"),
@@ -129,7 +129,7 @@ fn interval_decision() {
     let storage = storage();
     let scratch = Scratch::new(&bounds, &storage);
     let interval = core::mem::ManuallyDrop::new(
-        IntegerInterval::construct(lo.into(), hi.into(), &bounds, &storage).unwrap(),
+        IntegerInterval::construct(lo.into(), hi.into(), &bounds).unwrap(),
     );
     let accepted = integer_admitted(&interval, &n.into(), &scratch).unwrap();
     assert!(accepted == (lo <= n && n <= hi));
@@ -175,10 +175,7 @@ mod dispatch {
         let lo: i128 = kani::any();
         let hi: i128 = kani::any();
         kani::assume(lo <= hi);
-        ValueType::Int(
-            IntegerInterval::construct(lo.into(), hi.into(), &bounds(u64::MAX), &storage())
-                .unwrap(),
-        )
+        ValueType::Int(IntegerInterval::construct(lo.into(), hi.into(), &bounds(u64::MAX)).unwrap())
     }
 
     #[trace("FR-137-AC-1", "FR-137-AC-6")]
@@ -285,10 +282,10 @@ fn integer_conversion_table() {
     let storage = storage();
     let unbounded = ManuallyDrop::new(ValueType::Integer);
     let source = ManuallyDrop::new(ValueType::Int(
-        IntegerInterval::construct(a.into(), b.into(), &bounds, &storage).unwrap(),
+        IntegerInterval::construct(a.into(), b.into(), &bounds).unwrap(),
     ));
     let target = ManuallyDrop::new(ValueType::Int(
-        IntegerInterval::construct(c.into(), d.into(), &bounds, &storage).unwrap(),
+        IntegerInterval::construct(c.into(), d.into(), &bounds).unwrap(),
     ));
     let table = ManuallyDrop::new(UnitTable::default());
     let units = ManuallyDrop::new(UnitScope::new(&table));

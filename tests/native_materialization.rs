@@ -506,9 +506,8 @@ fn graph_with_scale(scale: u64) -> UnitGraph {
     let dimension = common::node(1);
     let root = common::node(2);
     let derived = common::node(3);
-    let rational = |n: u64| {
-        Rational::from_parts(&Integer::from(n), &Integer::one(), &bounds()).unwrap()
-    };
+    let rational =
+        |n: u64| Rational::from_parts(&Integer::from(n), &Integer::one(), &bounds()).unwrap();
     UnitGraph::from_checked_nodes(
         &BTreeMap::from([(
             dimension.clone(),

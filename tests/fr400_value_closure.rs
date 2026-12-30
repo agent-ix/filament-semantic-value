@@ -42,12 +42,7 @@ fn storage() -> StorageBudget {
 }
 
 fn whole(value: i64) -> Rational {
-    Rational::from_parts(
-        &Integer::from(value),
-        &Integer::from(1_i64),
-        &bounds(),
-    )
-    .unwrap()
+    Rational::from_parts(&Integer::from(value), &Integer::from(1_i64), &bounds()).unwrap()
 }
 
 #[trace("TC-436", "FR-097-AC-1", "FR-097-AC-9")]
